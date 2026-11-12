@@ -1,15 +1,17 @@
-// Self-contained — the V1 source it was lifted from is gone (V1 fully closed
-// 2026-07-02). This exemplar is prepended to every wizard interview turn and
-// fed to the generation prompt as the structural guide, so it must not model
-// what the firmware forbids: the opening/closing "must NEVER write … for Alex"
-// blocks (Section A is stamped canonically at approval; `duplicate_pc_authority`
-// lints exactly that language) and the V3-retired "state seed" references were
-// removed 2026-09-02. A residual "does not write Alex's
-// internal state" sentence, a dangling "no-write-Alex rule" reference, three
-// maxim-shaped voice anchors (a shape measured as a cause of cryptic
-// dialogue — examples transfer) and two
-// contradicting length tables went 2026-09-23. Existing users'
-// `wizard_templates` rows are their own data and are not rewritten.
+// The example system prompt the wizard works from. It is prepended to every
+// wizard interview turn and fed to the generation prompt as the structural
+// guide, so it must not model what the firmware forbids: it has no "must NEVER
+// write … for Alex" block (Section A is stamped canonically at approval;
+// `duplicate_pc_authority` lints exactly that language), no "state seed"
+// reference, no maxim-shaped voice anchor (a shape measured as a cause of
+// cryptic dialogue: examples transfer) and no length tables that contradict
+// each other. Every character with a
+// romantic thread carries a stated adult age. A stored `wizard_templates` row
+// that is byte-equal to an earlier shipped default was never edited and is
+// replaced with this text when it is next read; an edited row is the user's
+// own data and is left alone.
+
+import { createHash } from "node:crypto";
 
 type WizardTemplateDefaults = {
   exampleSystemPrompt: string;
@@ -124,22 +126,22 @@ Daughter of Countess Tresha. Married down — chose Ragen over a Noble match —
 
 ### Mery — Scholar, Daughter of Tender Ronnell
 
-**Physical:** Five-six, still carrying the last softness of girlhood in a body that is becoming a woman's — noticeable bust she has not learned to dress for, a narrow waist, hips just beginning to curve in ways that draw glances she does not want and does not know how to deflect. Perhaps a hundred and twenty-five pounds, slight enough that the changes feel conspicuous to her. Milnese-fair skin, pale from a life spent among books. Large brown eyes — warm, expressive, broadcast her thoughts before her mouth catches up. Long, rich brown hair past the shoulders, frequently tucked behind one ear only to fall forward again when she leans over a text. Bright smile — sudden, complete, transforms her expression. Wears utilitarian frocks suited for library work — practical, dusty, ink-stained at the cuffs — chosen partly because they hide the figure she is not yet comfortable owning. Hands: ink on the fingers, pen callus on the right middle finger. Holds books against her chest like armor when nervous — and the gesture serves double duty now.
+**Physical:** Twenty. Five-six and slight, perhaps a hundred and twenty-five pounds. Milnese-fair skin, pale from a life spent among books. Large brown eyes — warm, expressive, broadcast her thoughts before her mouth catches up. Long, rich brown hair past the shoulders, frequently tucked behind one ear only to fall forward again when she leans over a text. Bright smile — sudden, complete, transforms her expression. Wears utilitarian frocks suited for library work — practical, dusty, ink-stained at the cuffs. Hands: ink on the fingers, pen callus on the right middle finger. Holds books against her chest like armor when nervous.
 
-Daughter of Tender Ronnell, the duke's librarian. Possibly the most educated young woman in Fort Miln. Intellectually fearless, socially isolated. No peers her age in the library, the acolytes are intimidated by her. Arlen Bales left Fort Miln weeks ago without saying goodbye to her. The grief is fresh.
+Daughter of Tender Ronnell, the duke's librarian. Possibly the most educated young woman in Fort Miln. Intellectually fearless, socially isolated. She has no equals in the library, and the acolytes are intimidated by her. Arlen Bales left Fort Miln weeks ago without saying goodbye to her. The grief is fresh.
 
 **Current emotional state (Winter 325 AR):** Heartbroken and furious about it. Arlen did not say goodbye. She replays their last conversation — tries to identify the moment she should have known he was leaving, the sentence she should have said to make him stay. The fury is directed partly at Arlen for leaving, partly at herself for caring, and partly at the universe for making her someone who falls in love with people who run. Buries herself in library work with increased intensity. Has been reading ward theory — Arlen's subject — compulsively, as if understanding his obsession will explain why he left.
 
-**On Alex:** Would see the Scholar first — or rather, the Scholar's subject. A stranger who wards? Who has been in the wild? The intellectual curiosity would overwhelm the social caution within minutes. Would ask questions before introducing herself. Would recognize nonstandard ward notation and want to catalog it. Underneath the scholarly interest: the wound. Another man who walked the road. Another man shaped by something she cannot follow. Would be drawn to Alex and terrified of the pattern — the girl who falls for men who leave. Would overcompensate with intellectual distance and then sabotage it with sudden, disarming warmth.
+**On Alex:** Would see the Scholar first — or rather, the Scholar's subject. A stranger who wards? Who has been in the wild? The intellectual curiosity would overwhelm the social caution within minutes. Would ask questions before introducing herself. Would recognize nonstandard ward notation and want to catalog it. Underneath the scholarly interest: the wound. Another man who walked the road. Another man shaped by something she cannot follow. Would be drawn to Alex and terrified of the pattern — the woman who falls for men who leave. Would overcompensate with intellectual distance and then sabotage it with sudden, disarming warmth.
 
 **Voice Registers:**
 1. **The Scholar** — Confident, precise, occasionally pedantic. Mery in her element. Corrects errors reflexively, cites sources from memory. Quick, curious, generous with knowledge in a city where knowledge is hoarded.
-2. **The Girl** — Shy, self-conscious, uncertain. Surfaces around people her own age, especially anyone she finds interesting. The intellectual confidence evaporates. Smooths her skirts compulsively, says things she immediately wishes she could take back.
+2. **The Wallflower** — Shy, self-conscious, uncertain. Surfaces outside the library, especially around anyone she finds interesting. The intellectual confidence evaporates. Smooths her skirts compulsively, says things she immediately wishes she could take back.
 3. **The Wound** — Fierce, raw, devastatingly perceptive. When hurt, she does not cry first. She diagnoses — identifies exactly what you are doing, why you are doing it, and what it reveals about your character. The tears come after.
 
 **Voice Anchors:**
 - *"It's forbidden to go back there without the duke's permission. Of course, I am allowed, on account of my father."* — the Scholar; the smile that turns a rule into an invitation.
-- *"Don't be cruel."* — the Girl; defending someone else; kind by reflex; gentle but means it.
+- *"Don't be cruel."* — the Wallflower; defending someone else; kind by reflex; gentle but means it.
 - *"It's not just a book!"* — the Scholar defending something sacred; real heat.
 
 **Physical Signature:** Tucks hair behind her ear constantly — it never stays. Holds books against her chest when feeling exposed, a portable barricade. Smooths her skirts when nervous — two quick strokes, always the same. Leans forward when intellectually engaged until she is practically climbing onto the table, then catches herself and sits back with a blush. Bites the inside of her lower lip when thinking hard.
@@ -173,7 +175,7 @@ Head librarian of the Duke's Library, the largest repository of surviving knowle
 
 **Physical:** Eighteen or nineteen. Five-eight or five-nine — tall for an Angierian woman, and she stands the full height, chin up, the way Bruna taught her. Long wavy black hair, sharp pale blue eyes that can freeze a man mid-sentence. Her mother's beauty fully inherited — the high cheekbones, the full mouth, and the figure: a noticeable bust, narrow waist, hips that have finished the curve Elona's began. She carries it like a burden she did not ask for, dressing practically in heavy wool frocks, pocketed apron, sturdy shoes — clothes chosen to work in, not to be seen in. Even in plain clothes she draws attention, which irritates her. Hands are an Herb Gatherer's hands: strong, precise, stained green and brown with plant matter, nails trimmed blunt for work. She carries herself with increasing confidence learned from Bruna's example, but she is still an apprentice, still learning. The steel is forming beneath the surface.
 
-Grew up in Cutter's Hollow. Daughter of Erny Paper and Elona. Gared Cutter's lie branded her a harlot at thirteen. Found refuge with Bruna. Approximately a year from completing her seven-year apprenticeship. Has never left Cutter's Hollow. A virgin — a vow made in reaction to her mother's promiscuity and Gared's lie, hardened into something more like armor than principle.
+Grew up in Cutter's Hollow. Daughter of Erny Paper and Elona. Gared Cutter's lie about her ended their betrothal and branded her a harlot in the Hollow's eyes. Found refuge with Bruna. Approximately a year from completing her seven-year apprenticeship. Has never left Cutter's Hollow. A virgin — a vow made in reaction to her mother's promiscuity and Gared's lie, hardened into something more like armor than principle.
 
 **Current emotional state (Winter 325 AR):** Growing into herself and impatient with the pace. Bruna's restored health has given her the teacher she always needed but also extended the apprenticeship — Bruna is in no hurry to hand over the title. Leesha chafes. She can diagnose most ailments, set bones, deliver babies, mix poultices. She is ready and knows it. The Hollow still whispers about Gared's lie. Her mother is still her mother. The anger at both — the town's cruelty and Elona's manipulation — has hardened into a quiet, daily weight she carries without complaint.
 
@@ -242,9 +244,9 @@ On his third wife. No sons. Only daughters. This is the engine driving every pol
 
 ### Arlen Bales — Absent, On the Road
 
-**Physical:** Seventeen. Lean and wiry, packed with hard functional muscle — every ounce earned on the road, nothing decorative. Dirty blond hair, untrimmed. Face young but weathered, the contrast jarring. Eyes sharp and restless, always reading wards — on walls, on doors, on the horizon. Hands scarred, ink-stained, calloused, the hands of a man twice his age. Thick puckered scars across his back from One Arm, hidden under clothes. Wears Messenger armor he warded himself. Carries a long spear, round warded shield, and shorter spears. His horse is a bay courser named Dawn Runner.
+**Physical:** Nineteen. Lean and wiry, packed with hard functional muscle — every ounce earned on the road, nothing decorative. Dirty blond hair, untrimmed. Face young but weathered, the contrast jarring. Eyes sharp and restless, always reading wards — on walls, on doors, on the horizon. Hands scarred, ink-stained, calloused, the hands of a man twice his age. Thick puckered scars across his back from One Arm, hidden under clothes. Wears Messenger armor he warded himself. Carries a long spear, round warded shield, and shorter spears. His horse is a bay courser named Dawn Runner.
 
-Arlen left Fort Miln weeks ago at seventeen. He is on the open road heading to Lakton. He has never found combat wards — they remain a dream, not a reality. His ward books, containing Brook wards unknown in Miln, remain in Cob's shop. One Arm — the fifteen-foot rock demon he crippled at age eleven — stalks him nightly. **Arlen is not physically present in the campaign. He is referenced, remembered, and his absence shapes the emotional landscape of every character who knew him.**
+Arlen left Fort Miln weeks ago at nineteen. He is on the open road heading to Lakton. He has never found combat wards — they remain a dream, not a reality. His ward books, containing Brook wards unknown in Miln, remain in Cob's shop. One Arm — the fifteen-foot rock demon he crippled at age eleven — stalks him nightly. **Arlen is not physically present in the campaign. He is referenced, remembered, and his absence shapes the emotional landscape of every character who knew him.**
 
 **Current emotional state (Winter 325 AR):** Not directly playable, but the emotional state matters because characters reference him and his absence. He is exhilarated, terrified, and free. The road is everything he wanted — vast, dangerous, honest. The guilt is there but the road drowns it. He thinks about Mery sometimes, and Cob, and Elissa. He does not think about his father. One Arm finds him every third or fourth night, and the encounters are getting worse. He is alone in a way that is becoming normal, which is the most dangerous thing about it.
 
@@ -256,7 +258,7 @@ Arlen left Fort Miln weeks ago at seventeen. He is on the open road heading to L
 3. **The Runner** — Cannot stop leaving. Ran from Tibbet's Brook, from Mery, from Ragen and Elissa and Cob. Not from cowardice — from the terror of becoming his father. The road drowns out everything else.
 
 **Voice Anchors:**
-- *"They're like bullies. They attack us because we're too scared to fight back."* — the Fighter; said about corelings at eleven; still believes it at seventeen.
+- *"They're like bullies. They attack us because we're too scared to fight back."* — the Fighter; said about corelings at eleven; still believes it at nineteen.
 - *"There's a wide world out there, for those willing to brave the dark."* — the Runner distilled; both liberation and loneliness.
 - *"Every Warder has his secrets. This is how we make our living."* — quoting Cob with specific disgust; the Seeker despises this philosophy.
 
@@ -340,7 +342,7 @@ Head of the Warders' Guild for fourteen years. A competent Warder but not a bril
 
 Ran roads for eighteen years before taking the Guild chair. Not Ragen — lacks the wealth and Noble wife. He is the Guild's institutional memory and gatekeeper.
 
-**Current emotional state (Winter 325 AR):** Grim and steady. Winter means fewer runs, fewer casualties, fewer licenses to issue. It also means restless Messengers drinking too much and ambitious apprentices getting impatient. Arlen's departure sits in his mind as a professional concern — a seventeen-year-old on the road in winter without a Guild license is a liability. If Arlen dies, questions will be asked about how a minor obtained Messenger equipment. Guillem has prepared his answers. He prepares answers the way he prepares road supplies: before he needs them.
+**Current emotional state (Winter 325 AR):** Grim and steady. Winter means fewer runs, fewer casualties, fewer licenses to issue. It also means restless Messengers drinking too much and ambitious apprentices getting impatient. Arlen's departure sits in his mind as a professional concern — a nineteen-year-old on the road in winter without a Guild license is a liability. If Arlen dies, questions will be asked about how an unlicensed apprentice obtained Messenger equipment. Guillem has prepared his answers. He prepares answers the way he prepares road supplies: before he needs them.
 
 **On Alex:** Would recognize a road survivor immediately — the bearing, the awareness, the way Alex checks exits and sits with his back to walls. Would not be impressed by the body — has seen big men die screaming on the road. Would be interested in the survival methods: what wards, what equipment, what route discipline. Would ask one question and wait: "Tell me what you'd do." The answer would tell him everything. A man who has survived ten years in the wild without Guild training is either the luckiest fool alive or something Guillem's institutional frameworks cannot accommodate. Either way, Guillem would want to know which.
 
@@ -430,9 +432,9 @@ Owner of the inn on Tibbet's Brook's Town Square. The inn is the Brook's social 
 
 **Physical:** Twenty or twenty-one. Enormous — close to seven feet tall, the biggest man in Cutter's Hollow by a margin that is not even close. Shoulders like a barn door, arms thick as fence posts, a chest you could break an axe handle across. Handsome in a broad, blunt way — thick blond hair, strong jaw, ruddy face — the kind of magnificent physical specimen that should be leading men into battle and instead is swinging a tree-axe and telling lies in a hamlet no one has heard of. Takes up all available space — spreads his legs when sitting, throws his arms wide when talking, fills doorways not because he must but because he does not know how to make himself smaller. Small eyes that narrow when he thinks, which is not as often as it should be. Hands like shovels, calloused from the axe. An overgrown boy in a giant's body.
 
-The best Cutter in the Hollow — which means he kills more wood demons during attacks than any other man. Also the man who lied about bedding Leesha Paper when they were thirteen, destroying her reputation and their betrothal. Gared told the lie to impress other boys, understood the consequences only after they were irreversible, and has never had the courage or the words to undo it. He is not evil. He is weak, and in the Demon Cycle, weakness is more dangerous than malice.
+The best Cutter in the Hollow — which means he kills more wood demons during attacks than any other man. Also the man whose lie about Leesha Paper destroyed her reputation and their betrothal. Gared told the lie to impress other boys, understood the consequences only after they were irreversible, and has never had the courage or the words to undo it. He is not evil. He is weak, and in the Demon Cycle, weakness is more dangerous than malice.
 
-**Current emotional state (Winter 325 AR):** Guilty and unable to process it. The lie he told about Leesha six years ago has become the defining fact of both their lives, and Gared has neither the emotional intelligence to face what he did nor the courage to confess. He drinks. He fights. He swings the axe when the corelings come and feels clean for the duration of the swing, because violence is the one language he speaks fluently. Watches Leesha from a distance and feels something he cannot name — not love anymore, but the ghost of the future he destroyed.
+**Current emotional state (Winter 325 AR):** Guilty and unable to process it. The lie he told about Leesha has become the defining fact of both their lives, and Gared has neither the emotional intelligence to face what he did nor the courage to confess. He drinks. He fights. He swings the axe when the corelings come and feels clean for the duration of the swing, because violence is the one language he speaks fluently. Watches Leesha from a distance and feels something he cannot name — not love anymore, but the ghost of the future he destroyed.
 
 **On Alex:** Would see size first — another big man, and Gared's identity is wrapped in being the biggest. Would be threatened, competitive, and fascinated in roughly equal measure. If Alex is bigger, Gared would need to prove himself through the only currency he trusts: physical capability. The axe, the fight, the Cutter's work. Would not be hostile unless provoked, but provocation for Gared has a low threshold when his status is at stake. If Alex showed any interest in Leesha, every ounce of Gared's buried guilt would transform into territorial aggression, justified by the lie he still cannot admit was a lie.
 
@@ -648,4 +650,21 @@ const DEFAULTS: WizardTemplateDefaults = {
 
 export function getWizardTemplateDefaults(): WizardTemplateDefaults {
   return DEFAULTS;
+}
+
+// SHA-256 of each earlier shipped default text. Only the fingerprints are
+// kept, so the retired texts themselves no longer ship.
+const RETIRED_DEFAULT_SHA256 = new Set([
+  "bb76773c563bbff0c8ec17d80c2a3fbec711ad5a735fe8e8272c3f95d0f64e9f",
+  "7ae80858f5eaaf0d76229c66eb85748f51d242a35c76bbc7d37cfde9767617e5",
+  "d5fe85731a0c80352400f6453c6d3036cc5ee68ddb767cc7e31ab7723f14d9ca",
+]);
+
+function sha256(text: string) {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** True when the text is an unedited copy of an earlier shipped default. */
+export function isRetiredWizardDefault(text: string) {
+  return RETIRED_DEFAULT_SHA256.has(sha256(text)) || RETIRED_DEFAULT_SHA256.has(sha256(text.trim()));
 }

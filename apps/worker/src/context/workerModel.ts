@@ -4,14 +4,12 @@ import { recordSystemEvent, type SystemEventSource } from "../../../api/src/doma
 
 // Worker model resolution.
 //
-// Every pipeline worker used to resolve its Engine dial as
-// `resolveChatModelConfig(..., dial || fallback)?.id ?? fallback` — so a dial
-// naming a model that no longer resolves for the account (a custom-endpoint id
-// whose endpoint the user deleted, a catalog id retired without a dial
-// migration) silently ran the job on the deployment default while the run's
-// details and the audit status kept reporting the dial. The standing rule: "Never
-// silently override a user-facing setting." An unresolvable dial now FAILS the
-// run with a clear message and a warn `system_events` row pointing at the
+// A dial naming a model that no longer resolves for the account (a
+// custom-endpoint id whose endpoint the user deleted, a catalog id retired
+// without a dial migration) must not run the job on the deployment default
+// while the run's details and the audit status keep reporting the dial: a
+// user-facing setting is never overridden silently. An unresolvable dial FAILS
+// the run with a clear message and a warn `system_events` row pointing at the
 // Engine panel; the only fallback is the one that exists for an ABSENT dial
 // (the deployment default / the worker's shipped default), which is not a
 // substitution because nothing was chosen.

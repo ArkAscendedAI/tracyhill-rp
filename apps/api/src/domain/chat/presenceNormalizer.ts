@@ -2,6 +2,7 @@ import type { ChatRuntime } from "@tracyhill-rp/provider-runtime";
 import { openaiFastModeFor } from "@tracyhill-rp/model-catalog";
 
 import { recordSystemEvent } from "../system/systemEvents";
+import { splitNameList } from "./sceneParser";
 
 export interface PresenceNormalizerUsage {
   modelId: string;
@@ -51,9 +52,10 @@ function parseResult(raw: string): { present: string[]; presentUnaware: string[]
   return { present, presentUnaware: dedupedUnaware };
 }
 
-/** The raw comma split used whenever the model is not consulted, deduplicated. */
+/** The scene parser's list split, used whenever the model is not consulted: commas outside parentheses, the null
+ *  tokens dropped, deduplicated. */
 function commaSplit(s: string): string[] {
-  return [...new Set(s.split(",").map((x) => x.trim()).filter(Boolean))];
+  return splitNameList(s);
 }
 
 export async function runPresenceNormalizer(input: {
@@ -70,6 +72,8 @@ export async function runPresenceNormalizer(input: {
   sessionId?: string | null;
   // Session dial `openaiFastModeEnabled` (2026-09-09), resolved per model.
   openaiFastMode?: boolean | null;
+  /** Stops the model's call: the person's own stop, which is no degradation (no event, no fallback). */
+  signal?: AbortSignal;
 }): Promise<PresenceNormalizerResult> {
   const { runtime, modelId, roster, rawPresent, rawPresentUnaware, requestId, userId, sessionId } = input;
   const trimmedPresent = rawPresent.trim();
@@ -103,9 +107,11 @@ export async function runPresenceNormalizer(input: {
       cacheTtl: "off",
       speed: openaiFastModeFor(modelId, input.openaiFastMode),
       requestId: requestId ?? `presence-normalizer-${Date.now()}`,
+      signal: input.signal,
     }, {
       onStart: () => {},
       onDelta: (delta) => { responseText += delta; },
+      onReset: () => { responseText = ""; },
       onThinkingDelta: () => {},
       onComplete: (result) => {
         capturedUsage = {
@@ -116,6 +122,7 @@ export async function runPresenceNormalizer(input: {
       },
     });
   } catch (err) {
+    if (input.signal?.aborted) throw err;
     // Fall through to the raw split — but VISIBLY. This catch used to swallow
     // the error with no log or event, so a user typing "mara, brm" for
     // spell-correction got "brm" back with no signal the model was never

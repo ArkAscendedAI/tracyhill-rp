@@ -72,6 +72,7 @@ export function WorldTickDialog({ open, onClose, campaignId, campaignName, sessi
   );
 
   const tickMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (request: { campaignId: string; payload: Parameters<typeof tickWorld>[1] }) => tickWorld(request.campaignId, request.payload),
     onSuccess: (data, request) => {
       const wasUninitialized = !queryClient.getQueryData<NonNullable<typeof status>>(["world-status", request.campaignId])?.worldClock;
@@ -96,6 +97,7 @@ export function WorldTickDialog({ open, onClose, campaignId, campaignName, sessi
   } });
 
   const applyMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (request: { campaignId: string; runId: string; events: ProposedWorldEvent[] }) => applyWorldTick(request.campaignId, request.runId, request.events),
     onSuccess: (data, request) => {
       queryClient.setQueryData(["world-status", request.campaignId], data);

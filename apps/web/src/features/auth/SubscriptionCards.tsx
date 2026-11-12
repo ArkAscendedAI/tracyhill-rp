@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import type {
@@ -20,8 +20,8 @@ import {
   logoutSubscription,
   startSubscriptionLogin,
 } from "./subscriptionApi";
-import { describeConnectedSubscription, describeSubscriptionState, pastedCodeProblem } from "./subscriptionDisplay";
-import { startDeviceSignInPoll } from "./subscriptionPoll";
+import { describeConnectedSubscription, describeLinkedSubscription, describeSubscriptionState, pastedCodeProblem } from "./subscriptionDisplay";
+import { SUBSCRIPTION_VERIFY_POLL_MS, anyVerifying, startDeviceSignInPoll } from "./subscriptionPoll";
 
 // The Subscriptions area of the Providers dialog. One card per provider, each driving its own sign-in: Claude
 // hands the user a code to paste back ("paste-code"); ChatGPT's device flow
@@ -33,11 +33,12 @@ export const SUBSCRIPTIONS_QUERY_KEY = ["subscriptions"] as const;
 
 /**
  * The calls a set of cards drives: the account's own sign-ins here, or the server-wide ones that Admin: Server settings
- * → Shared keys passes in. Status reads ask the runner (`verify`), as the dialog always has.
+ * → Shared keys passes in. The list is read with `verify` once when the cards open and plainly after that; the device
+ * sign-in's status reads ask the runner (`verify`).
  */
 export type SubscriptionCalls = {
   queryKey: readonly unknown[];
-  list: () => Promise<SubscriptionsResponse>;
+  list: (options?: { verify?: boolean }) => Promise<SubscriptionsResponse>;
   start: (provider: SubscriptionProvider) => Promise<SubscriptionLoginStartResponse>;
   complete: (provider: SubscriptionProvider, payload: SubscriptionLoginCompleteRequest) => Promise<SubscriptionStatus>;
   cancel: (provider: SubscriptionProvider, payload: SubscriptionLoginCancelRequest) => Promise<SubscriptionStatus>;
@@ -47,7 +48,7 @@ export type SubscriptionCalls = {
 
 const ACCOUNT_CALLS: SubscriptionCalls = {
   queryKey: SUBSCRIPTIONS_QUERY_KEY,
-  list: () => getSubscriptions({ verify: true }),
+  list: (options) => getSubscriptions(options),
   start: (provider) => startSubscriptionLogin(provider),
   complete: (provider, payload) => completeSubscriptionLogin(provider, payload),
   cancel: (provider, payload) => cancelSubscriptionLogin(provider, payload),
@@ -67,12 +68,27 @@ export function startLoginMutationOptions(
   calls: SubscriptionCalls = ACCOUNT_CALLS,
 ) {
   return {
+    // The card prints the failure itself.
+    meta: { inlineError: true },
     mutationFn: () => calls.start(provider),
     onSuccess: card.onStarted,
     onError: (error: Error) => {
       card.onFailed(error.message);
       if (error instanceof ApiError && error.status === 409) void queryClient.invalidateQueries({ queryKey: calls.queryKey });
     },
+  };
+}
+
+/**
+ * The list's read for one opening of the cards: with `verify` until a verified read has answered, plain after that. The
+ * verified read starts the server's background check of each sign-in; the plain reads follow it.
+ */
+export function openingListRead(calls: Pick<SubscriptionCalls, "list">, opening: { verified: boolean }) {
+  return async () => {
+    const verify = !opening.verified;
+    const answer = await calls.list({ verify });
+    if (verify) opening.verified = true;
+    return answer;
   };
 }
 
@@ -124,17 +140,40 @@ const CARDS: CardCopy[] = [
   },
 ];
 
+/**
+ * The cards this set shows: those the list has a status for (all of them while the list loads), and among the
+ * server-wide cards only those with words for that view.
+ */
+function visibleCards(statuses: SubscriptionsResponse | null, shared: boolean): CardCopy[] {
+  return CARDS.filter((copy) => {
+    if (shared && !copy.sharedSubtitle) return false;
+    return !statuses || Boolean(statuses[copy.provider]);
+  });
+}
+
+/** The names of the cards shown, joined as a list: "Claude and ChatGPT". */
+function namesOf(cards: CardCopy[]): string {
+  const names = cards.map((copy) => copy.name);
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] ?? "";
+}
+
 export function SubscriptionCards({ open, seed, sharedServes, shared }: SubscriptionCardsProps) {
   const queryClient = useQueryClient();
   const cacheUserQuery = createUserScopedCacheWriter(queryClient);
   const calls = shared?.calls ?? ACCOUNT_CALLS;
+  // One verified read per opening of the cards; every read after it (the poll below, a refresh after a change) is plain.
+  const opening = useRef({ verified: false });
+  useEffect(() => { if (!open) opening.current.verified = false; }, [open]);
   const query = useQuery({
     queryKey: calls.queryKey,
-    queryFn: calls.list,
+    queryFn: openingListRead(calls, opening.current),
     enabled: open,
     retry: 1,
+    // While the server checks a sign-in in the background, read the list again until every check has ended.
+    refetchInterval: (current) => (anyVerifying(current.state.data) ? SUBSCRIPTION_VERIFY_POLL_MS : false),
   });
   const statuses = query.data ?? seed ?? null;
+  const cards = visibleCards(statuses, Boolean(shared));
 
   // A status returned by a write (complete, cancel, logout) or seen by the poll
   // lands in the cache at once and the list is refreshed from the server. A
@@ -152,7 +191,7 @@ export function SubscriptionCards({ open, seed, sharedServes, shared }: Subscrip
       <div className="section-head">
         <div>
           <p className="eyebrow">Subscriptions</p>
-          <h3>{shared ? "Shared Claude and ChatGPT sign-ins" : "Claude and ChatGPT subscriptions"}</h3>
+          <h3>{shared ? `Shared ${namesOf(cards)} sign-ins` : `${namesOf(cards)} subscriptions`}</h3>
         </div>
       </div>
       <p className="muted small-copy">
@@ -162,7 +201,7 @@ export function SubscriptionCards({ open, seed, sharedServes, shared }: Subscrip
       </p>
       {query.isLoading && !statuses ? <p className="muted small-copy">Loading subscription status…</p> : null}
       {query.isError ? <p className="muted small-copy">Subscription status could not be loaded.</p> : null}
-      {statuses ? CARDS.map((copy) => (
+      {statuses ? cards.map((copy) => (
         <SubscriptionCard
           key={copy.provider}
           copy={copy}
@@ -217,6 +256,7 @@ function SubscriptionCard({ copy, status, onStatus, calls, shared, servedByServe
     onFailed: setActionError,
   }, calls));
   const completeMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (payload: { loginId: string; code: string }) => calls.complete(provider, payload),
     onSuccess: (next) => {
       setLogin(null);
@@ -227,6 +267,7 @@ function SubscriptionCard({ copy, status, onStatus, calls, shared, servedByServe
     onError: (error) => setActionError(error.message),
   });
   const cancelMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (loginId: string) => calls.cancel(provider, { loginId }),
     // The abandoned sign-in's errors (a failed poll read, a rejected code) go with it.
     onSuccess: (next) => {
@@ -240,6 +281,7 @@ function SubscriptionCard({ copy, status, onStatus, calls, shared, servedByServe
     },
   });
   const logoutMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: () => calls.logout(provider),
     onSuccess: (next) => {
       setActionError(null);
@@ -278,6 +320,8 @@ function SubscriptionCard({ copy, status, onStatus, calls, shared, servedByServe
   }, [provider]);
 
   const busy = startMutation.isPending || completeMutation.isPending || cancelMutation.isPending || logoutMutation.isPending;
+  // The sentence that keeps Connect off, if any: the server-wide cards' until their ban warning is accepted.
+  const connectBlocked = shared?.connectBlocked ?? null;
   const finishCode = code.trim();
   // Text longer than a sign-in code is named here instead of the route's bare 400.
   const codeProblem = pastedCodeProblem(code);
@@ -298,6 +342,11 @@ function SubscriptionCard({ copy, status, onStatus, calls, shared, servedByServe
       ) : null}
       {!status.available ? (
         <p className="muted small-copy">Not available on this server.</p>
+      ) : !shared && status.linkedFrom ? (
+        <>
+          <p className="small-copy">{describeLinkedSubscription(status, copy.name)}</p>
+          {status.status === "connected" ? <p className="muted small-copy">{describeConnectedSubscription(status)}</p> : null}
+        </>
       ) : login ? (
         <>
           <ol className="subscription-steps">
@@ -360,12 +409,12 @@ function SubscriptionCard({ copy, status, onStatus, calls, shared, servedByServe
           {status.status === "expired" ? <p className="small-copy">Your sign-in expired. Sign in again.</p> : null}
           {codeExpired ? <p className="small-copy">The code expired. Start again.</p> : null}
           {actionError ?? status.lastError ? <p className="error">{actionError ?? status.lastError}</p> : null}
-          {shared?.connectBlocked ? <p className="muted small-copy">{shared.connectBlocked}</p> : null}
+          {connectBlocked ? <p className="muted small-copy">{connectBlocked}</p> : null}
           <div className="row gap-sm wrap-row">
             <button
               type="button"
               aria-label={`Connect ${copy.name} subscription`}
-              disabled={busy || Boolean(shared?.connectBlocked)}
+              disabled={busy || Boolean(connectBlocked)}
               onClick={() => {
                 setActionError(null);
                 setCodeExpired(false);

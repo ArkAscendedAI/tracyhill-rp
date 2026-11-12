@@ -2,14 +2,19 @@ import { z } from "zod";
 
 import { subscriptionsResponseSchema } from "./subscriptions";
 
-export const providerIdSchema = z.enum(["anthropic", "claude-code", "codex-bridge", "deepseek", "fireworks", "gmicloud", "google", "moonshot", "openai", "xai", "xiaomi", "zai"]);
+export const providerIdSchema = z.enum([
+  "anthropic", "claude-code", "codex-bridge", "deepseek", "fireworks", "gmicloud", "google", "moonshot", "openai", "xai", "xiaomi", "zai",
+]);
 
 export type ProviderId = z.infer<typeof providerIdSchema>;
 
 // Bridge providers are configured server-side (env), never per user — the API
 // rejects a per-user key for them. Shared here so clients and the service agree
 // on the set instead of each carrying its own copy.
-export const SERVER_MANAGED_PROVIDER_IDS = ["claude-code", "codex-bridge"] as const satisfies readonly ProviderId[];
+export const SERVER_MANAGED_PROVIDER_IDS = [
+  "claude-code",
+  "codex-bridge",
+] as const satisfies readonly ProviderId[];
 export type ServerManagedProviderId = (typeof SERVER_MANAGED_PROVIDER_IDS)[number];
 export type UserManagedProviderId = Exclude<ProviderId, ServerManagedProviderId>;
 
@@ -17,7 +22,8 @@ export function isServerManagedProvider(provider: ProviderId): provider is Serve
   return (SERVER_MANAGED_PROVIDER_IDS as readonly ProviderId[]).includes(provider);
 }
 
-export const providerKeySourceSchema = z.enum(["none", "user", "server"]);
+// "linked": a subscription provider served by another account's sign-in, which an operator linked to this account.
+export const providerKeySourceSchema = z.enum(["none", "user", "server", "linked"]);
 
 export type ProviderKeySource = z.infer<typeof providerKeySourceSchema>;
 
@@ -84,8 +90,13 @@ export const providerKeyListResponseSchema = z.object({
   // and fixtures typed by this schema's output stay valid; the server always
   // sets it. The two bridge entries of `providers` above report
   // `source:"user", configured:true` only while the matching connection is
-  // `connected`, which is what every picker keys on.
+  // `connected` (`source:"linked"` while a linked account's connection is),
+  // which is what every picker keys on.
   subscriptions: subscriptionsResponseSchema.optional(),
+  // Whether the server has a local embeddings endpoint (LOCAL_EMBEDDING_URL), which makes the `local:` embedding models
+  // work for every account. A client choosing an account's starting embedding model needs it. Optional, like
+  // `subscriptions`; the server always sets it.
+  localEmbeddings: z.boolean().optional(),
 });
 
 export type ProviderKeyListResponse = z.infer<typeof providerKeyListResponseSchema>;

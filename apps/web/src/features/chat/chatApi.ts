@@ -1,6 +1,5 @@
 import type {
   ChatSendRequest,
-  GenerateImageRequest,
   ChatStreamEvent,
   SceneOutlineResponse,
   SessionDetailResponse,
@@ -9,8 +8,8 @@ import type {
 } from "@tracyhill-rp/contracts";
 import { chatStreamEventSchema, messageContextSnapshotResponseSchema } from "@tracyhill-rp/contracts";
 
-import { ApiError, apiFetch } from "../../shared/api/client";
-
+import { ApiError, apiFetch, apiFetchResponse } from "../../shared/api/client";
+import { startJob, type StartJobOptions } from "../../shared/api/jobs";
 
 // Default load returns the newest window + pagination + sessionStats; pass
 // `before` (the current oldest sortOrder) to fetch the previous window only, or
@@ -71,8 +70,6 @@ export function reconcileMessageRange(
   return result;
 }
 
-// Scene/date outline: location + in-world date/time per active scene-bearing
-// message — small payload independent of the transcript window.
 /**
  * A reply's stored context snapshot: the `response.context` of the turn
  * that produced it, kept for the session's newest 50 replies. 404 when the reply has none.
@@ -83,6 +80,8 @@ export async function getMessageContextSnapshot(sessionId: string, messageId: st
   return messageContextSnapshotResponseSchema.parse(body);
 }
 
+// Scene/date outline: location + in-world date/time per active scene-bearing
+// message — small payload independent of the transcript window.
 export function getSceneOutline(sessionId: string) {
   return apiFetch<SceneOutlineResponse>(`/api/chat/sessions/${sessionId}/scene-outline`, { method: "GET" });
 }
@@ -129,15 +128,18 @@ export function isChatChangedRefusal(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 409 || error.status === 428);
 }
 
-export function resolveSceneValidation(
+/**
+ * Settles a reply's scene where the validator disagreed: the reply's own ("main"), the validator's, or the person's
+ * list ("user"), which a model reads in the job. The first two come back done in the start's answer. The job's result is
+ * the corrected scene; the reply's new scene is read with the session.
+ */
+export function startSceneResolveJob(
   sessionId: string,
   messageId: string,
   payload: { choice: "main" | "validator" | "user"; userPresent?: string; userPresentUnaware?: string },
+  options?: StartJobOptions,
 ) {
-  return apiFetch<{ detail: SessionDetailResponse; correctedScene: { location: string; present: string[]; presentUnaware: string[] } }>(
-    `/api/chat/sessions/${sessionId}/messages/${messageId}/scene-resolve`,
-    { method: "POST", body: JSON.stringify(payload) },
-  );
+  return startJob("scene-resolve", `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/scene-resolve-jobs`, payload, options);
 }
 
 export function editSceneMetadata(
@@ -190,21 +192,14 @@ async function streamChatSse(
   onEvent: (event: ChatStreamEvent) => void,
 ) {
   try {
-    const res = await fetch(path, {
+    // The shared boundary: the CSRF, content-type and presence headers, and a 401 raises the re-login overlay; a
+    // refused request throws ApiError with its status.
+    const res = await apiFetchResponse(path, {
       method: "POST",
-      credentials: "include",
-      headers: {
-        // CSRF fallback header, same as every apiFetch call.
-        "x-requested-with": "XMLHttpRequest",
-        "content-type": "application/json",
-        "x-request-id": requestId,
-      },
+      headers: { "x-request-id": requestId },
       body: JSON.stringify(payload),
     });
-    if (!res.ok || !res.body) {
-      const data = await res.json().catch(() => ({ error: "chat request failed" }));
-      throw new Error(data.error ?? "chat request failed");
-    }
+    if (!res.body) throw new Error("chat request failed");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -224,9 +219,9 @@ async function streamChatSse(
         const raw = parseSseChunk(chunk);
         if (raw) {
           // Lenient parse: an unknown event type from a newer server build must
-          // be SKIPPED, not kill the stream (same class as the 05-22 session-
-          // list fix). Known-but-malformed events are also skipped — terminal
-          // tracking below catches a stream that ends without a valid terminal.
+          // be SKIPPED, not kill the stream. Known-but-malformed events are also
+          // skipped — terminal tracking below catches a stream that ends without
+          // a valid terminal.
           const parsed = chatStreamEventSchema.safeParse(raw);
           if (parsed.success) {
             if (parsed.data.type === "response.completed" || parsed.data.type === "response.error") terminalSeen = true;
@@ -247,13 +242,6 @@ export function stopSessionResponse(sessionId: string, requestId: string) {
   return apiFetch<StopChatStreamResponse>(`/api/chat/sessions/${sessionId}/stream/stop`, {
     method: "POST",
     body: JSON.stringify({ requestId }),
-  });
-}
-
-export function generateSessionImage(sessionId: string, payload: GenerateImageRequest) {
-  return apiFetch<SessionDetailResponse>(`/api/images/sessions/${sessionId}/generate`, {
-    method: "POST",
-    body: JSON.stringify(payload),
   });
 }
 

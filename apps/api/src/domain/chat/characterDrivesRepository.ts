@@ -22,12 +22,7 @@ export interface DriveUpsertInput {
 
 type DriveRow = typeof characterDrives.$inferSelect;
 
-// Tolerant parse: a malformed column falls back to the field's empty default
-// rather than throwing mid-turn (agenda assembly must never crash a chat turn).
-// The fallback is REPORTED through `onMalformed` — a corrupt sheet silently
-// vanishing from <character_agendas> and the Drives panel was exactly the
-// silent-failure class the watchdog exists for.
-/** The stored columns as an unvalidated sheet (the repair tool clamps this). */
+/** The stored columns as an unvalidated sheet, and the columns that did not parse. */
 export function rawSheetFromRow(row: DriveRow): { raw: Record<string, unknown>; syntaxErrors: string[] } {
   const syntaxErrors: string[] = [];
   const parseColumn = (text: string | null, fallback: unknown): unknown => {
@@ -48,13 +43,17 @@ export function rawSheetFromRow(row: DriveRow): { raw: Record<string, unknown>; 
   };
 }
 
+// Tolerant parse: a malformed column falls back to the field's empty default
+// rather than throwing mid-turn (agenda assembly must never crash a chat turn).
+// The fallback is REPORTED through `onMalformed`, so a corrupt sheet does not
+// silently vanish from <character_agendas> and the Drives panel.
 function rowToSheet(row: DriveRow, onMalformed: (issues: string) => void): DriveSheet {
   const { raw, syntaxErrors } = rawSheetFromRow(row);
   const parsed = driveSheetSchema.safeParse(raw);
   if (syntaxErrors.length) onMalformed(syntaxErrors.join("; "));
   if (parsed.success) return parsed.data;
   // Over-long text or lists: serve the sheet shortened to the limits instead of
-  // blanking it whole (2026-09-27 — a single long want used to empty every
+  // blanking it whole (one long want would otherwise empty every
   // want, goal and concealment on read). The alert stays until the stored row
   // is repaired.
   const { sheet: clampedSheet, clamped } = clampDriveSheet(raw);
@@ -83,13 +82,13 @@ export class CharacterDrivesRepository {
   constructor(private readonly db: DatabaseClient["db"]) {}
 
   private rowToRecord = (row: DriveRow): DriveRecord => {
-    const scheme = row.schemeJson ? antagonistSchemeSchema.safeParse(safeJson(row.schemeJson, null)) : null;
+    const scheme = row.schemeJson ? this.readScheme(row) : null;
     return {
       campaignId: row.campaignId,
       characterName: row.characterName,
       sheet: rowToSheet(row, (issues) => this.reportMalformedSheet(row, issues)),
       sealed: row.sealed === 1,
-      scheme: scheme?.success ? scheme.data : null,
+      scheme,
       lastUpdatedTurn: row.lastUpdatedTurn ?? null,
       lastUpdatedMessageId: row.lastUpdatedMessageId ?? null,
       source: row.source,
@@ -119,6 +118,20 @@ export class CharacterDrivesRepository {
       campaignId,
       details: { characterName, source, clamped },
     }));
+  }
+
+  /** The stored scheme, or null when it does not parse or no longer passes the schema; that case is reported as a
+   *  malformed sheet, since every reader then treats the character as having no scheme. */
+  private readScheme(row: DriveRow): DriveRecord["scheme"] {
+    let raw: unknown;
+    try { raw = JSON.parse(row.schemeJson!); } catch {
+      this.reportMalformedSheet(row, "scheme: not valid JSON");
+      return null;
+    }
+    const parsed = antagonistSchemeSchema.safeParse(raw);
+    if (parsed.success) return parsed.data;
+    this.reportMalformedSheet(row, `scheme: ${parsed.error.issues.map((i) => `${i.path.join(".") || "scheme"}: ${i.message}`).join("; ").slice(0, 300)}`);
+    return null;
   }
 
   private reportMalformedSheet(row: DriveRow, issues: string) {
@@ -255,9 +268,4 @@ export class CharacterDrivesRepository {
       ))
       .get();
   }
-}
-
-function safeJson<T>(value: string | null | undefined, fallback: T): T {
-  if (!value) return fallback;
-  try { return JSON.parse(value) as T; } catch { return fallback; }
 }

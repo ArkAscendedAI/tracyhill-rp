@@ -13,6 +13,8 @@ export function createCampaignRoutes(campaigns: CampaignService, users: UserRepo
   router.post("/", controller.create);
   router.get("/:campaignId/versions", controller.listVersions);
   router.post("/:campaignId/versions/:version/restore", controller.restoreVersion);
+  router.get("/:campaignId/perspective", controller.getPerspective);
+  router.post("/:campaignId/perspective", controller.switchPerspective);
   router.patch("/:campaignId", controller.update);
   router.delete("/:campaignId", controller.remove);
   return router;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { currentUserSchema } from "./auth";
+import { messageRoleSchema } from "./common";
 import { contextSettingsUpdateSchema } from "./context";
 
 export const sessionThinkingModeSchema = z.enum(["off", "enabled", "adaptive"]);
@@ -67,7 +68,7 @@ export const workspaceSearchResultSchema = z.object({
   sessionId: z.string(),
   sessionName: z.string(),
   messageId: z.string().nullable(),
-  role: z.enum(["user", "assistant"]).nullable(),
+  role: messageRoleSchema.nullable(),
   excerpt: z.string(),
   updatedAt: z.string(),
 });
@@ -142,4 +143,3 @@ export const updateWorkspacePreferencesRequestSchema = z.object({
 });
 
 export type UpdateWorkspacePreferencesRequest = z.infer<typeof updateWorkspacePreferencesRequestSchema>;
-

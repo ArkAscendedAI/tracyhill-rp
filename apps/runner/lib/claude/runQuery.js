@@ -1,13 +1,13 @@
 import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 
-// Ported from an earlier standalone bridge and agent service
-// (buildSessionOpts + the SDK message loop), collapsed into one hop: the Agent SDK runs
-// the unmodified Claude Code binary directly, under the calling user's own home.
+// One hop: the Agent SDK runs the unmodified Claude Code binary directly, under
+// the calling user's own home.
 //
 // NormEvent shapes yielded:
 //   {type:"text_delta", text} · {type:"thinking_delta", text} · {type:"thinking_start"}
 //   {type:"text_start"} · {type:"block_stop"} · {type:"done", usage, model, sessionId, cost, duration}
-//   {type:"error", message}
+//   {type:"error", message, errorType?}  (errorType "authentication_error": the sign-in is missing or has expired)
+//   An error may follow text: the reply failed partway and is not a finished one.
 
 // The bridge flattens history into one user message with log-style turn markers;
 // the model sometimes mimics the scaffolding and continues past its own turn.
@@ -15,11 +15,12 @@ import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 const STOP_LITERALS = ["</assistant>", "<user>", "<assistant>"];
 const STOP_REGEX = /=== TURN \d+: (USER|ASSISTANT) ===/;
 const HOLDBACK = 32;
-// No real model output for this long means a zombie query (the v1 service's stall
-// watchdog, 2026-07-10): interrupt so callers fail in minutes, not tens of minutes.
+// No real model output for this long means a zombie query: interrupt so callers
+// fail in minutes, not tens of minutes.
 // Known-legit silence (a huge adaptive-thinking prompt ingesting) tops out ~4-5 min.
 export const STALL_MS = 8 * 60_000;
-const ADAPTIVE_DEFAULT = /^claude-(opus-4-7|opus-4-8|opus-5|sonnet-5|fable)/;
+const SYNTHETIC_MODEL = "<synthetic>";
+const ADAPTIVE_DEFAULT = /^claude-(opus-4-7|opus-4-8|opus-5|sonnet-5|haiku-5|fable)/;
 
 export function findEarliestStopToken(buf) {
   let earliest = -1;
@@ -32,7 +33,7 @@ export function findEarliestStopToken(buf) {
   return earliest;
 }
 
-/** The v1 service's bridge session options, plus SDK isolation (no settings, no tools, no transcript on disk). */
+/** The session options of a chat turn, with SDK isolation (no settings, no tools, no transcript on disk). */
 export function buildQueryOptions({ cwd, env, wrapperPath, systemPromptOverride, model, effort, thinking, stderr }) {
   const opts = {
     cwd,
@@ -42,6 +43,8 @@ export function buildQueryOptions({ cwd, env, wrapperPath, systemPromptOverride,
     allowedTools: [],
     tools: [],
     settingSources: [],
+    // MCP servers only from this config, which names none.
+    strictMcpConfig: true,
     permissionMode: "bypassPermissions",
     allowDangerouslySkipPermissions: true,
     maxTurns: 1,
@@ -72,6 +75,25 @@ export function messagesToAsyncIterable(messages) {
   })();
 }
 
+/**
+ * The visible note for a reply that ended with thinking and no text, worded by the stop reason the API reported:
+ * the output allowance spent before any text, a refusal, or a reason the API didn't give. Callers that parse replies
+ * read the stop reason itself, never this text.
+ */
+export function thinkingOnlyNote(stopReason) {
+  if (stopReason === "max_tokens") return "\n\n*[The reply ran out of room: the model used its whole output allowance thinking and wrote no text. Please retry.]*\n";
+  if (stopReason === "refusal") return "\n\n*[The model declined to answer this request.]*\n";
+  return "\n\n*[The reply ended with thinking and no text. Please retry.]*\n";
+}
+
+// The SDK's codes (SDKAssistantMessage.error) for a turn the CLI could not run because its sign-in is missing, has
+// expired or is not allowed: the account's owner has to sign in again.
+const SIGN_IN_ERRORS = new Set(["authentication_failed", "oauth_org_not_allowed"]);
+
+export function isSignInFailure(code, apiErrorStatus) {
+  return SIGN_IN_ERRORS.has(code) || apiErrorStatus === 401;
+}
+
 /** SDK message → the agent-service event vocabulary the bridge logic below consumes. */
 export function translateSdkMessage(msg) {
   const out = [];
@@ -83,16 +105,26 @@ export function translateSdkMessage(msg) {
       if (evt.delta.type === "thinking_delta") out.push(["thinking_delta", { text: evt.delta.thinking }]);
       else if (evt.delta.type === "text_delta") out.push(["text_delta", { text: evt.delta.text }]);
     } else if (evt.type === "content_block_stop") out.push(["block_stop", {}]);
+    else if (evt.type === "message_delta" && evt.delta?.stop_reason) out.push(["stop_reason", { reason: evt.delta.stop_reason }]);
   } else if (msg.type === "assistant" && msg.message?.content) {
     const servedModel = msg.message.model || null;
     for (const block of msg.message.content) {
       if (block.type === "text") out.push(["text", { content: block.text, model: servedModel }]);
       else if (block.type === "thinking") out.push(["thinking", { content: block.thinking, model: servedModel }]);
     }
+    if (msg.message.stop_reason) out.push(["stop_reason", { reason: msg.message.stop_reason }]);
+    // A turn that ended on an API error (no sign-in, an expired one, a refused request) arrives as one synthetic
+    // assistant message carrying the error's code, its text never streamed.
+    if (msg.error) {
+      const text = msg.message.content.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
+      out.push(["api_error", { code: msg.error, text }]);
+    }
   } else if (msg.type === "result") {
     out.push(["result", {
       subtype: msg.subtype, usage: msg.usage, cost: msg.total_cost_usd, duration: msg.duration_ms,
       sessionId: msg.session_id, errors: Array.isArray(msg.errors) ? msg.errors : null, result: msg.result,
+      // subtype "success" with is_error: the turn ended on an API error, whose text is in `result`.
+      isError: msg.is_error === true, apiErrorStatus: msg.api_error_status ?? null,
     }]);
   } else if (msg.type === "system" && msg.subtype === "init") {
     out.push(["system", { model: msg.model, sessionId: msg.session_id }]);
@@ -124,6 +156,10 @@ export async function* runQuery({ messages, systemPromptOverride, thinking, mode
   let hasThinking = false;
   let streamedThinking = false;
   let servedModel = null;
+  // Why the model stopped, as the API reported it ("end_turn", "max_tokens", "refusal", …): null until it says.
+  let stopReason = null;
+  // The synthetic message's error code and text when the turn ended on an API error.
+  let apiError = null;
   let lastRealAt = Date.now();
   const stallTimer = setInterval(() => {
     if (Date.now() - lastRealAt <= STALL_MS) return;
@@ -214,7 +250,14 @@ export async function* runQuery({ messages, systemPromptOverride, thinking, mode
             break;
           case "text":
           case "system":
-            if (data?.model) servedModel = data.model;
+            // The CLI's own notices (a stream that failed, a sign-in error) come as messages from "<synthetic>".
+            if (data?.model && data.model !== SYNTHETIC_MODEL) servedModel = data.model;
+            break;
+          case "stop_reason":
+            stopReason = data.reason;
+            break;
+          case "api_error":
+            apiError = data;
             break;
           case "result": {
             resultEmitted = true;
@@ -229,9 +272,29 @@ export async function* runQuery({ messages, systemPromptOverride, thinking, mode
               yield { type: "error", message: `Claude Code query ended with ${data.subtype}: ${detail}` };
               break;
             }
+            if ((data?.isError || apiError) && !hasText && !hasThinking) {
+              // The turn ended on an API error before any content, reported as subtype "success" with is_error and a
+              // synthetic message (stop reason "stop_sequence", no usage). Completing it would save an empty reply.
+              errored = true;
+              const detail = (typeof data.result === "string" && data.result.trim()) || apiError?.text || apiError?.code || "no detail";
+              if (isSignInFailure(apiError?.code, data?.apiErrorStatus)) {
+                yield { type: "error", errorType: "authentication_error", message: `The Claude sign-in is missing or has expired: ${detail}` };
+              } else {
+                yield { type: "error", message: `Claude Code query ended on an API error${data?.apiErrorStatus ? ` (HTTP ${data.apiErrorStatus})` : ""}: ${detail}` };
+              }
+              break;
+            }
+            if (failed || data?.isError || apiError) {
+              // The reply started and then failed (the connection to the API lost, a server error mid-reply, the CLI
+              // stopping): the text sent so far is not a finished reply, so the turn ends as an error, never a success.
+              errored = true;
+              const detail = data.errors?.length ? data.errors.join("; ") : ((typeof data.result === "string" && data.result.trim()) || apiError?.text || apiError?.code || data.subtype || "no detail");
+              yield { type: "error", message: `The reply stopped partway: ${detail}` };
+              break;
+            }
             if (!hasText && hasThinking) {
-              log("[claude] result with thinking but no text — likely a content filter");
-              yield* emitText("\n\n*[Response was interrupted — only thinking was produced. The text may have been blocked by a content filter. Please retry.]*\n");
+              log(`[claude] result with thinking but no text (stop reason: ${stopReason ?? "not reported"})`);
+              yield* emitText(thinkingOnlyNote(stopReason));
               if (inBlock) { yield { type: "block_stop" }; inBlock = null; }
             }
             yield {
@@ -241,6 +304,7 @@ export async function* runQuery({ messages, systemPromptOverride, thinking, mode
               sessionId: data?.sessionId || null,
               cost: data?.cost ?? null,
               duration: data?.duration ?? null,
+              stopReason,
             };
             break;
           }

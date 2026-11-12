@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { antagonistSchemeSchema } from "./drives";
 
-// Living World Phase 2 — world tick (offscreen simulation) + scheduled beats.
+// World tick (offscreen simulation) + scheduled beats.
 
 const worldEventVisibilitySchema = z.enum(["hidden", "rumored", "observable"]);
 
@@ -243,9 +243,8 @@ export const worldStatusResponseSchema = z.object({
 });
 export type WorldStatusResponse = z.infer<typeof worldStatusResponseSchema>;
 
-/** `/api/world/campaigns/:id/adversarial` — phase-7 producer state (admin-only
- *  server-side). Added 2026-09-02 so the web client no longer
- *  hand-writes the shape. Mirrors `worldService.inspectAdversarial`. */
+/** `/api/world/campaigns/:id/adversarial`: what the adversarial producers have
+ *  written (admin-only server-side). Mirrors `worldService.inspectAdversarial`. */
 export const adversarialInspectResponseSchema = z.object({
   worldStance: z.number().int(),
   threats: z.array(z.object({ id: z.string(), sourceCharacter: z.string(), target: z.string(), statedAct: z.string(), opportunitiesRemaining: z.number().int() })),

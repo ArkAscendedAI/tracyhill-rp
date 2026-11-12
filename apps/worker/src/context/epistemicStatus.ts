@@ -2,22 +2,20 @@
  * Shared epistemic-status discipline for every worker prompt that writes canon
  * from the transcript.
  *
- * WHY THIS EXISTS. All of these prompts treated "the transcript is the sole
- * source of truth" as "text in the transcript is fact." In a campaign with
- * reality-warping artifacts, forced visions, telepaths and shapeshifters those come apart
- * constantly, and it produced the two largest canon repairs this project has
- * needed:
+ * WHY THIS EXISTS. "The transcript is the sole source of truth" does not mean
+ * "text in the transcript is fact." In a campaign with reality-warping
+ * artifacts, forced visions, telepaths and shapeshifters those come apart
+ * constantly:
  *
- *   - A character's sincere false belief (she had killed her father) plus an
- *     illusion she attacked believing it real, both recorded as flat history
- *     across three entries. She then repeated it for months because retrieval
- *     kept handing the model the wrong version.
- *   - A death staged inside a forced vision recorded as real history. The
- *     reveal naming it a projection sat FOUR messages after the death scene —
- *     a worker whose window ended in that gap could not have known.
+ *   - A character's sincere false belief, or an illusion she attacks believing
+ *     it real, recorded as flat history. Retrieval then keeps handing the model
+ *     the wrong version.
+ *   - A death staged inside a forced vision recorded as real history, when the
+ *     reveal naming it a projection sits a few messages after the death scene,
+ *     outside the worker's window.
  *
- * Both were well-formed ops with valid basis quotes. Every rule in the prompts
- * was satisfied. Nothing asked whether the event happened.
+ * Both are well-formed ops with valid basis quotes that satisfy every other
+ * rule in the prompts. This discipline asks whether the event happened.
  *
  * ESCAPE HATCH, DELIBERATELY CLOSED. The final paragraph is not filler. A
  * positivity-biased model handed "be careful what you record as real" will

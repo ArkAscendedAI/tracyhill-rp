@@ -1,5 +1,5 @@
-import { pipelineInputsForRun, settledSourceForRun, settledEvidence } from "./settledSourceGuard";
-import type { PipelineTranscriptInput, PipelineTranscriptManifest } from "../../../api/src/domain/chat/pipelineTranscriptInput";
+import { pipelineInputsForRun, settledSourceForRun, settledEvidence, SettledSourceChangedError } from "./settledSourceGuard";
+import { HELD_INPUT_MARK, PipelineInputChangedError, type PipelineTranscriptInput, type PipelineTranscriptManifest } from "../../../api/src/domain/chat/pipelineTranscriptInput";
 import { getConfiguredDefaultModelId, openaiFastModeFor, workerEffortFor, workerThinkingModeFor } from "@tracyhill-rp/model-catalog";
 import { createDatabaseClient, migrateDatabase } from "@tracyhill-rp/db";
 import { createLogger } from "@tracyhill-rp/logging";
@@ -14,7 +14,7 @@ import { EmbeddingService, buildEmbeddingProviders } from "../../../api/src/doma
 import { PipelineRunRepository } from "../../../api/src/domain/pipeline/pipelineRunRepository";
 import { AuditFindingRepository, fingerprintFinding, type AuditFindingRow } from "../../../api/src/domain/pipeline/auditFindingRepository";
 import { listActiveOffscreen, supersedeOffscreenEntry } from "../../../api/src/domain/world/offscreen";
-import { MessageRepository } from "../../../api/src/domain/chat/messageRepository";
+import { EVIDENCE_SEARCH_MAX_TERMS, MessageRepository, evidenceSearchTerms, evidenceStem, type EvidenceSearchTerm } from "../../../api/src/domain/chat/messageRepository";
 import { SessionRepository } from "../../../api/src/domain/workspace/sessionRepository";
 import { CampaignRepository } from "../../../api/src/domain/campaigns/campaignRepository";
 import { CustomEndpointRepository } from "../../../api/src/domain/providerKeys/customEndpointRepository";
@@ -27,17 +27,33 @@ import { estimateTokens } from "../../../api/src/domain/context/lorebookTokenEst
 import { recordSystemEvent } from "../../../api/src/domain/system/systemEvents";
 import { withRetry, withDeadline, withTimeout, WORKER_LLM_DEADLINE_MS, isResumableError, resumeCooldownMs, MAX_RESUME_ATTEMPTS } from "../pipeline/retryHelper";
 import { EPISTEMIC_STATUS_RULE, EPISTEMIC_STATUS_VERDICT_RULE } from "./epistemicStatus";
+import { KNOWER_RULE } from "./knowerRule";
 import { stripOocBlocks } from "../../../api/src/domain/context/stripOoc";
 import { createId } from "../../../api/src/lib/ids";
 import { canonSourceVersion } from "./canonSourceVersion";
 import { resolveWorkerModel } from "./workerModel";
+import { resolveChatModelConfig } from "../../../api/src/domain/providerKeys/chatModelConfig";
+import {
+  AuditCapacityError, DEFAULT_AUDIT_INPUT_CEILING_CHARS, auditInputCeilingChars, buildEntityIndex, clusterEntriesByEntity,
+  clusterSignature, entryAliases, groupLedgerClaims, packReduceShards, runPool, type LedgerRow,
+} from "./auditEntities";
 import { resolveCampaignEmbedModel } from "../../../api/src/domain/context/embedModelResolver";
 import { sanitizeCreateTag } from "../../../api/src/domain/context/lorebookTags";
 import { mergeKeyLists, normalizeKeyList } from "../../../api/src/domain/context/lorebookKeys";
 import { normalizeKnownBy } from "../../../api/src/domain/context/lorebookKnownBy";
+import { knowerNameKey } from "../../../api/src/domain/context/knowers";
 import { KeyCapNotes, type KeyCapNote } from "./keyCapNotes";
+import { SceneWideKeyNotes, SceneWideKeys, isRecordTag, playerNamesOf, type SceneWideKeySummary } from "../../../api/src/domain/context/sceneWideKeys";
+import { characterBaseName, isNowEntry } from "../../../api/src/domain/context/characterNow";
+import {
+  addCharacterNowTallies, characterFormsByPerson, characterNowChanged, characterOpCaps, characterPersonKey, emptyCharacterNowTallies,
+  isNowEntryName, normalizeCharacterNowOps, type CharacterNowNote, type CharacterNowTallies,
+} from "./characterNowWrites";
+import { canonicalKnowerOps, findOversizeOps, parseRoster, type DiffOp, type OversizeItem } from "./rollingDiffWorker";
+import { appearedMark } from "./rollingDiffSelection";
 import { countHeldByReason, describeHeldOps, type HeldOp } from "./heldOps";
 import { workerDisableRefusal } from "./workerDisable";
+import { canonRead } from "./transcriptSpan";
 
 // Campaign Audit.
 // Full-history reconciliation with NO watermarks: every FULL run re-reads the
@@ -52,13 +68,19 @@ const CHUNK_MAX_CHARS = 50_000;
 // buildLookahead). ~16% overhead on a 50k window; the reframing that changes an
 // event's meaning lands within a few messages of it in practice.
 const LOOKAHEAD_MAX_CHARS = 8_000;
+// Per-call targets for the map's clusters and the reduce's entity groups. Both shrink to the audit model's input
+// window when it is smaller (auditInputCeilingChars); a bigger campaign adds calls, never input to one call.
 const CLUSTER_MAX_CHARS = 200_000;
+const REDUCE_SHARD_MAX_CHARS = 150_000;
+// Map clusters and reduce groups are independent calls and run this many at a time. One Codex or Claude sign-in
+// already serves several campaigns' audits and the composer at once.
+const AUDIT_PARALLEL_CALLS = 3;
 const RELEVANT_ENTRIES_PER_CHUNK = 150;
 // Per-entry view in the sweep's <existing_entries> block. 150 entries × 400
 // chars keeps the window's overhead bounded; an UPDATE authored against a
 // target LONGER than this is re-authored by the refine call with the full
-// content in hand (the audit's copy of the rolling diff's `d90d484`
-// blind-rewrite fix).
+// content in hand (the guard the rolling diff has against a blind
+// rewrite).
 const SWEEP_ENTRY_VIEW_CHARS = 400;
 // Preservation passes carry complete sources and candidates. Oversized inputs
 // fail visibly at callModel's budget guard instead of clipping away facts.
@@ -85,6 +107,9 @@ const DISABLE_CAP_FLOOR = 10;
 const DISABLE_CAP_FRACTION = 0.08;
 const UPDATE_CAP_FRACTION = 0.33;
 
+/** The character-entry rule every audit pass that writes entries follows: the canon writer's core and Now entry. */
+const CHARACTER_ENTRY_RULE = `CHARACTER ENTRIES: a character is kept in a core ("<Name>": what rarely changes, such as identity, appearance, voice, personality, background, skills and the lasting shape of each relationship) and a Now entry ("<Name> — Now": the present tense under its dated CURRENT STATE heading, including how things stand with the others now and what the character knows). Present tense goes in the Now entry, never in a core; a character marked [core, no Now entry yet] gets a CREATE of "<Name> — Now" for it. An entry marked [single] was written before the split and keeps its CURRENT STATE where it is. The player character never gets a Now entry.`;
+
 const SWEEP_SYSTEM = `You audit LOREBOOK COVERAGE for a long-form roleplay campaign. You receive one chronological WINDOW of the story transcript plus the existing lorebook entries relevant to it. Most of this history has usually been processed before — your default verdict is NOOP.
 
 Emit a JSON array of operations ONLY for story material the existing entries do not capture, or capture incorrectly:
@@ -103,7 +128,9 @@ HARD RULES:
 5. Do not write entries about the mechanics of the roleplay itself (system prompts, dice, the user) — story canon only.
 6. known_by: ONLY who in-fiction knows the fact; null = common knowledge.
 7. Output ONLY the JSON array. No prose, no fences.
-${EPISTEMIC_STATUS_RULE}`;
+8. ${CHARACTER_ENTRY_RULE}
+${EPISTEMIC_STATUS_RULE}
+${KNOWER_RULE}`;
 
 // Second sweep pass, per window, ONLY for UPDATE ops whose target was shown
 // truncated in <existing_entries>. The op's basis + proposed content carry the
@@ -113,7 +140,8 @@ const SWEEP_REFINE_SYSTEM = `You are the second pass of a lorebook coverage swee
 Re-author each op as a true FULL replacement: reproduce the current content, keep every fact that is still true, fold in what the proposal adds or corrects, and change nothing else. Never summarize, reorder, or drop lines the proposal does not correct. If, with the full content in hand, the entry already carries what the proposal adds, emit NOOP for that index.
 
 Output ONLY JSON: {"ops":[{"index":0,"op":"UPDATE","content":"<full replacement>","keys":["..."] or omit,"known_by":[...] or omit,"basis":"..."},{"index":1,"op":"NOOP"}]} — one entry for EVERY index.
-${EPISTEMIC_STATUS_RULE}`;
+${EPISTEMIC_STATUS_RULE}
+${KNOWER_RULE}`;
 
 const MAP_SYSTEM = `You audit a roleplay campaign's LOREBOOK for internal contradictions. You receive one cluster of entries (id, name, tag, full content). Output ONLY JSON:
 {
@@ -126,31 +154,42 @@ const MAP_SYSTEM = `You audit a roleplay campaign's LOREBOOK for internal contra
 }
 Rules:
 1. A contradiction is two entries asserting INCOMPATIBLE facts (dates, states, relationships, outcomes) — not different levels of detail, not nuance split across entries, not evolution over story time when both states are dated.
-2. The ledger is a COMPACT index for cross-cluster checking: per entity, the 2-6 load-bearing claims with their source entry id. Skip flavor.
+2. The ledger is how the audit compares this cluster with every other cluster, so it lists every claim another entry could contradict, grouped by the entity the claim is about: dates and times, states (alive, dead, injured, missing, captive), whereabouts, relationships and loyalties, ownership, counts and amounts, ranks and titles, physical traits, abilities, and who knows what. Each claim is one short sentence that names the people, places and things it involves by their full names, with the id of the entry that states it. Leave out mood, atmosphere and narration.
 3. rules-tagged entries are NOT exempt: when a rules entry asserts world-state (who knows whom, current schedules or deadlines, capability status) treat those assertions as claims like any other — "permanent" rules that froze an early-campaign state are a known failure class (e.g. a rules entry still calling the protagonist an unknown). Interaction-mechanics text (how the AI writes turns) is out of scope.
-4. Report at most 12 contradictions — the sharpest ones. Empty arrays are a valid result.`;
+4. Report at most 12 contradictions — the sharpest ones. Empty arrays are a valid result.
+5. Entry ids are the short ids shown after "id=". Use them exactly as given in "entryIds" and "entryId"; in a claim or detail, name an entry by its title.`;
 
 /** The scoped re-ask appended to the same cluster. */
 function mapReask(problem: string): string {
   return `Your previous reply to this request could not be used: ${problem}. Reply again with only the JSON object your instructions describe, with the keys "contradictions" and "ledger", for the entries above. Do not add prose or code fences.`;
 }
 
-const REDUCE_SYSTEM = `You are the second pass of a lorebook coherence audit. You receive per-cluster ENTITY LEDGERS (entity → claims → source entry ids) from a roleplay campaign's lorebook. Output ONLY JSON:
+const REDUCE_SHARD_SYSTEM = `You are the second pass of a lorebook coherence audit for a roleplay campaign. You receive a group of entities and, for each one, every claim the first pass found about it anywhere in the lorebook. Each claim carries the short id of the entry that states it, and the sources list names those entries. A claim that names another entity also appears under that entity, marked with the entity it is about. Output ONLY JSON:
 {
-  "contradictions": [{"entryIds": ["id1","id2"], "claim": "...", "detail": "..."}],
-  "stale": [{"entryIds": ["id1"], "claim": "why this entry looks outdated/superseded", "detail": "..."}],
-  "analysis": "8-20 sentences: the current state of the campaign as the ledgers tell it — active arcs, key relationships, notable inconsistencies or drift you observed, overall lorebook health."
+  "contradictions": [{"entryIds": ["e1","e2"], "claim": "one line naming the conflict", "detail": "what each entry asserts and why both cannot be true"}],
+  "stale": [{"entryIds": ["e1"], "claim": "why this entry looks outdated or superseded", "detail": "..."}],
+  "notes": "2 to 4 sentences on what these claims say about the campaign's current state and the health of these entries"
 }
 Rules:
-1. Look for CROSS-cluster conflicts: the same entity carrying incompatible claims from different entries.
-2. "stale" = an entry whose claims later claims plainly supersede (not merely older).
-3. At most 12 contradictions + 8 stale. Empty arrays are valid. The analysis is always required.`;
+1. A contradiction is two entries asserting incompatible facts about the same entity: dates, states, relationships, outcomes. Different levels of detail, nuance split across entries, and dated story evolution where each state carries its date are consistent.
+2. "stale" is an entry whose claims later claims plainly supersede. Age alone does not make an entry stale.
+3. Use the short ids exactly as given in "entryIds"; in a claim, a detail or the notes, name an entry by its title. At most 12 contradictions and 8 stale. Empty arrays are valid. The notes are always required.`;
+
+/** The scoped re-ask appended to the same entity group. */
+function reduceReask(problem: string): string {
+  return `Your previous reply to this request could not be used: ${problem}. Reply again with only the JSON object your instructions describe, with the keys "contradictions", "stale" and "notes", for the entities above. Do not add prose or code fences.`;
+}
+
+const REDUCE_SUMMARY_SYSTEM = `You write the summary of a lorebook coherence audit for a roleplay campaign. You receive the notes the audit wrote about each group of entities, with its counts. Output ONLY JSON: {"analysis": "8 to 20 sentences on the current state of the campaign as the notes tell it: active arcs, key relationships, the inconsistencies or drift the notes observed, and the lorebook's overall health"}`;
 
 const RESOLVE_SYSTEM = `You RESOLVE contradictions in a roleplay campaign's lorebook. You receive one contradiction, the implicated entries' full content, and transcript evidence (the story itself — the most relevant excerpts, in story order; the sole source of truth).
 
 Decide: does the transcript UNAMBIGUOUSLY settle which side is correct?
 - YES → author the minimal corrective UPDATE(s): full replacement content for the WRONG entry/entries, changing ONLY what's needed to match the transcript truth and preserving everything else. An entry marked [PROTECTED] can NEVER be an op target (worker-owned) — resolve via the non-protected entries only, or decline.
 - NO (two readings both fit; the transcript is silent; the "conflict" is dated story evolution or mere nuance) → DECLINE. Do not guess. A wrong auto-fix is worse than a flag.
+
+${CHARACTER_ENTRY_RULE} A character's core and Now entry describe one person from two sides and are not a contradiction.
+${KNOWER_RULE}
 
 Output ONLY JSON:
 {"resolved": true, "ops": [{"op":"UPDATE","entry_id":"<one of the implicated ids>","content":"<full corrected content>","basis":"<transcript quote/paraphrase that settles it>"}]}
@@ -173,7 +212,9 @@ const VALIDATE_SYSTEM = `You are the FIX VALIDATOR of a campaign-audit. Each num
 3. Its known_by list is implausible (someone knows what they couldn't).
 4. It is redundant — the current content already says this.
 5. The CURRENT content may have changed since the op was authored (this is a live campaign — other workers and the owner edit entries while an audit runs): if the current content already resolves the finding, REJECT as redundant; if it carries NEW facts the proposal would drop, emit a fixedOp that merges them.
+6. It drops an inline "KNOWN ONLY TO …" marker from a sentence that still states the private fact, or moves a private fact into a sentence without one: emit a fixedOp that keeps each sentence's marker.
 Otherwise ACCEPT. You may emit a corrected op (e.g. merge the proposed content with dropped facts) as "fixedOp".
+${CHARACTER_ENTRY_RULE}
 
 Output ONLY JSON: {"verdicts":[{"index":0,"ok":true},{"index":1,"ok":false,"reason":"..."},{"index":2,"ok":true,"fixedOp":{...}}]} — one verdict for EVERY index.`;
 
@@ -200,9 +241,10 @@ Rules:
 2. The ruling decides what is true. Where it corrects a fact, propagate the correction across every target entry that carries the wrong version. Where it declares intent (leave-as-is / intentional), append one short bracketed canon-note line to the most relevant entry instead of rewriting.
 2b. LONG ENTRIES: for any entry over a few paragraphs (rosters, compendia), reproduce the ENTIRE current content VERBATIM and change only the minimal spans the ruling requires — never summarize, reorder, or drop lines. If you cannot reproduce it faithfully, decline with a clarify question instead of guessing.
 3. Allowed ops: UPDATE (entry_id from the targets), CREATE (only when the ruling establishes a fact no existing entry can carry), DISABLE (only when the ruling says an entry is wrong wholesale). Never DELETE.
-4. known_by changes only when the ruling affects who knows what.
+4. known_by changes only when the ruling affects who knows what. ${KNOWER_RULE.trim()}
 5. Every op carries a "basis" quoting the ruling.
 6. If, with the full content in hand, an entry already reflects the ruling, emit no op for it.
+7. ${CHARACTER_ENTRY_RULE}
 
 Output ONLY JSON: {"results":[{"index":0,"ops":[{"op":"UPDATE","entry_id":"...","content":"...","basis":"owner ruling: ..."}],"outcome":"one line: what you did and why"}]} — one result for EVERY index.`;
 
@@ -275,6 +317,39 @@ function unionKeysCaseInsensitive(a: string[], b: string[]): string[] {
   return out;
 }
 
+/** `from`'s CREATE merged into `into`'s: keys united, known_by united (null wins: either unlisted leaves the merge
+ *  unlisted), the longer content kept, the basis appended and the detail refreshed. */
+function mergeSiblingCreate(into: AuditFinding, from: AuditFinding): void {
+  const first = into.op!;
+  const op = from.op!;
+  first.keys = unionKeysCaseInsensitive(first.keys ?? [], op.keys ?? []);
+  first.known_by = first.known_by == null || op.known_by == null ? null : unionKeysCaseInsensitive(first.known_by, op.known_by);
+  if ((op.content?.length ?? 0) > (first.content?.length ?? 0)) first.content = op.content;
+  if (op.basis) first.basis = first.basis ? `${first.basis} | ${op.basis}` : op.basis;
+  into.basis = first.basis;
+  into.detail = coverageDetail(first);
+}
+
+/** Whether two proposals' knower lists name the same people (both unlisted counts). */
+function sameKnowerPeople(a: string[] | null | undefined, b: string[] | null | undefined): boolean {
+  const key = (list: string[] | null | undefined) => {
+    const names = normalizeKnownBy(list ?? null).knownBy;
+    return names ? [...new Set(names.map((n) => knowerNameKey(n)))].sort().join("\n") : "";
+  };
+  return key(a) === key(b);
+}
+
+/** A CREATE an embedding match names as an earlier window's sibling, merged into it when both proposals say the same
+ *  people know them (the merge keeps the fuller content, so lists that differ would tell one proposal's facts to the
+ *  other's knowers). Returns whether it merged; when it did not, both proposals stay for the validator. Exported for
+ *  tests. */
+export function foldEmbeddingSibling(into: AuditFinding, from: AuditFinding): boolean {
+  if (!into.op || !from.op || into.op.op !== "CREATE" || from.op.op !== "CREATE") return false;
+  if (!sameKnowerPeople(into.op.known_by, from.op.known_by)) return false;
+  mergeSiblingCreate(into, from);
+  return true;
+}
+
 /** Tail-side safety net: CREATE findings that name the same entity as
  *  an EARLIER window's CREATE (exact normalized name or key overlap — the same
  *  `nearestByNameKeys` rule used against live entries) fold into the first:
@@ -282,23 +357,23 @@ function unionKeysCaseInsensitive(a: string[], b: string[]): string[] {
  *  longer content is kept (windows are chronological, so the later CREATE is
  *  usually the fuller restatement; the primary path is rule 2b, where the model
  *  folds deliberately). Returns the folded findings with a reason so the report
- *  lists them under `refuted` — nothing silently dropped. Exported for tests. */
-export function foldSiblingCreates(findings: AuditFinding[]): Array<{ finding: AuditFinding; into: AuditFinding; reason: string }> {
+ *  lists them under `refuted` — nothing silently dropped. `matchKeys` gives the
+ *  keys the name/key rule compares (a record's leave out the words every scene
+ *  contains); the merged keys are always the proposals' own. Exported for tests. */
+export function foldSiblingCreates(
+  findings: AuditFinding[],
+  matchKeys: (op: AuditOp) => string[] = (op) => op.keys ?? [],
+): Array<{ finding: AuditFinding; into: AuditFinding; reason: string }> {
   const kept: Array<{ id: string; name: string; keys: string; finding: AuditFinding }> = [];
   const folded: Array<{ finding: AuditFinding; into: AuditFinding; reason: string }> = [];
   for (const finding of findings) {
     const op = finding.op;
     if (!op || op.op !== "CREATE" || !op.name || !op.content) continue;
-    const near = nearestByNameKeys(kept, { name: op.name, keys: op.keys });
-    if (!near) { kept.push({ id: finding.pendingId ?? `create:${kept.length}`, name: op.name, keys: JSON.stringify(op.keys ?? []), finding }); continue; }
+    const near = nearestByNameKeys(kept, { name: op.name, keys: matchKeys(op) });
+    if (!near) { kept.push({ id: finding.pendingId ?? `create:${kept.length}`, name: op.name, keys: JSON.stringify(matchKeys(op)), finding }); continue; }
     const first = near.finding.op!;
-    first.keys = unionKeysCaseInsensitive(first.keys ?? [], op.keys ?? []);
-    first.known_by = first.known_by == null || op.known_by == null ? null : unionKeysCaseInsensitive(first.known_by, op.known_by);
-    if (op.content.length > (first.content?.length ?? 0)) first.content = op.content;
-    if (op.basis) first.basis = first.basis ? `${first.basis} | ${op.basis}` : op.basis;
-    near.finding.basis = first.basis;
-    near.finding.detail = coverageDetail(first);
-    near.keys = JSON.stringify(first.keys ?? []);
+    mergeSiblingCreate(near.finding, finding);
+    near.keys = JSON.stringify(matchKeys(first));
     folded.push({ finding, into: near.finding, reason: `same-run duplicate: CREATE "${op.name}" names the entity an earlier window already proposed as CREATE "${first.name}" — folded into that proposal (keys/known_by merged, fuller content kept)` });
   }
   return folded;
@@ -312,37 +387,84 @@ interface FlaggedItem {
   reason: string;
 }
 
-interface UsageTally { calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number }
+/** A flag for the owner's ruling for each finding whose op an apply batch held over a size cap. The flag names only
+ *  the op's own target, so a fix the same run applies to another entry of the finding does not withdraw it. */
+function sizeHeldFlags(sizeHeld: readonly SizeHeldOp[], findingOf: ReadonlyMap<AuditOp, AuditFinding>): FlaggedItem[] {
+  const byOp = new Map<AuditOp, SizeHeldOp[]>();
+  for (const h of sizeHeld) byOp.set(h.op, [...(byOp.get(h.op) ?? []), h]);
+  const out: FlaggedItem[] = [];
+  for (const [op, rows] of byOp) {
+    const finding = findingOf.get(op);
+    if (!finding) continue;
+    const sizes = describeSizeHeld(rows);
+    out.push({
+      text: `${finding.kind} (held for size, ${sizes}): ${finding.summary}`,
+      finding: { ...finding, entryIds: op.entry_id ? [op.entry_id] : [] },
+      reason: `The fix would leave the entry over its size cap (${sizes}), so it was not written. Shorten or split the entry, then rule on this finding.`,
+    });
+  }
+  return out;
+}
+
+interface UsageTally {
+  calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number;
+  /** Wall-clock time and evidence searches of a run's earlier (requeued) attempts, added to the last attempt's. */
+  elapsedMsCarry?: number;
+  evidenceCarry?: { searches: number; totalMs: number; maxMs: number };
+}
 
 /** What an apply batch changed besides the ops themselves, for the run's
  *  events, details and the ruling outcomes: CREATEs whose reserved tag the
  *  shared sanitizer replaced, key limits that bound, and ops held at the write
  *  with their reason (heldOps.ts names them). */
-interface ApplyNotes { retagged: string[]; keyCaps: KeyCapNote[]; held: HeldOp[] }
+interface ApplyNotes { retagged: string[]; keyCaps: KeyCapNote[]; held: HeldOp[]; characterNow: { tallies: CharacterNowTallies; notes: CharacterNowNote[] } }
+/** A batch op held because it would leave an entry over its size cap: the op as the batch gave it (the caller knows
+ *  it by identity), the entry it would have written, and that entry's length and cap. */
+type SizeHeldOp = { op: AuditOp; name: string; length: number; cap: number };
 type ApplyResult = {
   appliedDetails: Array<{ op: string; entryId: string | null; name: string }>;
   toEmbed: Array<{ id: string; userId: string; content: string }>;
   conflicts: AuditOp[];
   notes: ApplyNotes;
+  sizeHeld: SizeHeldOp[];
 };
+/** "The Guild: 9,412 characters, cap 9,000", one per entry, for an op's flag or a ruling's outcome. Exported for tests. */
+export function describeSizeHeld(sizeHeld: ReadonlyArray<{ name: string; length: number; cap: number }>): string {
+  return sizeHeld.map((h) => `${h.name}: ${h.length.toLocaleString("en-US")} characters, cap ${h.cap.toLocaleString("en-US")}`).join("; ");
+}
 /** A model's `known_by` as stored: null for common knowledge. */
 function storedKnownBy(value: unknown): string | null {
   const normalized = normalizeKnownBy(value);
   return normalized.knownBy ? JSON.stringify(normalized.knownBy) : null;
 }
 
-function emptyApplyNotes(): ApplyNotes { return { retagged: [], keyCaps: [], held: [] }; }
-function addApplyNotes(into: ApplyNotes, from: ApplyNotes): void { into.retagged.push(...from.retagged); into.keyCaps.push(...from.keyCaps); into.held.push(...from.held); }
+function emptyApplyNotes(): ApplyNotes { return { retagged: [], keyCaps: [], held: [], characterNow: { tallies: emptyCharacterNowTallies(), notes: [] } }; }
+function addApplyNotes(into: ApplyNotes, from: ApplyNotes): void {
+  into.retagged.push(...from.retagged); into.keyCaps.push(...from.keyCaps); into.held.push(...from.held);
+  addCharacterNowTallies(into.characterNow.tallies, from.characterNow.tallies); into.characterNow.notes.push(...from.characterNow.notes);
+}
+/** The run details' account of the core and Now entry rule, or undefined when it changed nothing. */
+function characterNowDetails(notes: ApplyNotes): (CharacterNowTallies & { notes: CharacterNowNote[] }) | undefined {
+  return characterNowChanged(notes.characterNow.tallies) ? { ...notes.characterNow.tallies, notes: notes.characterNow.notes } : undefined;
+}
+
+/** Each characters entry's mark for the audit's model ([core], [Now], [single], [core, no Now entry yet]) by its
+ *  character's form among `entries`, with a leading space; "" for an entry of another tag. Exported for tests. */
+export function characterMarker(entries: ReadonlyArray<{ name: string; tag: string | null; content: string }>): (entry: { name: string; tag: string | null }) => string {
+  const forms = characterFormsByPerson(entries);
+  return (entry) => (entry.tag === "characters" ? ` ${appearedMark(entry, forms.get(characterPersonKey(entry.name)) ?? "new")}` : "");
+}
 
 /** Held write-time refusals as report `held` rows, one per op class and
  *  reason, in the reason vocabulary's order. Exported for tests. */
 export function heldRefusalRows(held: readonly HeldOp[]): Array<{ opClass: string; count: number; reason: string }> {
   const rows: Array<{ opClass: string; count: number; reason: string }> = [];
-  for (const opClass of ["update", "disable"]) {
-    const ofClass = held.filter((h) => (h.op === "DISABLE" || h.op === "DELETE" ? "disable" : "update") === opClass);
+  for (const opClass of ["create", "update", "disable"]) {
+    const ofClass = held.filter((h) => (h.op === "CREATE" ? "create" : h.op === "DISABLE" || h.op === "DELETE" ? "disable" : "update") === opClass);
     for (const [reason, count] of Object.entries(countHeldByReason(ofClass))) {
       const sample = ofClass.filter((h) => h.reason === reason);
-      rows.push({ opClass, count: count!, reason: `${reason}: ${describeHeldOps(sample)} (${sample.map((h) => h.entryId).slice(0, 5).join(", ")}); ${count === 1 ? "the entry was kept as it is" : "the entries were kept as they are"}` });
+      const kept = opClass === "create" ? "nothing was created" : count === 1 ? "the entry was kept as it is" : "the entries were kept as they are";
+      rows.push({ opClass, count: count!, reason: `${reason}: ${describeHeldOps(sample)} (${sample.map((h) => h.entryId).slice(0, 5).join(", ")}); ${kept}` });
     }
   }
   return rows;
@@ -367,15 +489,24 @@ interface AuditDetails {
   // up again (laddered cooldown for Max-window recovery).
   resumeAttempts?: number;
   usageCarry?: UsageTally; // usage spent across prior (requeued) attempts of THIS run
+  // The writes this run's apply rounds committed, recorded as each round commits: a cancel or a failure after them, or
+  // a resumed attempt, still reports what stands.
+  appliedSoFar?: Array<{ op: string; entryId: string | null; name: string }>;
   seededFrom?: string | null; // a DIFFERENT failed run this one resumed from
   // Checkpoint signature at the LAST failure — progress since then resets the
   // attempt streak (progress-aware resume accounting).
   lastFailureSig?: string;
   // Key limits that bound on this run's writes.
   keyCaps?: KeyCapNote[];
+  // The scene-wide keys this run's record CREATEs left out.
+  sceneWideKeys?: SceneWideKeySummary;
+  // What the core and Now entry rule changed in this run's writes.
+  characterNow?: CharacterNowTallies & { notes: CharacterNowNote[] };
   // Both unusable map replies of the cluster that failed the run:
   // length, first and last 1,000 characters and the parse error of each.
   mapReplyFailures?: { cluster: number; clusters: number; modelId: string; attempts: Array<ReturnType<typeof unusableReplyEvidence>> };
+  // The same for the reduce group that failed the run.
+  reduceReplyFailures?: { group: number; groups: number; modelId: string; attempts: Array<ReturnType<typeof unusableReplyEvidence>> };
 }
 
 // Everything a resumed run needs so it re-runs at most the adversarial tail
@@ -391,8 +522,19 @@ interface AuditCheckpoint {
   // never saw. Resuming by line count re-sweeps at most one boundary's worth.
   phase1LinesSwept?: number;
   findings: AuditFinding[];
+  // Written before the map was grouped by entity: the next cluster in order and the ledgers so far. A run resuming
+  // from such a checkpoint keeps its phase-1 work and maps again.
   phase2NextCluster?: number;
   ledgers?: unknown[];
+  // Map clusters and reduce groups done so far, each under its signature (its entries and their versions, or its
+  // rendered input), so a resume reuses whatever finished, in whatever order, while its input is unchanged.
+  phase2Done?: Array<{ sig: string; contradictions: AuditFinding[]; ledger: LedgerRow[] }>;
+  reduceShardsDone?: Array<{ sig: string; findings: AuditFinding[]; notes: string }>;
+  // Set with reduceDone: the counts the report needs once the clusters and groups are gone from the checkpoint.
+  phase2Stats?: { clusters: number; shards: number; claims: number };
+  // Phase 1 finished: a resume never sweeps again, so transcript appended since cannot add coverage findings to a
+  // checkpoint whose phase-2 findings are already merged.
+  phase1Done?: boolean;
   reduceDone?: boolean;
   analysis?: string | null;
   messagesRead?: number;
@@ -412,9 +554,8 @@ const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resol
  * Read-only tail of the NEXT chunk, appended to each sweep window.
  *
  * Chunk boundaries are hard, and a scene's meaning frequently arrives a few
- * messages after the scene. Measured case: a character is killed in graphic
- * detail, and FOUR messages later the killing is revealed as a forced vision
- * that never happened. A/B on that exact transcript (2026-07-29):
+ * messages after the scene. Example: a character is killed, and four messages
+ * later the killing is revealed as a vision that never happened.
  *
  *   reveal OUTSIDE the window → the model records the death as fact, and it
  *     does so WITH OR WITHOUT an epistemic-status instruction. The information
@@ -457,28 +598,6 @@ export function chunkTranscript(lines: string[], maxChars = CHUNK_MAX_CHARS): st
   return chunks;
 }
 
-/** Group entries into tag-ordered clusters under a char budget. Tag grouping
- *  keeps same-kind entries together so intra-cluster contradiction checks see
- *  their natural neighbors; an oversized entry gets its own cluster. */
-export function clusterEntries<T extends { tag: string | null; content: string; name: string }>(entries: T[], maxChars = CLUSTER_MAX_CHARS): T[][] {
-  const sorted = [...entries].sort((a, b) => (a.tag ?? "~").localeCompare(b.tag ?? "~") || a.name.localeCompare(b.name));
-  const clusters: T[][] = [];
-  let current: T[] = [];
-  let size = 0;
-  for (const e of sorted) {
-    const cost = e.content.length + e.name.length + 80;
-    if (current.length > 0 && size + cost > maxChars) {
-      clusters.push(current);
-      current = [];
-      size = 0;
-    }
-    current.push(e);
-    size += cost;
-  }
-  if (current.length > 0) clusters.push(current);
-  return clusters;
-}
-
 /** Keyword relevance: entries whose keys/name appear in the chunk text, ranked
  *  by hit count, capped. Entries beyond the cap are simply absent — the
  *  duplicate guard + validator + consolidation reconcile any resulting
@@ -499,8 +618,10 @@ export function relevantEntriesForChunk<T extends { name: string; keys: string; 
 
 /** Name/key fallback duplicate detector, run on every CREATE the embedding
  *  guard did not flag (vectors are the PRIMARY guard; this is the cheap
- *  second look). A CREATE is a likely duplicate of the returned entry when:
- *  - the normalized names are EQUAL, or
+ *  second look). A CREATE of a character's Now entry, in any spelling, is a
+ *  duplicate only of that character's Now entry; any other CREATE never of a
+ *  Now entry. Otherwise a CREATE is a likely duplicate of the returned entry when:
+ *  - the normalized names are EQUAL (an exact name anywhere is preferred), or
  *  - the candidate's name is one of the entry's keys / the entry's name is
  *    one of the candidate's keys (exact, normalized), or
  *  - ≥50% of the candidate's keys (2+) appear in the entry's keys.
@@ -511,14 +632,23 @@ export function relevantEntriesForChunk<T extends { name: string; keys: string; 
  *  unrelated entry, which the validator then either refuted (the coverage lost
  *  on every FULL run) or merged (the unrelated entry polluted). A missed
  *  duplicate is the cheaper error: consolidation reconciles it later. */
-export function nearestByNameKeys<T extends { id: string; name: string; keys: string }>(existing: T[], candidate: { name: string; keys?: string[] }): T | null {
+export function nearestByNameKeys<T extends { id: string; name: string; keys: string; tag?: string | null }>(existing: T[], candidate: { name: string; keys?: string[] }): T | null {
   const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const candName = norm(candidate.name);
   if (!candName) return null;
+  // A character's core and Now entry are one person's two entries, never duplicates: a Now CREATE matches only that
+  // person's Now entry, and no other CREATE matches a Now entry.
+  if (isNowEntryName(candidate.name)) {
+    const person = characterPersonKey(candidate.name);
+    return existing.find((entry) => isNowLike(entry) && characterPersonKey(entry.name) === person) ?? null;
+  }
+  const pool = existing.filter((entry) => !isNowLike(entry));
+  // An exact name anywhere wins over a key match on an earlier entry.
+  const exact = pool.find((entry) => norm(entry.name) === candName);
+  if (exact) return exact;
   const candKeys = new Set((candidate.keys ?? []).map(norm).filter(Boolean));
-  for (const entry of existing) {
+  for (const entry of pool) {
     const entryName = norm(entry.name);
-    if (entryName === candName) return entry;
     let keys: string[] = [];
     try { keys = JSON.parse(entry.keys); } catch { continue; }
     const entryKeys = new Set((Array.isArray(keys) ? keys : []).map((k) => norm(String(k))).filter(Boolean));
@@ -530,6 +660,11 @@ export function nearestByNameKeys<T extends { id: string; name: string; keys: st
     }
   }
   return null;
+}
+
+/** Whether an entry (a stored one with its tag, or a proposal without one) is a character's Now entry. */
+function isNowLike(entry: { name: string; tag?: string | null }): boolean {
+  return entry.tag === undefined ? isNowEntryName(entry.name) : isNowEntry({ name: entry.name, tag: entry.tag });
 }
 
 /** Phase-1 resume position: the first chunk that contains a line
@@ -587,9 +722,75 @@ export function applyOpClassCaps(ops: AuditOp[], existingCount: number): { allow
 
 /** Where the checkpoint stands, as a comparable token. Two equal signatures
  *  across consecutive failures = zero progress between them. */
-export function checkpointSignature(cp: { phase1NextChunk?: number; findings?: unknown[]; phase2NextCluster?: number; reduceDone?: boolean } | null | undefined): string {
+export function checkpointSignature(cp: { phase1NextChunk?: number; findings?: unknown[]; phase2NextCluster?: number; phase2Done?: unknown[]; reduceShardsDone?: unknown[]; reduceDone?: boolean } | null | undefined): string {
   if (!cp) return "none";
-  return `${cp.phase1NextChunk ?? -1}|${cp.findings?.length ?? -1}|${cp.phase2NextCluster ?? -1}|${cp.reduceDone ? 1 : 0}`;
+  return `${cp.phase1NextChunk ?? -1}|${cp.findings?.length ?? -1}|${cp.phase2NextCluster ?? -1}|${cp.phase2Done?.length ?? -1}|${cp.reduceShardsDone?.length ?? -1}|${cp.reduceDone ? 1 : 0}`;
+}
+
+// The keys a map reply and a reduce reply open with.
+const MAP_KEYS = ["contradictions", "ledger"] as const;
+const REDUCE_KEYS = ["contradictions", "stale"] as const;
+
+/** A map or reduce reply still unusable after its scoped re-ask. The run requeues with its checkpoint, so the clusters
+ *  and groups it finished are kept, at most UNUSABLE_REPLY_RESUMES times in a row without progress. */
+export class UnusableReplyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnusableReplyError";
+  }
+}
+export const UNUSABLE_REPLY_RESUMES = 2;
+
+/** Why a reduce reply cannot be used, or null when it can. Exported for tests. */
+export function reduceReplyProblem(text: string): string | null {
+  const parsed = parseReplyObject<{ contradictions?: unknown; stale?: unknown; notes?: unknown }>(text, REDUCE_KEYS)?.value;
+  if (!parsed) return jsonObjectProblem(text, REDUCE_KEYS);
+  if (!Array.isArray(parsed.contradictions)) return "\"contradictions\" is missing or is not an array";
+  const badClaim = parsed.contradictions.findIndex((item) => !validClaims([item]));
+  if (badClaim >= 0) return `contradictions[${badClaim}] needs a non-empty "claim", an "entryIds" array of strings and, when present, a string "detail"`;
+  if (!Array.isArray(parsed.stale)) return "\"stale\" is missing or is not an array";
+  const badStale = parsed.stale.findIndex((item) => !validClaims([item]));
+  if (badStale >= 0) return `stale[${badStale}] needs a non-empty "claim", an "entryIds" array of strings and, when present, a string "detail"`;
+  if (parsed.notes !== undefined && typeof parsed.notes !== "string") return "\"notes\" is not a string";
+  return null;
+}
+
+/** Collapses repeats of one problem: a relationship conflict reaches the reduce from both entities' groups, and a
+ *  reduce group can repeat what the map found inside one cluster. A repeat names the same kind of problem in the
+ *  same entries in largely the same words (at least 30% of their words of four letters or more in common); a
+ *  different problem in the same entries stays a finding of its own. The first report is kept, with a reworded
+ *  repeat noted in its detail. Exported for tests. */
+export function mergeFindingRepeats(findings: AuditFinding[]): { kept: AuditFinding[]; repeats: number } {
+  const kept: AuditFinding[] = [];
+  const byKey = new Map<string, Array<{ finding: AuditFinding; words: Set<string> }>>();
+  const wordsOf = (f: AuditFinding) => new Set(`${f.summary} ${f.detail ?? ""}`.toLocaleLowerCase().match(/\p{L}{4,}/gu) ?? []);
+  let repeats = 0;
+  for (const finding of findings) {
+    const ids = [...new Set(finding.entryIds ?? [])].sort();
+    if (finding.op || ids.length === 0) { kept.push(finding); continue; }
+    const key = `${finding.kind}|${ids.join("|")}`;
+    const words = wordsOf(finding);
+    const earlier = byKey.get(key) ?? [];
+    const same = earlier.find((e) => {
+      let shared = 0;
+      for (const w of words) if (e.words.has(w)) shared++;
+      const union = e.words.size + words.size - shared;
+      return union > 0 && shared / union >= 0.3;
+    });
+    if (!same) {
+      earlier.push({ finding, words });
+      byKey.set(key, earlier);
+      kept.push(finding);
+      continue;
+    }
+    repeats++;
+    const first = same.finding;
+    if (first.summary.trim().toLocaleLowerCase() !== finding.summary.trim().toLocaleLowerCase()) {
+      const note = `Also found as: ${finding.summary}`;
+      if (!(first.detail ?? "").includes(note) && (first.detail ?? "").length + note.length < 4_000) first.detail = first.detail ? `${first.detail}\n${note}` : note;
+    }
+  }
+  return { kept, repeats };
 }
 
 /** Progress-aware resume accounting: progress since the last failure
@@ -619,21 +820,299 @@ export function parseVerdicts(text: string): Map<number, { ok: boolean; reason?:
   return out;
 }
 
+/** How an audit reader sees a transcript hit: one window of `maxChars` around the searched words, or, with
+ *  `wholeUpTo`, the whole message when it is no longer than that and otherwise up to `windows` windows of `maxChars`. */
+export type EvidenceView = { maxChars: number; windows?: number; wholeUpTo?: number };
+
+/** The refuter's and the ruling plan's view: one compact window, since several findings share each of their calls
+ *  (the plan carries every ruling of a run and the whole entry catalog in one). */
+export const COMPACT_EVIDENCE_VIEW: EvidenceView = { maxChars: 300 };
+
+/** The resolver's view, one finding a call: a turn of ordinary length whole and three passages of a longer one. The
+ *  search usually has the settling turn among its first hits, and a short window can cut the deciding line out of
+ *  that turn. */
+export const RESOLVER_EVIDENCE_VIEW: EvidenceView = { maxChars: 600, windows: 3, wholeUpTo: 2_000 };
+
+/** The resolver's evidence lines: the full view, or the compact one when its call could not carry the full view in the
+ *  `room` its finding and entries leave (a model with a small context, which got the compact view before the full one
+ *  existed, and would otherwise lose the finding to "too large to resolve"). Exported for tests. */
+export function resolverEvidenceLines(hits: Array<{ createdAt: string; content: string }>, terms: readonly EvidenceSearchTerm[], room: number): string[] {
+  const full = renderEvidenceExcerpts(hits, RESOLVER_EVIDENCE_VIEW, terms);
+  return full.join("\n").length <= room ? full : renderEvidenceExcerpts(hits, COMPACT_EVIDENCE_VIEW, terms);
+}
+
 /** Transcript evidence lines for the refute, resolver and ruling-plan calls:
  *  FTS returns raw message rows, and a user turn's
  *  [OOC: …] beat sheet is a plan for the composer, never an event, so it must
  *  not reach a canon decision as "transcript evidence".
  *  OOC is stripped where the excerpt is rendered (the accepted-input manifest
  *  keeps hashing the raw row), and a hit whose stripped text is empty is
- *  dropped. Exported for tests. */
-export function renderEvidenceExcerpts(hits: Array<{ createdAt: string; content: string }>, maxChars: number): string[] {
+ *  dropped. A hit longer than the view allows shows the passages where the searched
+ *  `terms` occur (`evidenceExcerpt`), each word weighed by how few of these hits contain it
+ *  (`evidenceTermWeights`). Exported for tests. */
+export function renderEvidenceExcerpts(hits: Array<{ createdAt: string; content: string }>, view: number | EvidenceView, terms: readonly EvidenceSearchTerm[]): string[] {
+  const shape = typeof view === "number" ? { maxChars: view } : view;
+  const texts = hits.map((hit) => stripOocBlocks(hit.content).trim());
+  const weights = evidenceTermWeights(texts.filter((text) => text.length > 0), terms);
   const lines: string[] = [];
-  for (const hit of hits) {
-    const text = stripOocBlocks(hit.content).trim();
-    if (!text) continue;
-    lines.push(`- [${hit.createdAt.slice(0, 10)}] ${text.slice(0, maxChars)}`);
-  }
+  hits.forEach((hit, i) => {
+    const text = texts[i]!;
+    if (!text) return;
+    const shown = shape.wholeUpTo !== undefined && text.length <= shape.wholeUpTo
+      ? text
+      : evidenceExcerpt(text, shape.maxChars, terms, { weights, windows: shape.windows ?? 1 });
+    lines.push(`- [${hit.createdAt.slice(0, 10)}] ${shown}`);
+  });
   return lines;
+}
+
+/** Each searched word's stem and how much it counts when choosing what of a long message to show: 1 for a word found
+ *  in every one of `texts` (a protagonist's name, "know"), more the fewer of them contain it (1 + ln(texts / found),
+ *  about 3.5 for one of twelve). The window that best tells the hits apart is the one a reader needs; the names that
+ *  found every hit say nothing about which passage settles the finding. Exported for tests. */
+export function evidenceTermWeights(texts: readonly string[], terms: readonly EvidenceSearchTerm[]): Map<string, number> {
+  const wanted = terms.map((t) => ({ word: indexForm(t.word), prefix: t.prefix })).filter((t) => t.word);
+  const found = new Map<string, number>();
+  if (wanted.length === 0 || texts.length === 0) return new Map();
+  for (const text of texts) {
+    const stems = new Set<string>();
+    for (const m of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+      const token = indexForm(m[0]);
+      if (wanted.some((t) => (t.prefix ? token.startsWith(t.word) : token === t.word))) stems.add(evidenceStem(token));
+    }
+    for (const stem of stems) found.set(stem, (found.get(stem) ?? 0) + 1);
+  }
+  return new Map([...found].map(([stem, n]) => [stem, 1 + Math.log(texts.length / n)]));
+}
+
+/** A word as the transcript index compares it: lower case, without accents (FTS5's unicode61 tokenizer). */
+function indexForm(word: string): string {
+  const lower = word.toLowerCase();
+  return /[^\u0000-\u007f]/.test(lower) ? lower.normalize("NFD").replace(/\p{M}/gu, "") : lower;
+}
+
+/**
+ * What an evidence line shows of one message. A message that fits in `maxChars` (or in all its windows) is shown whole.
+ * A longer one shows the window of about `maxChars` characters where the searched terms count most (each different word
+ * by its weight, 1 when none is given, then the most matches), centred on them, cut at word boundaries and marked "…"
+ * where it was cut; with `windows` above 1, the next best windows among the words left outside the ones already taken,
+ * in story order; with no term found in it, its opening. The search ranks whole messages, and in a user turn of
+ * 100,000 characters the passage that settles a finding can sit anywhere: the opening alone left the refuter without
+ * it. Exported for tests.
+ */
+export function evidenceExcerpt(text: string, maxChars: number, terms: readonly EvidenceSearchTerm[], options: { weights?: ReadonlyMap<string, number>; windows?: number } = {}): string {
+  const windows = Math.max(1, Math.floor(options.windows ?? 1));
+  if (text.length <= maxChars * windows) return text;
+  // Room for an ellipsis at each end, so each window never exceeds `maxChars`.
+  const budget = Math.max(1, maxChars - 2);
+  const wanted = terms.map((t) => ({ word: indexForm(t.word), prefix: t.prefix })).filter((t) => t.word);
+  // The text's words that a search matched, each with its stem so "sailed" and "sail" count as one word.
+  const matches: EvidenceMatch[] = [];
+  if (wanted.length > 0) {
+    for (const m of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+      const token = indexForm(m[0]);
+      if (wanted.some((t) => (t.prefix ? token.startsWith(t.word) : token === t.word))) matches.push({ start: m.index, end: m.index + m[0].length, stem: evidenceStem(token) });
+    }
+  }
+  const weightOf = (stem: string) => options.weights?.get(stem) ?? 1;
+  const spans: Array<{ start: number; end: number }> = [];
+  let pool = matches;
+  while (spans.length < windows && pool.length > 0) {
+    const run = bestEvidenceRun(pool, budget, weightOf);
+    if (!run) break;
+    const span = evidenceWindow(text, pool[run.from]!.start, pool[run.to]!.end, budget, true);
+    spans.push(span);
+    pool = pool.filter((m) => m.end <= span.start || m.start >= span.end);
+  }
+  if (spans.length === 0) spans.push(evidenceWindow(text, 0, 0, budget, false));
+  // Story order; windows that touch or overlap become one.
+  spans.sort((a, b) => a.start - b.start);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (last && span.start <= last.end + 1) last.end = Math.max(last.end, span.end);
+    else merged.push({ ...span });
+  }
+  return merged.map(({ start, end }) => `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`).join(" ");
+}
+
+type EvidenceMatch = { start: number; end: number; stem: string };
+
+/** The run of matches that fits `budget` characters with the most weight of different words, then the most matches;
+ *  the first wins a tie. Null when no single match fits. */
+function bestEvidenceRun(matches: readonly EvidenceMatch[], budget: number, weightOf: (stem: string) => number): { from: number; to: number } | null {
+  let best = { from: 0, to: -1, score: 0, total: 0 };
+  const counts = new Map<string, number>();
+  let score = 0;
+  for (let i = 0, j = 0; i < matches.length; i++) {
+    j = Math.max(j, i);
+    while (j < matches.length && matches[j]!.end - matches[i]!.start <= budget) {
+      const stem = matches[j]!.stem;
+      const n = counts.get(stem) ?? 0;
+      if (n === 0) score += weightOf(stem);
+      counts.set(stem, n + 1);
+      j++;
+    }
+    const total = j - i;
+    if (total > 0 && (score > best.score + 1e-9 || (Math.abs(score - best.score) <= 1e-9 && total > best.total))) best = { from: i, to: j - 1, score, total };
+    if (total > 0) {
+      const stem = matches[i]!.stem;
+      const left = counts.get(stem)! - 1;
+      if (left > 0) counts.set(stem, left);
+      else { counts.delete(stem); score -= weightOf(stem); }
+    }
+  }
+  return best.to >= 0 ? { from: best.from, to: best.to } : null;
+}
+
+/** The window of about `budget` characters centred on the span from `spanStart` to `spanEnd` (the opening when
+ *  `found` is false), with whole words at both ends and never cutting into the span. */
+function evidenceWindow(text: string, spanStart: number, spanEnd: number, budget: number, found: boolean): { start: number; end: number } {
+  let start = Math.min(Math.max(0, Math.round((spanStart + spanEnd - budget) / 2)), text.length - budget);
+  let end = start + budget;
+  if (start > 0 && /\S/.test(text[start - 1]!)) {
+    const space = text.slice(start, spanStart).search(/\s/);
+    start = space >= 0 ? start + space : spanStart;
+  }
+  while (start < spanStart && /\s/.test(text[start]!)) start++;
+  const endFloor = found ? spanEnd : start;
+  if (end < text.length && /\S/.test(text[end]!)) {
+    const space = text.slice(endFloor, end).search(/\s\S*$/);
+    if (space >= 0) end = endFloor + space;
+    else if (found) end = spanEnd;
+  }
+  while (end > endFloor && /\s/.test(text[end - 1]!)) end--;
+  return { start, end };
+}
+
+/** The words a finding's evidence searches matched, each once, from the searches' own term lists
+ *  (`evidenceSearchTerms`): the words `evidenceExcerpt` centres each excerpt on. Exported for tests. */
+export function evidenceSearchedTerms(queries: ReadonlyArray<{ terms: string; stems: boolean }>): EvidenceSearchTerm[] {
+  const seen = new Set<string>();
+  return queries.flatMap((q) => evidenceSearchTerms(q.terms, EVIDENCE_SEARCH_MAX_TERMS, { stems: q.stems })).filter((term) => {
+    const key = `${term.prefix ? "prefix" : "word"}:${indexForm(term.word)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// How far back the recent-window evidence search reaches, in messages (about two days of steady play).
+const RECENT_EVIDENCE_MESSAGES = 240;
+
+// Words an audit finding uses about the lorebook rather than about the story; a transcript search on them only
+// finds noise.
+const AUDIT_JARGON = new Set([
+  "entry", "entries", "current", "currently", "state", "states", "stated", "section", "sections", "historical",
+  "superseded", "supersedes", "snapshot", "lorebook", "says", "record", "records", "recorded", "establish",
+  "establishes", "established", "explicitly", "categorical", "categorically", "claim", "claims", "finding",
+  "contradiction", "contradicts", "conflict", "conflicts", "conflicting", "retains", "retained", "unqualified",
+  "assertion", "assertions", "stale", "both", "version", "versions", "existing", "earlier", "later", "latest",
+  "detail", "status", "pending", "completed", "unshown", "shown", "remains", "remain", "still", "denial",
+  "denies", "whereas", "while", "since", "after", "before", "should", "would", "could", "every", "other",
+  "their", "there", "these", "those", "which", "where", "about", "being", "because", "between", "against",
+  "anyone", "nothing", "something", "without", "within",
+]);
+
+function evidenceWords(text: string, exclude: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.match(/\p{L}[\p{L}'’]*/gu) ?? []) {
+    const word = raw.replace(/['’]s$/u, "").replace(/['’]/gu, "");
+    const lower = word.toLocaleLowerCase();
+    if (lower.length < 4 || AUDIT_JARGON.has(lower) || exclude.has(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(word);
+  }
+  return out;
+}
+
+/** The name a transcript search uses for an entry: a character's Now entry by the character's name, "Now" left out. */
+const personName = (name: string) => (isNowEntryName(name) ? characterBaseName(name) : name);
+
+/**
+ * The transcript searches for one audit finding, in the order their hits are interleaved:
+ * 1. the implicated entries' names and first keys (exact words), as before;
+ * 2. the finding's own words, as stems, over the campaign's most recent messages (`recent`);
+ * 3. the same words over the whole campaign;
+ * 4. the words of the two entry sentences that share the most stems with the finding, as stems.
+ * The deciding passage often shares no name with the finding: a finding that the fleet "did not sail" is settled by
+ * a turn where the anchor "came up" and the ships "weighed". Across the whole campaign older passages that use more
+ * of the finding's words outrank it, which is why the recent search comes second: a current-state finding is usually
+ * settled by recent play. Exported for tests.
+ */
+export function evidenceQueriesFor(
+  finding: { summary: string; detail?: string | null },
+  entries: ReadonlyArray<{ name: string; keys: string; content: string }>,
+): Array<{ terms: string; stems: boolean; recent?: boolean }> {
+  const queries: Array<{ terms: string; stems: boolean; recent?: boolean }> = [];
+  const names = [...new Set(entries.flatMap((e) => {
+    let keys: string[] = [];
+    try { keys = JSON.parse(e.keys); } catch { /* name only */ }
+    return [personName(e.name), ...keys.slice(0, 4)];
+  }))].slice(0, 10).join(" ");
+  if (names) queries.push({ terms: names, stems: false });
+
+  const nameWords = new Set(entries.flatMap((e) => (personName(e.name).match(/\p{L}+/gu) ?? []).map((w) => w.toLocaleLowerCase())));
+  const findingText = `${finding.summary} ${finding.detail ?? ""}`;
+  const findingWords = evidenceWords(findingText, nameWords);
+  if (findingWords.length > 0) {
+    const terms = findingWords.slice(0, 12).join(" ");
+    queries.push({ terms, stems: true, recent: true }, { terms, stems: true });
+  }
+
+  const findingStems = new Set(findingWords.map(evidenceStem));
+  const sentences = entries.flatMap((e) => e.content.replace(/\*\*/g, "").split(/(?<=[.!?])\s+/))
+    .map((sentence) => {
+      const words = evidenceWords(sentence, nameWords);
+      const score = words.reduce((n, w) => n + (findingStems.has(evidenceStem(w)) ? 1 : 0), 0);
+      return { words, score };
+    })
+    .filter((s) => s.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2);
+  const sentenceWords = [...new Set(sentences.flatMap((s) => s.words))].filter((w) => !findingStems.has(evidenceStem(w)));
+  if (sentenceWords.length > 0) queries.push({ terms: sentenceWords.slice(0, 12).join(" "), stems: true });
+  return queries;
+}
+
+/** Interleaves the searches' hits best-first (each search's first hit, then each one's second, …), drops repeats,
+ *  stops at `cap` and returns them in story order. Exported for tests. */
+export function mergeEvidenceHits<T extends { id: string; createdAt: string }>(lists: ReadonlyArray<ReadonlyArray<T>>, cap: number): T[] {
+  const out: T[] = [];
+  const seen = new Set<string>();
+  const longest = Math.max(0, ...lists.map((l) => l.length));
+  for (let rank = 0; rank < longest && out.length < cap; rank++) {
+    for (const list of lists) {
+      const hit = list[rank];
+      if (!hit || seen.has(hit.id)) continue;
+      seen.add(hit.id);
+      out.push(hit);
+      if (out.length >= cap) break;
+    }
+  }
+  return out.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+}
+
+/** The reply's JSON object. With at most one answer opening with one of the keys, the reply's first object when it has
+ *  one of them. A reply whose stream dropped and restarted can carry the unfinished first answer and then the full one:
+ *  with more than one opening, the last answer that parses, else the reply's first object; `restarted` says the full one
+ *  was read from after the first. Exported for tests. */
+export function parseReplyObject<T extends object>(text: string, keys: readonly string[]): { value: T; restarted: boolean } | null {
+  const hasKey = (value: unknown): value is T => Boolean(value) && typeof value === "object" && keys.some((key) => key in (value as object));
+  const openings = [...text.matchAll(replyOpening(keys))].map((match) => match.index ?? 0);
+  const first = parseFirstJson<unknown>(text, "{");
+  if (openings.length <= 1) return hasKey(first) ? { value: first, restarted: false } : null;
+  // More than one answer opens in the reply: the last one that parses is the full answer.
+  for (const start of [...openings].reverse()) {
+    const value = parseFirstJson<unknown>(text.slice(start), "{");
+    if (hasKey(value)) return { value, restarted: start > openings[0]! };
+  }
+  return hasKey(first) ? { value: first, restarted: false } : null;
+}
+
+function replyOpening(keys: readonly string[]): RegExp {
+  return new RegExp(`\\{\\s*"(?:${keys.join("|")})"\\s*:`, "g");
 }
 
 /** Why a Phase-2 map reply cannot be used, or null when it can.
@@ -641,11 +1120,11 @@ export function renderEvidenceExcerpts(hits: Array<{ createdAt: string; content:
  *  the event; the reason now rides in the re-ask and in the failure event.
  *  Exported for tests. */
 export function mapReplyProblem(text: string): string | null {
-  const parsed = parseFirstJson<{ contradictions?: unknown; ledger?: unknown }>(text, "{");
+  const parsed = parseReplyObject<{ contradictions?: unknown; ledger?: unknown }>(text, MAP_KEYS)?.value;
   // parseFirstJson falls through to later candidates, so a cut-off reply can
   // "parse" to one of its own inner objects; an object with neither key is
   // diagnosed from the reply's first object instead.
-  if (!parsed || typeof parsed !== "object" || (!("contradictions" in parsed) && !("ledger" in parsed))) return jsonObjectProblem(text);
+  if (!parsed) return jsonObjectProblem(text, MAP_KEYS);
   if (!Array.isArray(parsed.contradictions)) return "\"contradictions\" is missing or is not an array";
   const badClaim = parsed.contradictions.findIndex((item) => !validClaims([item]));
   if (badClaim >= 0) return `contradictions[${badClaim}] needs a non-empty "claim", an "entryIds" array of strings and, when present, a string "detail"`;
@@ -656,9 +1135,13 @@ export function mapReplyProblem(text: string): string | null {
 }
 
 /** Why a reply has no usable JSON object, judged from its first "{": none at
- *  all, an object that never closes (a cut-off reply), the JSON.parse error of
- *  the first balanced object, or an object without the expected keys. */
-function jsonObjectProblem(text: string): string {
+ *  all; an object that does not close, which is an unfinished answer followed by
+ *  another (a stream that dropped and restarted), quotes that do not balance in a
+ *  reply that still ends on "}" (a stray quote or an unfinished string, not a
+ *  cut-off), or a reply that stops before its object closes (cut off); the
+ *  JSON.parse error of the first balanced object; or an object without the
+ *  expected keys. */
+function jsonObjectProblem(text: string, keys: readonly string[]): string {
   const start = text.indexOf("{");
   if (start < 0) return text.trim() ? "the reply contains no JSON object" : "the reply is empty";
   let depth = 0, inString = false, escaped = false, end = -1;
@@ -672,10 +1155,14 @@ function jsonObjectProblem(text: string): string {
     else if (ch === "{") depth++;
     else if (ch === "}" && --depth === 0) end = i;
   }
-  if (end < 0) return "the JSON object never closes (the reply may be cut off)";
+  if (end < 0) {
+    if ([...text.matchAll(replyOpening(keys))].length > 1) return "the reply holds an unfinished answer followed by another (the stream restarted), and no answer in it parses";
+    if (inString && /\}\s*(?:```\s*)?$/.test(text)) return "the JSON object's quotes do not balance (a stray quote or an unfinished string); the reply ends on a closing brace, so it was not cut off";
+    return "the JSON object never closes (the reply may be cut off)";
+  }
   try {
     JSON.parse(text.slice(start, end + 1));
-    return "the reply's JSON object has neither \"contradictions\" nor \"ledger\"";
+    return `the reply's JSON object has neither "${keys[0]}" nor "${keys[1]}"`;
   } catch (error) {
     return `the JSON object does not parse: ${error instanceof Error ? error.message : String(error)}`;
   }
@@ -693,12 +1180,14 @@ export function unusableReplyEvidence(text: string, parseError: string): { respo
 export class CampaignAuditWorker {
   private readonly logger = createLogger("campaign-audit-worker");
   private lastBeatFailureLogAt = 0;
-  // Evidence-search cost for the run in flight (2026-09-27): the synchronous
-  // FTS search is what froze the worker loop for 8 minutes; the report carries
-  // the totals so a regression is visible without a profiler. Kept per
-  // campaign: two campaigns' audits run at once in their own lanes since
-  // 2026-10-02, and a campaign's audit and ruling never overlap.
+  // Evidence-search cost for the run in flight: the search is synchronous, so the
+  // report carries the totals and a regression is visible without a profiler.
+  // Kept per campaign: two campaigns' audits run at once in their own lanes, and
+  // a campaign's audit and ruling never overlap.
   private readonly evidenceStats = new Map<string, { searches: number; totalMs: number; maxMs: number }>();
+  // The input one call may carry, per audit model (auditBudget), for callModel's guard. Keyed by model id: a custom
+  // endpoint's model id carries its endpoint, so two accounts never share an entry with different windows.
+  private readonly inputCeilings = new Map<string, number>();
 
   private evidenceStatsFor(campaignId: string) {
     let stats = this.evidenceStats.get(campaignId);
@@ -751,6 +1240,10 @@ export class CampaignAuditWorker {
     // A's apply captured every revision as `campaign_audit_ruling`/B (History
     // tab + revert attribution pointing at the wrong run of the wrong campaign).
     const revisionCtx: { source: "campaign_audit"; pipelineRunId: string; assertSource?: () => void } = { source: "campaign_audit", pipelineRunId: run.id };
+    // A record the audit creates is never keyed on a word every current scene contains.
+    const sceneWide = new SceneWideKeyNotes(SceneWideKeys.forCampaign({ messages: this.messages, sessions: this.sessions }, run.userId, run.campaignId, run.sessionId));
+    // The player character never gets a Now entry (characterNowWrites.ts).
+    const playerNames = this.playerNamesFor(run);
     try {
       const inputs = pipelineInputsForRun(this.messages, run);
       const assertSource = () => inputs.assertCurrent();
@@ -776,15 +1269,30 @@ export class CampaignAuditWorker {
       // Auditable entries: enabled, non-constant, non-tracker-owned (threads are
       // the thread-tracker worker's property; the apply guard skips them anyway,
       // so feeding them to the audit only wastes budget and proposal effort).
-      // Offscreen-flow (2026-07-17): provisional offscreen entries are ALSO
-      // excluded from the transcript-grounded machinery — they never appear in
-      // the transcript by design, so demanding transcript evidence for them
-      // produced only undecidable flags (the 07-17 22-finding flood). They get
-      // their own offscreen-coherence pass instead.
+      // Provisional offscreen entries are also excluded from the
+      // transcript-grounded machinery: they never appear in the transcript by
+      // design, so demanding transcript evidence for them produces only
+      // undecidable flags. They get their own offscreen-coherence pass instead.
       const offscreenActive = listActiveOffscreen(this.lorebook, run.userId, run.campaignId);
       const offscreenIds = new Set(offscreenActive.map((o) => o.id));
       const allEntries = this.lorebook.listEnabledForCampaign(run.userId, run.campaignId)
         .filter((e) => !e.isConstant && e.tag !== "threads" && !offscreenIds.has(e.id));
+
+      // The plan, fixed before the first call: per-call budgets from the model's input window, the lorebook's
+      // entities, the short entry ids the model sees, and the map clusters. A cluster no single call can carry
+      // stops the run here, before anything is spent.
+      // A resume past the reduce needs only the tail, so it builds none of this.
+      const budget = this.auditBudget(run.userId, modelId);
+      const reduceAlreadyDone = Boolean(details.checkpoint?.reduceDone);
+      const entityIndex = buildEntityIndex(reduceAlreadyDone ? [] : this.lorebook.listEnabledForCampaign(run.userId, run.campaignId));
+      const aliases = entryAliases(allEntries.map((e) => e.id));
+      const clusters = reduceAlreadyDone ? [] : clusterEntriesByEntity(allEntries, entityIndex, budget.clusterChars);
+      for (const [i, cluster] of clusters.entries()) {
+        const chars = MAP_SYSTEM.length + cluster.reduce((n, e) => n + e.content.length + e.name.length + 80, 0);
+        if (chars <= budget.ceilingChars) continue;
+        const largest = [...cluster].sort((a, b) => b.content.length - a.content.length)[0]!;
+        throw new AuditCapacityError(`campaign audit cluster ${i + 1} of ${clusters.length} needs ${chars.toLocaleString("en-US")} characters, more than one call to ${modelId} can carry (${budget.ceilingChars.toLocaleString("en-US")}); its entry "${largest.name}" is ${largest.content.length.toLocaleString("en-US")} characters long. The audit stopped before its first call.`);
+      }
 
       const startMs = Date.parse(startedAt);
       const usage: UsageTally = details.usageCarry ?? { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
@@ -798,6 +1306,11 @@ export class CampaignAuditWorker {
       if (inputs.source) this.lorebook.transact(() => { assertSource(); this.persist(run.id, details); });
       const cp = details.checkpoint;
       const findings: AuditFinding[] = cp?.findings ? [...cp.findings] : [];
+      // A checkpoint written before the map was grouped by entity keeps its map findings beside the phase-1 ones,
+      // under clusters that no longer exist: the phase-1 work stands and the map runs again.
+      if (cp && !cp.reduceDone && cp.phase2Done === undefined && (cp.phase2NextCluster ?? 0) > 0) {
+        for (let i = findings.length - 1; i >= 0; i--) if (findings[i]!.kind !== "coverage") findings.splice(i, 1);
+      }
       let messagesRead = cp?.messagesRead ?? 0;
       let phase1Chunks = cp?.phase1Chunks ?? 0;
       // Pending CREATEs: every CREATE this run has proposed so far,
@@ -815,14 +1328,18 @@ export class CampaignAuditWorker {
       }
 
       // ── Phase 1 (FULL only) — coverage sweep from message 1 ────────────────
-      if (details.mode === "full") {
+      // Once Phase 2 has begun (or a checkpoint from before phase1Done says the map started), a resume never sweeps
+      // again: transcript appended since would add coverage findings beside phase-2 findings already counted.
+      const phase1Done = Boolean(cp?.phase1Done || cp?.reduceDone || cp?.phase2Done !== undefined || (cp?.phase2NextCluster ?? 0) > 0);
+      if (details.mode === "full" && !phase1Done) {
         const sessionRows = this.sessions.listForCampaign(run.userId, run.campaignId)
           .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
         const sessionIds = inputs.source ? (details.transcriptSessionIds ??= sessionRows.map((s) => s.id)) : sessionRows.map((s) => s.id);
         const lines: string[] = [];
         let msgCount = 0;
         for (const sessionId of sessionIds) {
-          const msgs = inputs.readSession(sessionId).filter((m) => m.role !== "cold-start");
+          // The opening scene is read as narration once a player's message follows it, as the other canon writers read it.
+          const msgs = canonRead(inputs.readSession(sessionId)).rows;
           msgCount += msgs.length;
           for (const m of msgs) {
             let scenePrefix = "";
@@ -856,12 +1373,14 @@ export class CampaignAuditWorker {
           const pending = pendingById.get(id);
           return pending ? pendingAsEntry(id, pending) : undefined;
         };
+        // A character entry is marked by its role and its character's form (the core and Now entry rule).
+        const markOf = characterMarker(this.lorebook.listEnabledForCampaign(run.userId, run.campaignId));
         for (let i = startChunk; i < chunks.length; i++) {
           if (signal?.aborted) throw abortError();
           const chunkText = chunks[i]!.join("\n");
           const sweepEntries = [...allEntries.map((e) => ({ id: e.id, name: e.name, tag: e.tag, keys: e.keys, content: e.content, pending: false as const })), ...[...pendingById.entries()].map(([id, f]) => pendingAsEntry(id, f))];
           const relevant = relevantEntriesForChunk(sweepEntries, chunkText);
-          const entriesBlock = relevant.map((e) => `- id=${e.id} | ${e.name}${e.tag ? ` (${e.tag})` : ""}${e.pending ? " [PROPOSED EARLIER THIS AUDIT — UPDATE it, never CREATE it again]" : ""}\n  ${e.content.length > SWEEP_ENTRY_VIEW_CHARS ? e.content.slice(0, SWEEP_ENTRY_VIEW_CHARS) + "…" : e.content}`).join("\n") || "(none matched this window — CREATE what the story establishes)";
+          const entriesBlock = relevant.map((e) => `- id=${e.id} | ${e.name}${e.tag ? ` (${e.tag})` : ""}${e.pending ? " [PROPOSED EARLIER THIS AUDIT — UPDATE it, never CREATE it again]" : markOf(e)}\n  ${e.content.length > SWEEP_ENTRY_VIEW_CHARS ? e.content.slice(0, SWEEP_ENTRY_VIEW_CHARS) + "…" : e.content}`).join("\n") || "(none matched this window — CREATE what the story establishes)";
           const lookahead = buildLookahead(chunks[i + 1]);
           const user = `<window index="${i + 1}" of="${chunks.length}">\n${chunkText}\n</window>\n${lookahead}\n<existing_entries>\n${entriesBlock}\n</existing_entries>`;
           this.runs.heartbeat(run.id);
@@ -891,29 +1410,46 @@ export class CampaignAuditWorker {
             return Boolean(target && target.content.length > SWEEP_ENTRY_VIEW_CHARS);
           });
           if (blind.length > 0) {
-            const items = blind.map(({ op }, n) => {
+            // Packed by size into as many calls as the model's ceiling needs; an item too large for a call of its own
+            // stays unrefined, and the validator judges it with the full target.
+            const itemText = (op: AuditOp, n: number) => {
               const target = resolveTarget(op.entry_id!)!;
               return `ITEM ${n} — target id=${target.id} | ${target.name}${target.tag ? ` (${target.tag})` : ""}\nbasis: ${op.basis ?? "(none given)"}\nproposed content (authored from the truncated view): ${op.content}\n<target_full_current_content>\n${target.content}\n</target_full_current_content>`;
-            }).join("\n\n");
-            this.runs.heartbeat(run.id);
-            const refineText = await this.callModel(runtime, modelId, SWEEP_REFINE_SYSTEM, items, `campaign-audit-${run.id}-refine-${i}`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
-            const refined = parseFirstJson<{ ops?: Array<{ index?: number; op?: string; content?: string; keys?: string[]; known_by?: string[] | null; basis?: string }> }>(refineText, "{");
-            const byIndex = new Map<number, { op?: string; content?: string; keys?: string[]; known_by?: string[] | null; basis?: string }>();
-            for (const r of Array.isArray(refined?.ops) ? refined!.ops : []) if (typeof r?.index === "number") byIndex.set(r.index, r);
+            };
+            const room = (this.inputCeilings.get(modelId) ?? DEFAULT_AUDIT_INPUT_CEILING_CHARS) - SWEEP_REFINE_SYSTEM.length - 2_000;
+            const packs: Array<typeof blind> = [];
+            let pack: typeof blind = [];
+            let packChars = 0;
+            for (const item of blind) {
+              const chars = itemText(item.op, pack.length).length + 2;
+              if (chars > room) continue;
+              if (pack.length > 0 && packChars + chars > room) { packs.push(pack); pack = []; packChars = 0; }
+              pack.push(item);
+              packChars += chars;
+            }
+            if (pack.length > 0) packs.push(pack);
             const drop = new Set<number>();
-            blind.forEach(({ op, idx }, n) => {
-              const r = byIndex.get(n);
-              // Unrefined (missing index / unparseable): the original op stays
-              // and the validator — which now sees the full target — judges it.
-              if (!r) return;
-              if (r.op === "NOOP") { drop.add(idx); return; }
-              if (r.op === "UPDATE" && typeof r.content === "string" && r.content.length > 0) {
-                op.content = r.content;
-                if (Array.isArray(r.keys) && r.keys.length > 0) op.keys = r.keys;
-                if (r.known_by !== undefined) op.known_by = r.known_by;
-                if (r.basis) op.basis = String(r.basis);
-              }
-            });
+            for (const [k, members] of packs.entries()) {
+              const items = members.map(({ op }, n) => itemText(op, n)).join("\n\n");
+              this.runs.heartbeat(run.id);
+              const refineText = await this.callModel(runtime, modelId, SWEEP_REFINE_SYSTEM, items, `campaign-audit-${run.id}-refine-${i}${packs.length > 1 ? `-${k}` : ""}`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
+              const refined = parseFirstJson<{ ops?: Array<{ index?: number; op?: string; content?: string; keys?: string[]; known_by?: string[] | null; basis?: string }> }>(refineText, "{");
+              const byIndex = new Map<number, { op?: string; content?: string; keys?: string[]; known_by?: string[] | null; basis?: string }>();
+              for (const r of Array.isArray(refined?.ops) ? refined!.ops : []) if (typeof r?.index === "number") byIndex.set(r.index, r);
+              members.forEach(({ op, idx }, n) => {
+                const r = byIndex.get(n);
+                // Unrefined (missing index / unparseable): the original op stays
+                // and the validator — which now sees the full target — judges it.
+                if (!r) return;
+                if (r.op === "NOOP") { drop.add(idx); return; }
+                if (r.op === "UPDATE" && typeof r.content === "string" && r.content.length > 0) {
+                  op.content = r.content;
+                  if (Array.isArray(r.keys) && r.keys.length > 0) op.keys = r.keys;
+                  if (r.known_by !== undefined) op.known_by = r.known_by;
+                  if (r.basis) op.basis = String(r.basis);
+                }
+              });
+            }
             for (let k = chunkOps.length - 1; k >= 0; k--) if (drop.has(k)) chunkOps.splice(k, 1);
           }
           for (const op of chunkOps) {
@@ -950,83 +1486,170 @@ export class CampaignAuditWorker {
             findings.push(finding);
           }
           linesSwept += chunks[i]!.length;
-          details.checkpoint = { phase1NextChunk: i + 1, phase1LinesSwept: linesSwept, findings, messagesRead, phase1Chunks, pendingCounter, withdrawn };
+          details.checkpoint = { ...details.checkpoint, phase1NextChunk: i + 1, phase1LinesSwept: linesSwept, findings, messagesRead, phase1Chunks, pendingCounter, withdrawn };
           details.progress = { stage: "phase1", current: i + 1, total: chunks.length };
           this.persist(run.id, details);
         }
       }
 
-      // ── Phase 2 — coherence map-reduce (checkpoint-resumable per cluster) ───
-      const clusters = clusterEntries(allEntries);
-      const ledgers: unknown[] = cp?.ledgers ? [...cp.ledgers] : [];
-      const startCluster = cp?.phase2NextCluster ?? 0;
-      for (let i = startCluster; i < clusters.length; i++) {
-        if (signal?.aborted) throw abortError();
-        const cluster = clusters[i]!;
-        const block = cluster.map((e) => `### id=${e.id} | ${e.name}${e.tag ? ` (${e.tag})` : ""}\n${e.content}`).join("\n\n");
-        this.runs.heartbeat(run.id);
-        details.progress = { stage: "phase2", current: i + 1, total: clusters.length };
-        const mapUser = `<entries>\n${block}\n</entries>`;
-        let text = await this.callModel(runtime, modelId, MAP_SYSTEM, mapUser, `campaign-audit-${run.id}-map-${i}`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
-        // One scoped re-ask: an unusable reply gets the same
-        // cluster again with the reason, before the run fails. Each reply's
-        // evidence (length, first and last 1,000 characters, parse error) is
-        // recorded, which is what the 09-08 and 09-09 failures lacked: one event
-        // per reply (system_events details are capped at 4,000 characters), and
-        // on failure both replies in the failed run's details, uncapped.
-        const firstProblem = mapReplyProblem(text);
-        if (firstProblem) {
-          const first = unusableReplyEvidence(text, firstProblem);
-          const where = `campaign audit map cluster ${i + 1} of ${clusters.length}`;
-          this.runs.heartbeat(run.id);
-          text = await this.callModel(runtime, modelId, MAP_SYSTEM, `${mapUser}\n\n${mapReask(firstProblem)}`, `campaign-audit-${run.id}-map-${i}-reask`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
-          const secondProblem = mapReplyProblem(text);
-          recordSystemEvent({
-            userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
-            message: `${where} returned an unusable reply (${firstProblem}); ${secondProblem ? "the scoped re-ask was unusable too" : "one scoped re-ask recovered it"}`,
-            details: { runId: run.id, cluster: i + 1, clusters: clusters.length, modelId, attempt: 1, ...first },
-          });
-          if (secondProblem) {
-            const second = unusableReplyEvidence(text, secondProblem);
-            details.mapReplyFailures = { cluster: i + 1, clusters: clusters.length, modelId, attempts: [first, second] };
-            this.persist(run.id, details);
-            recordSystemEvent({
-              userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
-              message: `${where} returned an unusable reply again after the scoped re-ask (${secondProblem}); the run fails with this cluster unchecked and no findings closed`,
-              details: { runId: run.id, cluster: i + 1, clusters: clusters.length, modelId, attempt: 2, ...second },
-            });
-            throw new Error("campaign audit map returned invalid findings/ledger — coverage not checkpointed");
-          }
-        }
-        const parsed = parseFirstJson<{ contradictions: Array<{ entryIds: string[]; claim: string; detail?: string }>; ledger: unknown[] }>(text, "{")!;
-        for (const c of parsed.contradictions) {
-          if (c?.claim) findings.push({ kind: "contradiction", summary: String(c.claim), detail: c.detail ? String(c.detail) : undefined, entryIds: Array.isArray(c.entryIds) ? c.entryIds.map(String) : [] });
-        }
-        if (Array.isArray(parsed?.ledger)) ledgers.push(...parsed!.ledger);
-        details.checkpoint = { phase1NextChunk: phase1Chunks, findings, phase2NextCluster: i + 1, ledgers, messagesRead, phase1Chunks, pendingCounter, withdrawn };
-        this.persist(run.id, details);
-      }
-
+      // ── Phase 2 — coherence map-reduce, grouped by entity ──────────────────
+      // Map: each cluster's contradictions and its ledger of claims, AUDIT_PARALLEL_CALLS clusters at a time, each
+      // checkpointed under its signature. Reduce: every claim about an entity, from every cluster, in one call (a
+      // claim that names a second entity is filed under both), as many calls as the claims need; then one small
+      // call writes the campaign summary from the groups' notes.
       let analysis: string | null = cp?.analysis ?? null;
-      if (!cp?.reduceDone && (ledgers.length > 0 || clusters.length > 0)) {
-        this.runs.heartbeat(run.id);
-        details.progress = { stage: "reduce", current: 1, total: 1 };
+      let phase2Stats = cp?.phase2Stats ?? { clusters: cp?.reduceDone ? (cp.phase2NextCluster ?? 0) : clusters.length, shards: 0, claims: 0 };
+      if (!cp?.reduceDone) {
+        const entryById = new Map(allEntries.map((e) => [e.id, e]));
+        const plan = clusters.map((cluster, i) => ({ i, cluster, sig: clusterSignature(cluster) }));
+        const mapDone = new Map((cp?.phase2Done ?? []).map((d) => [d.sig, d] as const));
+        const shardDone = new Map((cp?.reduceShardsDone ?? []).map((d) => [d.sig, d] as const));
+        let shardSigs: ReadonlySet<string> | null = null;
+        // Merged into whatever the checkpoint holds (phase1LinesSwept included); finished clusters and groups are
+        // kept only while they belong to this attempt's plan.
+        const checkpointPhase2 = () => {
+          details.checkpoint = {
+            ...details.checkpoint,
+            phase1NextChunk: details.checkpoint?.phase1NextChunk ?? phase1Chunks, findings, messagesRead, phase1Chunks, pendingCounter, withdrawn, phase1Done: true,
+            ledgers: undefined,
+            phase2Done: plan.flatMap((p) => mapDone.get(p.sig) ?? []),
+            reduceShardsDone: [...shardDone.values()].filter((d) => !shardSigs || shardSigs.has(d.sig)),
+          };
+          this.persist(run.id, details);
+        };
+        const mapCluster = async (p: (typeof plan)[number]) => {
+          if (signal?.aborted) throw abortError();
+          const block = p.cluster.map((e) => `### id=${aliases.alias(e.id)} | ${e.name}${e.tag ? ` (${e.tag})` : ""}\n${e.content}`).join("\n\n");
+          const mapUser = `<entries>\n${block}\n</entries>`;
+          this.runs.heartbeat(run.id);
+          let text = await this.callModel(runtime, modelId, MAP_SYSTEM, mapUser, `campaign-audit-${run.id}-map-${p.i}`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
+          // One scoped re-ask: an unusable reply gets the same
+          // cluster again with the reason, before the run fails. Each reply's
+          // evidence (length, first and last 1,000 characters, parse error) is
+          // recorded: one event
+          // per reply (system_events details are capped at 4,000 characters), and
+          // on failure both replies in the failed run's details, uncapped.
+          const firstProblem = mapReplyProblem(text);
+          if (firstProblem) {
+            const first = unusableReplyEvidence(text, firstProblem);
+            const where = `campaign audit map cluster ${p.i + 1} of ${clusters.length}`;
+            this.runs.heartbeat(run.id);
+            text = await this.callModel(runtime, modelId, MAP_SYSTEM, `${mapUser}\n\n${mapReask(firstProblem)}`, `campaign-audit-${run.id}-map-${p.i}-reask`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
+            const secondProblem = mapReplyProblem(text);
+            recordSystemEvent({
+              userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
+              message: `${where} returned an unusable reply (${firstProblem}); ${secondProblem ? "the scoped re-ask was unusable too" : "one scoped re-ask recovered it"}`,
+              details: { runId: run.id, cluster: p.i + 1, clusters: clusters.length, modelId, attempt: 1, ...first },
+            });
+            if (secondProblem) {
+              const second = unusableReplyEvidence(text, secondProblem);
+              details.mapReplyFailures ??= { cluster: p.i + 1, clusters: clusters.length, modelId, attempts: [first, second] };
+              this.persist(run.id, details);
+              recordSystemEvent({
+                userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+                message: `${where} returned an unusable reply again after the scoped re-ask (${secondProblem}); the run stops with this cluster unchecked and no findings closed`,
+                details: { runId: run.id, cluster: p.i + 1, clusters: clusters.length, modelId, attempt: 2, ...second },
+              });
+              throw new UnusableReplyError(`campaign audit map cluster ${p.i + 1} of ${clusters.length} returned an unusable reply twice`);
+            }
+          }
+          const reply = parseReplyObject<{ contradictions: Array<{ entryIds: unknown; claim: string; detail?: string }>; ledger: Array<{ entity: string; claims: Array<{ text: string; entryId: string }> }> }>(text, MAP_KEYS)!;
+          if (reply.restarted) recordSystemEvent({
+            userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
+            message: `campaign audit map cluster ${p.i + 1} of ${clusters.length}: the reply carried an unfinished answer before the full one (the stream restarted); the full one was used`,
+            details: { runId: run.id, cluster: p.i + 1, clusters: clusters.length, modelId, responseLen: text.length },
+          });
+          const parsed = reply.value;
+          // Ids count only when they name an entry this cluster showed; a claim citing anything else is dropped.
+          const shown = new Set(p.cluster.map((e) => e.id));
+          const named = (text: string) => aliases.named(text, shown, (id) => entryById.get(id)?.name);
+          const contradictions: AuditFinding[] = parsed.contradictions.filter((c) => c?.claim)
+            .map((c) => ({ kind: "contradiction", summary: named(String(c.claim)), detail: c.detail ? named(String(c.detail)) : undefined, entryIds: aliases.ids(c.entryIds, shown) }));
+          const ledger: LedgerRow[] = parsed.ledger
+            .map((row) => ({ entity: String(row.entity), claims: row.claims.flatMap((c) => { const entryId = aliases.id(c.entryId, shown); return entryId ? [{ text: String(c.text), entryId }] : []; }) }))
+            .filter((row) => row.claims.length > 0);
+          mapDone.set(p.sig, { sig: p.sig, contradictions, ledger });
+          details.progress = { stage: "phase2", current: plan.filter((q) => mapDone.has(q.sig)).length, total: plan.length };
+          checkpointPhase2();
+        };
+        details.progress = { stage: "phase2", current: plan.filter((p) => mapDone.has(p.sig)).length, total: plan.length };
+        checkpointPhase2();
+        await runPool(plan.filter((p) => !mapDone.has(p.sig)), AUDIT_PARALLEL_CALLS, mapCluster);
+        const mapFindings = plan.flatMap((p) => mapDone.get(p.sig)!.contradictions);
+        const ledgerRows = plan.flatMap((p) => mapDone.get(p.sig)!.ledger);
+
+        const groups = groupLedgerClaims(ledgerRows, entityIndex);
+        const shards = packReduceShards(groups, {
+          targetChars: budget.shardChars,
+          ceilingChars: budget.ceilingChars - REDUCE_SHARD_SYSTEM.length - 2_000,
+          alias: aliases.alias,
+          source: (id) => {
+            const e = entryById.get(id);
+            return `${aliases.alias(id)} | ${e ? e.name.slice(0, 100) : "(not an audited entry)"}${e?.tag ? ` | ${e.tag}` : ""}`;
+          },
+        });
+        const shardPlan = shards.map((shard, k) => ({ k, shard, sig: shard.signature }));
+        shardSigs = new Set(shardPlan.map((s) => s.sig));
+        const reduceShard = async (s: (typeof shardPlan)[number]) => {
+          if (signal?.aborted) throw abortError();
+          this.runs.heartbeat(run.id);
+          let text = await this.callModel(runtime, modelId, REDUCE_SHARD_SYSTEM, s.shard.text, `campaign-audit-${run.id}-reduce-${s.k}`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
+          const firstProblem = reduceReplyProblem(text);
+          if (firstProblem) {
+            const first = unusableReplyEvidence(text, firstProblem);
+            const where = `campaign audit reduce group ${s.k + 1} of ${shardPlan.length} (${s.shard.groups.slice(0, 6).join(", ")}${s.shard.groups.length > 6 ? ", …" : ""})`;
+            this.runs.heartbeat(run.id);
+            text = await this.callModel(runtime, modelId, REDUCE_SHARD_SYSTEM, `${s.shard.text}\n\n${reduceReask(firstProblem)}`, `campaign-audit-${run.id}-reduce-${s.k}-reask`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
+            const secondProblem = reduceReplyProblem(text);
+            recordSystemEvent({
+              userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
+              message: `${where} returned an unusable reply (${firstProblem}); ${secondProblem ? "the scoped re-ask was unusable too" : "one scoped re-ask recovered it"}`,
+              details: { runId: run.id, group: s.k + 1, groups: shardPlan.length, modelId, attempt: 1, ...first },
+            });
+            if (secondProblem) {
+              const second = unusableReplyEvidence(text, secondProblem);
+              details.reduceReplyFailures ??= { group: s.k + 1, groups: shardPlan.length, modelId, attempts: [first, second] };
+              this.persist(run.id, details);
+              recordSystemEvent({
+                userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+                message: `${where} returned an unusable reply again after the scoped re-ask (${secondProblem}); the run stops with these entities unchecked and no findings closed`,
+                details: { runId: run.id, group: s.k + 1, groups: shardPlan.length, modelId, attempt: 2, ...second },
+              });
+              throw new UnusableReplyError(`campaign audit reduce group ${s.k + 1} of ${shardPlan.length} returned an unusable reply twice`);
+            }
+          }
+          const reply = parseReplyObject<{ contradictions: Array<{ entryIds: unknown; claim: string; detail?: string }>; stale: Array<{ entryIds: unknown; claim: string; detail?: string }>; notes?: string }>(text, REDUCE_KEYS)!;
+          if (reply.restarted) recordSystemEvent({
+            userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
+            message: `campaign audit reduce group ${s.k + 1} of ${shardPlan.length}: the reply carried an unfinished answer before the full one (the stream restarted); the full one was used`,
+            details: { runId: run.id, group: s.k + 1, groups: shardPlan.length, modelId, responseLen: text.length },
+          });
+          const parsed = reply.value;
+          const shown = new Set(s.shard.entryIds);
+          const named = (text: string) => aliases.named(text, shown, (id) => entryById.get(id)?.name);
+          const found: AuditFinding[] = [
+            ...parsed.contradictions.filter((c) => c?.claim).map((c): AuditFinding => ({ kind: "contradiction", summary: named(String(c.claim)), detail: c.detail ? named(String(c.detail)) : undefined, entryIds: aliases.ids(c.entryIds, shown) })),
+            ...parsed.stale.filter((c) => c?.claim).map((c): AuditFinding => ({ kind: "stale", summary: named(String(c.claim)), detail: c.detail ? named(String(c.detail)) : undefined, entryIds: aliases.ids(c.entryIds, shown) })),
+          ];
+          const notes = typeof parsed.notes === "string" ? named(parsed.notes.trim()) : "";
+          shardDone.set(s.sig, { sig: s.sig, findings: found, notes });
+          details.progress = { stage: "reduce", current: shardPlan.filter((q) => shardDone.has(q.sig)).length, total: shardPlan.length };
+          checkpointPhase2();
+        };
+        details.progress = { stage: "reduce", current: shardPlan.filter((s) => shardDone.has(s.sig)).length, total: shardPlan.length };
         this.persist(run.id, details);
-        const ledgerText = JSON.stringify(ledgers);
-        if (ledgerText.length > 400_000) throw new Error("campaign audit entity ledger exceeds the complete-input budget — audit held instead of dropping unswept claims");
-        const text = await this.callModel(runtime, modelId, REDUCE_SYSTEM, `<ledgers>\n${ledgerText}\n</ledgers>`, `campaign-audit-${run.id}-reduce`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
-        const parsed = parseFirstJson<{ contradictions?: Array<{ entryIds?: string[]; claim?: string; detail?: string }>; stale?: Array<{ entryIds?: string[]; claim?: string; detail?: string }>; analysis?: string }>(text, "{");
-        if (!parsed || !validClaims(parsed.contradictions) || !validClaims(parsed.stale) || typeof parsed.analysis !== "string") throw new Error("campaign audit reduce returned invalid findings — prior findings remain open");
-        for (const c of parsed.contradictions) {
-          if (c?.claim) findings.push({ kind: "contradiction", summary: String(c.claim), detail: c.detail ? String(c.detail) : undefined, entryIds: Array.isArray(c.entryIds) ? c.entryIds.map(String) : [] });
-        }
-        for (const s of Array.isArray(parsed?.stale) ? parsed!.stale : []) {
-          if (s?.claim) findings.push({ kind: "stale", summary: String(s.claim), detail: s.detail ? String(s.detail) : undefined, entryIds: Array.isArray(s.entryIds) ? s.entryIds.map(String) : [] });
-        }
-        analysis = typeof parsed?.analysis === "string" ? parsed.analysis : null;
-        // Reduce done: findings + ledgers frozen. A resume past here re-runs only
-        // the (cheap) adversarial tail, never the phase-1/phase-2 model calls.
-        details.checkpoint = { phase1NextChunk: phase1Chunks, findings, phase2NextCluster: clusters.length, ledgers, reduceDone: true, analysis, messagesRead, phase1Chunks, pendingCounter, withdrawn };
+        await runPool(shardPlan.filter((s) => !shardDone.has(s.sig)), AUDIT_PARALLEL_CALLS, reduceShard);
+        const reduceFindings = shardPlan.flatMap((s) => shardDone.get(s.sig)!.findings);
+        const merged = mergeFindingRepeats([...mapFindings, ...reduceFindings]);
+        findings.push(...merged.kept);
+        const claims = groups.reduce((n, g) => n + g.own.length, 0);
+        phase2Stats = { clusters: clusters.length, shards: shards.length, claims };
+        const notes = shardPlan.map((s) => shardDone.get(s.sig)!.notes).filter(Boolean);
+        analysis = notes.length > 0 ? await this.auditSummary(run, runtime, modelId, notes, { entities: groups.length, claims, groups: shards.length }, signal, usage, effortDial, details.openaiFastMode) : null;
+        if (merged.repeats > 0) this.logger.info({ runId: run.id, campaignId: run.campaignId, repeats: merged.repeats }, "merged repeated findings from the map and the reduce groups");
+        // Reduce done: findings + ledgers frozen. A resume past here re-runs only the
+        // adversarial tail, never the phase-1/phase-2 model calls.
+        details.checkpoint = { ...details.checkpoint, phase1NextChunk: details.checkpoint?.phase1NextChunk ?? phase1Chunks, findings, phase2NextCluster: clusters.length, reduceDone: true, analysis, phase2Stats, messagesRead, phase1Chunks, pendingCounter, withdrawn, phase1Done: true, phase2Done: undefined, reduceShardsDone: undefined };
         details.usageCarry = usage;
         this.persist(run.id, details);
       }
@@ -1045,8 +1668,20 @@ export class CampaignAuditWorker {
       // not land N copies. Exact name / key overlap folds here; the embedding
       // check below also compares each remaining candidate against the
       // candidates before it. Folded findings go to the report's `refuted`.
+      // A record's name/key check leaves out its player-character names and
+      // the words every current scene contains, including any the two-key
+      // floor would store: they say nothing about two records being one, and a
+      // record keyed on a cast member's name is not that member's entry. On
+      // those keys an unrelated record folded into another, or became an
+      // UPDATE replacing a character's entry.
+      const dedupKeys = (op: AuditOp): string[] => {
+        const keys = normalizeKeyList(op.keys ?? []).keys;
+        if (!isRecordTag(sanitizeCreateTag(op.tag).tag)) return keys;
+        const filtered = sceneWide.measure.filterRecordKeys(keys);
+        return filtered.keys.filter((key) => !filtered.keptSceneWide.includes(key));
+      };
       const refuted: Array<{ finding: string; reason: string }> = [...withdrawn];
-      for (const fold of foldSiblingCreates(findings)) {
+      for (const fold of foldSiblingCreates(findings, dedupKeys)) {
         findings.splice(findings.indexOf(fold.finding), 1);
         refuted.push({ finding: fold.finding.summary, reason: fold.reason });
       }
@@ -1059,7 +1694,9 @@ export class CampaignAuditWorker {
         const op = finding.op;
         if (!op || op.op !== "CREATE" || !op.name || !op.content) continue;
         let duplicateOf: { id: string; name: string } | null = null;
-        if (decoded.length > 0) {
+        // A Now CREATE is matched by name alone (nearestByNameKeys), and no CREATE is a duplicate of a Now entry,
+        // however close their vectors: a core and its Now entry describe one person.
+        if (decoded.length > 0 && !isNowEntryName(op.name)) {
           // Each candidate costs one embedding call (60-s provider timeout);
           // beat per candidate so a slow endpoint cannot starve the stale-lock
           // sweep across a long CREATE list.
@@ -1071,13 +1708,12 @@ export class CampaignAuditWorker {
               const score = cosineSimilarity(queryVec, v.vec);
               if (!best || score > best.score) best = { entryId: v.entryId, score };
             }
-            if (best && best.score >= DEDUP_SIMILARITY && byId.has(best.entryId)) duplicateOf = { id: best.entryId, name: byId.get(best.entryId)!.name };
+            if (best && best.score >= DEDUP_SIMILARITY && byId.has(best.entryId) && !isNowLike(byId.get(best.entryId)!)) duplicateOf = { id: best.entryId, name: byId.get(best.entryId)!.name };
             if (!duplicateOf) {
               const sibling = siblingVectors.find((s) => cosineSimilarity(queryVec, s.vec) >= DEDUP_SIMILARITY);
-              if (sibling) {
-                foldSiblingCreates([sibling.finding, finding]);
+              if (sibling && foldEmbeddingSibling(sibling.finding, finding)) {
                 embeddingFolds.push(finding);
-                refuted.push({ finding: finding.summary, reason: `same-run duplicate: CREATE "${op.name}" is semantically the entity an earlier window proposed as CREATE "${sibling.finding.op!.name}" — folded into that proposal` });
+                refuted.push({ finding: finding.summary, reason: `same-run duplicate: CREATE "${op.name}" is semantically the entity an earlier window proposed as CREATE "${sibling.finding.op!.name}" — folded into that proposal (keys merged, fuller content kept)` });
                 continue;
               }
               siblingVectors.push({ finding, vec: queryVec });
@@ -1085,7 +1721,7 @@ export class CampaignAuditWorker {
           }
         }
         if (!duplicateOf) {
-          const near = nearestByNameKeys(tailEntries, { name: op.name, keys: op.keys });
+          const near = nearestByNameKeys(tailEntries, { name: op.name, keys: dedupKeys(op) });
           if (near) duplicateOf = { id: near.id, name: near.name };
         }
         if (duplicateOf) {
@@ -1107,7 +1743,16 @@ export class CampaignAuditWorker {
       // findings queue.
       const flagged: FlaggedItem[] = [];
       let offscreenReconciled = 0;
-      if (offscreenActive.length >= 2) {
+      const offscreenChars = offscreenActive.reduce((n, o) => n + o.content.length + 160, OFFSCREEN_COHERENCE_SYSTEM.length);
+      if (offscreenActive.length >= 2 && offscreenChars > budget.ceilingChars - 2_000) {
+        // The offscreen ledger reconciles in one call; one too large for the model is skipped and reported, and the
+        // rest of the audit goes on.
+        recordSystemEvent({
+          userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+          message: `campaign audit skipped the offscreen pass: its ${offscreenActive.length} entries come to about ${offscreenChars} characters, more than one call to ${modelId} can carry (${budget.ceilingChars})`,
+          details: { runId: run.id, entries: offscreenActive.length, chars: offscreenChars },
+        });
+      } else if (offscreenActive.length >= 2) {
         details.progress = { stage: "offscreen", current: 0, total: 1 };
         this.persist(run.id, details);
         // FULL content per entry: MERGE content is a FULL replacement
@@ -1181,7 +1826,7 @@ export class CampaignAuditWorker {
           const offscreenToEmbed: Array<{ id: string; userId: string; content: string }> = [];
           for (const m of merges) {
             if (!validated.has(m.finding) || !m.finding.op?.entry_id) continue;
-            const { appliedDetails, toEmbed, conflicts } = this.lorebook.transact(() => {
+            const { appliedDetails, toEmbed, conflicts, sizeHeld } = this.lorebook.transact(() => {
               const result = this.applyOps(revisionCtx, run.userId, run.campaignId, [m.finding.op!]);
               if (result.appliedDetails.length > 0) {
                 for (const id of m.absorb) {
@@ -1195,6 +1840,8 @@ export class CampaignAuditWorker {
               // the next audit re-derives the merge from the live ledger.
               if (conflicts.length > 0) recordSystemEvent({ userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
                 message: "offscreen merge held because a source entry changed after validation — all source canon preserved", details: { runId: run.id, keepId: m.finding.op.entry_id, sourceIds: m.absorb } });
+              if (sizeHeld.length > 0) recordSystemEvent({ userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
+                message: `offscreen merge held because the merged entry would be over its size cap (${describeSizeHeld(sizeHeld)}); every source entry was kept`, details: { runId: run.id, keepId: m.finding.op.entry_id, sourceIds: m.absorb } });
               continue;
             }
             offscreenToEmbed.push(...toEmbed);
@@ -1240,11 +1887,16 @@ export class CampaignAuditWorker {
 
       details.progress = { stage: "apply", current: 0, total: allowed.length };
       this.persist(run.id, details);
-      const first = this.applyOps(revisionCtx, run.userId, run.campaignId, allowed);
-      const appliedDetails = [...first.appliedDetails];
+      if (allowed.some((op) => op.op === "CREATE")) sceneWide.prepare();
+      const first = this.applyOps(revisionCtx, run.userId, run.campaignId, allowed, sceneWide, playerNames);
+      // An earlier attempt's committed writes stand and count in this run's report.
+      const appliedDetails = [...(details.appliedSoFar ?? []), ...first.appliedDetails];
+      details.appliedSoFar = [...appliedDetails];
+      this.persist(run.id, details);
       const toEmbed = [...first.toEmbed];
       const writeNotes = emptyApplyNotes();
       addApplyNotes(writeNotes, first.notes);
+      flagged.push(...sizeHeldFlags(first.sizeHeld, opToFinding));
       if (first.conflicts.length > 0) {
         // ── Collision round ─────────────────────────────────────────────────
         // Targets changed between validation and apply (fast-lane write or a
@@ -1257,16 +1909,25 @@ export class CampaignAuditWorker {
           .map((op) => opToFinding.get(op))
           .filter((f): f is AuditFinding => Boolean(f));
         const revalidated = await this.verdictPass(runtime, modelId, run, retryFindings, "validate", VALIDATE_SYSTEM, VALIDATE_BATCH, flagged, refuted, signal, usage, effortDial, inputs, details.openaiFastMode);
-        const second = this.applyOps(revisionCtx, run.userId, run.campaignId, revalidated.map((f) => f.op!).filter(Boolean));
+        const secondOps = revalidated.map((f) => f.op!).filter(Boolean);
+        if (secondOps.some((op) => op.op === "CREATE")) sceneWide.prepare();
+        const second = this.applyOps(revisionCtx, run.userId, run.campaignId, secondOps, sceneWide, playerNames);
         appliedDetails.push(...second.appliedDetails);
+        details.appliedSoFar = [...appliedDetails];
+        this.persist(run.id, details);
         toEmbed.push(...second.toEmbed);
         addApplyNotes(writeNotes, second.notes);
+        flagged.push(...sizeHeldFlags(second.sizeHeld, new Map(revalidated.filter((f) => f.op).map((f) => [f.op!, f]))));
         if (second.conflicts.length > 0) {
           held.push(...heldByClass(second.conflicts, (n) => `${n} op(s) held after repeated mid-audit target changes (collision) — the next audit re-derives anything still true`));
         }
       }
       this.recordApplyNotes(run, "campaign audit", writeNotes);
       if (writeNotes.keyCaps.length > 0) details.keyCaps = writeNotes.keyCaps;
+      const characterNow = characterNowDetails(writeNotes);
+      if (characterNow) details.characterNow = characterNow;
+      const sceneWideKeys = sceneWide.summary();
+      if (sceneWideKeys) details.sceneWideKeys = sceneWideKeys;
       held.push(...heldRefusalRows(writeNotes.held));
       // ── Same-run supersession (2026-07-21) ────────────────────────────────
       // A flag whose implicated entries were MODIFIED by ops this run applied
@@ -1300,7 +1961,9 @@ export class CampaignAuditWorker {
       // has, say what stood, and leave the ⚖ queue untouched (a canceled run
       // rewrites nothing there — the next audit re-derives).
       const canceledAfterApply = () => Boolean(signal?.aborted) || this.runs.findById(run.userId, run.id)?.status === "canceled";
-      const evidenceCost = this.evidenceStatsFor(run.campaignId);
+      const attemptEvidence = this.evidenceStatsFor(run.campaignId);
+      const evidenceCarry = usage.evidenceCarry ?? { searches: 0, totalMs: 0, maxMs: 0 };
+      const evidenceCost = { searches: evidenceCarry.searches + attemptEvidence.searches, totalMs: evidenceCarry.totalMs + attemptEvidence.totalMs, maxMs: Math.max(evidenceCarry.maxMs, attemptEvidence.maxMs) };
       const buildReport = (): CampaignAuditReport => ({
         analysis,
         applied: {
@@ -1312,13 +1975,14 @@ export class CampaignAuditWorker {
         held,
         refuted,
         ambiguous,
-        stats: { findings: findings.length, phase1Chunks, phase2Clusters: clusters.length, messagesRead, entriesRead: allEntries.length, offscreenReconciled, evidenceSearches: evidenceCost.searches, evidenceMs: Math.round(evidenceCost.totalMs), evidenceMaxMs: Math.round(evidenceCost.maxMs) },
-        usage: { calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, elapsedMs: Math.max(0, Date.now() - startMs) },
+        stats: { findings: findings.length, phase1Chunks, phase2Clusters: phase2Stats.clusters, reduceShards: phase2Stats.shards, ledgerClaims: phase2Stats.claims, messagesRead, entriesRead: allEntries.length, offscreenReconciled, evidenceSearches: evidenceCost.searches, evidenceMs: Math.round(evidenceCost.totalMs), evidenceMaxMs: Math.round(evidenceCost.maxMs) },
+        usage: { calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, elapsedMs: (usage.elapsedMsCarry ?? 0) + Math.max(0, Date.now() - startMs) },
         resumedFrom: details.resumeAttempts ? `resumed (${details.resumeAttempts} prior attempt${details.resumeAttempts === 1 ? "" : "s"})` : (details.seededFrom ?? null),
       });
       const recordCanceledAfterApply = (stage: string) => {
         delete details.checkpoint;
         delete details.usageCarry;
+        delete details.appliedSoFar;
         details.progress = undefined;
         details.report = buildReport();
         // Unconditional: the row is terminal (canceled); only its details change.
@@ -1369,6 +2033,7 @@ export class CampaignAuditWorker {
       const report = buildReport();
       delete details.checkpoint;
       delete details.usageCarry;
+      delete details.appliedSoFar;
       details.progress = undefined;
       details.report = report;
       const doneAt = new Date().toISOString();
@@ -1380,8 +2045,22 @@ export class CampaignAuditWorker {
       this.runs.updateRun(run.id, { approvedAt: doneAt });
       this.logger.info({ runId: run.id, campaignId: run.campaignId, mode: details.mode, applied: appliedDetails.length, refuted: refuted.length, flagged: persistedFlags.length, withdrawn: withdrawnFlags.length, calls: usage.calls }, "campaign audit completed");
     } catch (error) {
+      // Writes an apply round committed before the run stopped stand (revisioned); the run's details keep the list, and
+      // a canceled or failed run says so in an event.
+      const standing = (() => {
+        try { return ((JSON.parse(this.runs.getDetailsJson(run.id) ?? "{}") as AuditDetails).appliedSoFar ?? []); } catch { return []; }
+      })();
+      const reportStanding = (ended: string) => {
+        if (standing.length === 0) return;
+        recordSystemEvent({
+          userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+          message: `campaign audit ${ended} after ${standing.length} change(s) had applied; they stand (revertible per entry via lorebook History) and are listed in the run's details`,
+          details: { runId: run.id, applied: standing.map((a) => `${a.op} ${a.name}`).slice(0, 25) },
+        });
+      };
       if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
         this.runs.markCanceled(run.id, new Date().toISOString(), "pipeline run canceled", this.runs.getDetailsJson(run.id) ?? run.detailsJson ?? null);
+        reportStanding("was canceled");
         return;
       }
       const msg = error instanceof Error ? error.message : "campaign audit failed";
@@ -1398,7 +2077,8 @@ export class CampaignAuditWorker {
         // the deadline) previously fell through to a TERMINAL fail — a fresh
         // cooled-down restart still beats terminal death, and the attempt cap
         // bounds the retries either way.
-        if (isResumableError(error, signal)) {
+        const unusable = error instanceof UnusableReplyError;
+        if (!(error instanceof AuditCapacityError) && (unusable || isResumableError(error, signal))) {
           const latest = this.runs.getDetailsJson(run.id); // pick up the freshest checkpoint the run persisted
           const merged = (latest ? JSON.parse(latest) : details) as AuditDetails;
           // Progress-aware attempts: the cap bounds CONSECUTIVE
@@ -1407,14 +2087,26 @@ export class CampaignAuditWorker {
           // eats several transients while its checkpoint advances every time.
           const sig = checkpointSignature(merged.checkpoint);
           const nextAttempts = nextResumeAttempts(attempts, merged.lastFailureSig, sig);
-          if (nextAttempts <= MAX_RESUME_ATTEMPTS) {
+          if (nextAttempts <= (unusable ? UNUSABLE_REPLY_RESUMES : MAX_RESUME_ATTEMPTS)) {
             merged.resumeAttempts = nextAttempts;
             merged.lastFailureSig = sig;
+            // This attempt's time and evidence searches join the carry, so the finished report covers every attempt.
+            if (merged.usageCarry) {
+              const spent = this.evidenceStatsFor(run.campaignId);
+              const carried = merged.usageCarry.evidenceCarry ?? { searches: 0, totalMs: 0, maxMs: 0 };
+              merged.usageCarry = {
+                ...merged.usageCarry,
+                elapsedMsCarry: (merged.usageCarry.elapsedMsCarry ?? 0) + Math.max(0, Date.now() - Date.parse(startedAt)),
+                evidenceCarry: { searches: carried.searches + spent.searches, totalMs: carried.totalMs + spent.totalMs, maxMs: Math.max(carried.maxMs, spent.maxMs) },
+              };
+            }
             const notBefore = new Date(Date.now() + resumeCooldownMs(nextAttempts - 1)).toISOString();
             if (!this.runs.requeueForResume(run.id, notBefore, JSON.stringify(merged))) return;
             recordSystemEvent({
               userId: run.userId, source: "campaign_audit", severity: "info", campaignId: run.campaignId,
-              message: `campaign audit hit a transient error (attempt ${nextAttempts}/${MAX_RESUME_ATTEMPTS}${nextAttempts === 1 && attempts > 0 ? ", streak reset on checkpoint progress" : ""}); requeued${merged.checkpoint ? " with its checkpoint — no work lost" : " for a fresh cooled-down restart"}, resumes after ${Math.round(resumeCooldownMs(nextAttempts - 1) / 60_000)}m: ${msg.slice(0, 120)}`,
+              message: unusable
+                ? `campaign audit stopped on a model reply it could not use (resume ${nextAttempts}/${UNUSABLE_REPLY_RESUMES}${nextAttempts === 1 && attempts > 0 ? ", streak reset on checkpoint progress" : ""}); requeued${merged.checkpoint ? " with its checkpoint, keeping the clusters and groups it finished" : " for a fresh cooled-down restart"}, resumes after ${Math.round(resumeCooldownMs(nextAttempts - 1) / 60_000)}m: ${msg.slice(0, 120)}`
+                : `campaign audit hit a transient error (attempt ${nextAttempts}/${MAX_RESUME_ATTEMPTS}${nextAttempts === 1 && attempts > 0 ? ", streak reset on checkpoint progress" : ""}); requeued${merged.checkpoint ? " with its checkpoint — no work lost" : " for a fresh cooled-down restart"}, resumes after ${Math.round(resumeCooldownMs(nextAttempts - 1) / 60_000)}m: ${msg.slice(0, 120)}`,
               details: { runId: run.id, notBefore, attempts: nextAttempts, hasCheckpoint: Boolean(merged.checkpoint) },
             });
             return;
@@ -1427,7 +2119,21 @@ export class CampaignAuditWorker {
       // row). The resume context rides in the summary so the single event
       // still says WHY it is terminal.
       const terminal = priorAttempts > 0 ? `${msg} (terminal after ${priorAttempts} resume attempt${priorAttempts === 1 ? "" : "s"} — resume cap or non-transient error)` : msg;
-      this.runs.markFailed(run.id, new Date().toISOString(), terminal, this.runs.getDetailsJson(run.id) ?? run.detailsJson ?? null);
+      // A failure that would repeat settles the automatic trigger, the rule the other pipeline kinds' counters follow:
+      // the next audit waits for new lorebook changes instead of rerunning on the next turn (a two-hour audit
+      // that failed would otherwise start again within the hour). A budget no call can meet always repeats. A
+      // transient error, and a held input (the transcript changed under the run, which a later run reads afresh),
+      // leave the trigger armed.
+      const heldInput = error instanceof PipelineInputChangedError || error instanceof SettledSourceChangedError || (error instanceof Error && error.message.includes(HELD_INPUT_MARK));
+      const failedDetails = this.runs.getDetailsJson(run.id) ?? run.detailsJson ?? null;
+      let detailsOut = failedDetails;
+      try {
+        const parsed = failedDetails ? JSON.parse(failedDetails) as Record<string, unknown> : {};
+        parsed.settlesTrigger = error instanceof AuditCapacityError || (!isResumableError(error) && !heldInput);
+        detailsOut = JSON.stringify(parsed);
+      } catch { /* unreadable details are kept as they are */ }
+      this.runs.markFailed(run.id, new Date().toISOString(), terminal, detailsOut);
+      reportStanding("failed");
     }
   }
 
@@ -1448,11 +2154,15 @@ export class CampaignAuditWorker {
     // Scoped per write batch (see execute()): this instance is
     // shared with the slow-lane audit, whose apply may land hours later.
     const revisionCtx = { source: "campaign_audit_ruling", pipelineRunId: run.id } as const;
+    // A record a ruling creates is never keyed on a word every current scene contains.
+    const sceneWide = new SceneWideKeyNotes(SceneWideKeys.forCampaign({ messages: this.messages, sessions: this.sessions }, run.userId, run.campaignId, run.sessionId));
+    const playerNames = this.playerNamesFor(run);
     const usage: UsageTally = { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
     let ruledCount = 0;
     let bouncedCount = 0;
     const appliedTotal: Array<{ op: string; entryId: string | null; name: string }> = [];
     const rulingKeyCaps: KeyCapNote[] = [];
+    const rulingNotes = emptyApplyNotes();
     try {
       const rows = this.findingsRepo.listByRulingRun(run.id);
       if (rows.length === 0) { this.runs.markFailed(run.id, startedAt, "no findings attached to this ruling run", run.detailsJson ?? null); return; }
@@ -1466,6 +2176,7 @@ export class CampaignAuditWorker {
       // Same loud resolution as the audit: the catch below
       // releases the findings and fails the run with the dial named.
       const modelId = resolveWorkerModel(this.customEndpoints, run, "campaign_audit", "ruling executor", details.auditModel, getConfiguredDefaultModelId() ?? "claude-opus-4-6-bridge");
+      this.auditBudget(run.userId, modelId);
       const embedModelId = details.embeddingModel || resolveCampaignEmbedModel(this.sessions, run.userId, run.campaignId);
       const effortDial = details.workerEffort ?? null;
       // Eligible targets = the audit's own editable set (enabled, non-constant,
@@ -1492,7 +2203,12 @@ export class CampaignAuditWorker {
       }
       const rulingBlocks = renderedRulings.join("\n\n──────\n\n");
       this.runs.heartbeat(run.id);
-      const planText = await this.callModel(runtime, modelId, RULING_PLAN_SYSTEM, `<entry_catalog>\n${catalog}\n</entry_catalog>\n\n${rulingBlocks}`, `campaign-audit-ruling-${run.id}-plan`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
+      const planUser = `<entry_catalog>\n${catalog}\n</entry_catalog>\n\n${rulingBlocks}`;
+      // The plan call carries the whole catalog and every ruling: one over the model's ceiling is never sent, and the
+      // rulings go back to the owner with the reason.
+      const planCeiling = this.inputCeilings.get(modelId) ?? DEFAULT_AUDIT_INPUT_CEILING_CHARS;
+      const planTooLarge = RULING_PLAN_SYSTEM.length + planUser.length > planCeiling;
+      const planText = planTooLarge ? "" : await this.callModel(runtime, modelId, RULING_PLAN_SYSTEM, planUser, `campaign-audit-ruling-${run.id}-plan`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, details.openaiFastMode);
       const plan = parseFirstJson<{ plans?: Array<{ index?: number; action?: string; question?: string; targetEntryIds?: string[]; intent?: string }> }>(planText, "{");
       const planByIndex = new Map<number, { action?: string; question?: string; targetEntryIds?: string[]; intent?: string }>();
       for (const p of Array.isArray(plan?.plans) ? plan!.plans : []) {
@@ -1501,6 +2217,10 @@ export class CampaignAuditWorker {
 
       const opRows: Array<{ row: AuditFindingRow; index: number; targets: Array<(typeof allEntries)[number]> }> = [];
       rows.forEach((row, i) => {
+        if (planTooLarge) {
+          bounceRow(row.id, `these rulings and the lorebook's entry list are too large for one call to ${modelId} (${(RULING_PLAN_SYSTEM.length + planUser.length).toLocaleString("en-US")} of ${planCeiling.toLocaleString("en-US")} characters) — submit fewer rulings at once, or choose a model with a larger context`);
+          return;
+        }
         const p = planByIndex.get(i);
         if (!p || (p.action !== "ops" && p.action !== "clarify")) {
           bounceRow(row.id, "the executor returned no usable plan for this ruling — try rephrasing it");
@@ -1521,8 +2241,9 @@ export class CampaignAuditWorker {
 
       // ── EXECUTE: one call — author the ops with full content in hand ──────
       if (opRows.length > 0) {
+        const markOf = characterMarker(this.lorebook.listEnabledForCampaign(run.userId, run.campaignId));
         const executeBlocks = opRows.map(({ row, index, targets }) => {
-          const targetsBlock = targets.map((e) => `### id=${e.id} | ${e.name}\n${e.content}`).join("\n\n");
+          const targetsBlock = targets.map((e) => `### id=${e.id} | ${e.name}${markOf(e)}\n${e.content}`).join("\n\n");
           return `RULING ${index} — finding (${row.kind}): ${row.summary}\nOWNER RULING: ${row.ruling ?? ""}\nplanned intent: ${planByIndex.get(index)?.intent ?? "-"}\n\n<target_entries>\n${targetsBlock}\n</target_entries>`;
         }).join("\n\n──────\n\n");
         this.runs.heartbeat(run.id);
@@ -1570,17 +2291,21 @@ export class CampaignAuditWorker {
           const refutedSink: Array<{ finding: string; reason: string }> = [];
           const validated = await this.verdictPass(runtime, modelId, run, opFindings, "validate", VALIDATE_SYSTEM, VALIDATE_BATCH, flaggedSink, refutedSink, signal, usage, effortDial, undefined, details.openaiFastMode);
           const { allowed, held } = applyOpClassCaps(validated.map((f) => f.op!).filter(Boolean), allEntries.length);
-          const { appliedDetails, toEmbed, conflicts, notes: applyNotes } = this.applyOps(revisionCtx, run.userId, run.campaignId, allowed);
+          if (allowed.some((op) => op.op === "CREATE")) sceneWide.prepare();
+          const { appliedDetails, toEmbed, conflicts, notes: applyNotes, sizeHeld } = this.applyOps(revisionCtx, run.userId, run.campaignId, allowed, sceneWide, playerNames);
+          const heldText = `${describeHeldOps(applyNotes.held)}${sizeHeld.length > 0 ? ` (${describeSizeHeld(sizeHeld)})` : ""}`;
           if (toEmbed.length > 0) await this.reembed(run, toEmbed, embedModelId, "audit_ruling re-embed");
           this.recordApplyNotes(run, "ruling executor", applyNotes);
           rulingKeyCaps.push(...applyNotes.keyCaps);
+          addApplyNotes(rulingNotes, applyNotes);
           if (appliedDetails.length > 0) {
             const notes: string[] = [];
             if (refutedSink.length > 0) notes.push(`${refutedSink.length} op(s) rejected by the validator`);
             if (held.length > 0) notes.push(`${held.map((h) => `${h.count} ${h.opClass}s`).join(", ")} held by the blast-radius cap`);
             if (conflicts.length > 0) notes.push(`${conflicts.length} op(s) skipped — the entry changed mid-execution`);
             if (applyNotes.retagged.length > 0) notes.push(`reserved tag on ${applyNotes.retagged.join(", ")} filed as "events"`);
-            if (applyNotes.held.length > 0) notes.push(`${applyNotes.held.length} op(s) held: ${describeHeldOps(applyNotes.held)}`);
+            if (applyNotes.held.length > 0) notes.push(`${applyNotes.held.length} op(s) held: ${heldText}`);
+            if (characterNowChanged(applyNotes.characterNow.tallies)) notes.push(`${applyNotes.characterNow.notes.length} character op(s) held to the core and Now entry rule (the run's details list them)`);
             const outcome = `${appliedDetails.length} change(s) applied: ${appliedDetails.map((a) => `${a.op} ${a.name}`).join(", ")}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — revertible per entry via lorebook History`;
             this.findingsRepo.markRuled(row.id, outcome.slice(0, 900), new Date().toISOString());
             ruledCount += 1;
@@ -1589,7 +2314,7 @@ export class CampaignAuditWorker {
             const why = conflicts.length > 0
               ? "the target entries changed while the ruling was executing — resubmit against the current content"
               : applyNotes.held.length > 0
-                ? `${describeHeldOps(applyNotes.held)}${applyNotes.held.some((h) => h.reason === "archive-trigger") ? " (an archive trigger is the only way its cold rows come back into context; restore or re-parent them by hand first)" : ""}`
+                ? `${heldText}${applyNotes.held.some((h) => h.reason === "archive-trigger") ? " (an archive trigger is the only way its cold rows come back into context; restore or re-parent them by hand first)" : ""}${sizeHeld.length > 0 ? "; shorten or split the entry first" : ""}`
               : refutedSink[0]?.reason
                 ?? (held.length > 0 ? "held by the blast-radius cap — narrow the scope or split the ruling" : flaggedSink[0]?.text ?? "the authored change could not be validated");
             bounceRow(row.id, `couldn't apply safely: ${why} — refine the ruling?`);
@@ -1599,7 +2324,9 @@ export class CampaignAuditWorker {
 
       const doneAt = new Date().toISOString();
       const summary = `Audit rulings: ${ruledCount} ruled (${appliedTotal.length} lorebook change(s)), ${bouncedCount} bounced with a question.`;
-      this.runs.markCompleted(run.id, doneAt, summary, JSON.stringify({ ...details, usage, applied: appliedTotal, ruled: ruledCount, bounced: bouncedCount, ...(rulingKeyCaps.length > 0 ? { keyCaps: rulingKeyCaps } : {}) }));
+      const sceneWideKeys = sceneWide.summary();
+      const characterNow = characterNowDetails(rulingNotes);
+      this.runs.markCompleted(run.id, doneAt, summary, JSON.stringify({ ...details, usage, applied: appliedTotal, ruled: ruledCount, bounced: bouncedCount, ...(rulingKeyCaps.length > 0 ? { keyCaps: rulingKeyCaps } : {}), ...(sceneWideKeys ? { sceneWideKeys } : {}), ...(characterNow ? { characterNow } : {}) }));
       recordSystemEvent({
         userId: run.userId, source: "campaign_audit", severity: bouncedCount > 0 ? "warn" : "info", campaignId: run.campaignId,
         message: `ruling executor: ${summary}${bouncedCount > 0 ? " Open the ⚖ Findings chip to answer." : ""}`,
@@ -1627,24 +2354,30 @@ export class CampaignAuditWorker {
   private renderRulingForPlan(row: AuditFindingRow, index: number, userId: string, campaignId: string): string {
     const involvedIds = parseEntryIds(row.entryIds);
     const involved = involvedIds.map((id) => this.lorebook.findById(userId, id)).filter((e): e is NonNullable<typeof e> => Boolean(e));
-    const involvedBlock = involved.map((e) => `### id=${e.id} | ${e.name}${e.isConstant || e.tag === "threads" ? " [PROTECTED]" : ""}\n${e.content.slice(0, 2000)}`).join("\n\n") || "(the implicated entries no longer exist)";
-    const terms = [...new Set(involved.flatMap((e) => {
-      let keys: string[] = [];
-      try { keys = JSON.parse(e.keys); } catch { /* name only */ }
-      return [e.name, ...keys.slice(0, 4)];
-    }))].slice(0, 10).join(" ");
-    const evidence = terms ? this.searchEvidence(userId, campaignId, terms, 6) : [];
-    const evidenceLines = renderEvidenceExcerpts(evidence, 300);
+    const markOf = characterMarker(this.lorebook.listEnabledForCampaign(userId, campaignId));
+    const involvedBlock = involved.map((e) => `### id=${e.id} | ${e.name}${markOf(e)}${e.isConstant || e.tag === "threads" ? " [PROTECTED]" : ""}\n${e.content.slice(0, 2000)}`).join("\n\n") || "(the implicated entries no longer exist)";
+    const evidence = involved.length > 0 ? this.findingEvidence(userId, campaignId, row, involved, 6, 9) : { hits: [], terms: [] };
+    const evidenceLines = renderEvidenceExcerpts(evidence.hits, COMPACT_EVIDENCE_VIEW, evidence.terms);
     const evidenceBlock = evidenceLines.length > 0 ? evidenceLines.join("\n") : "(no transcript evidence found)";
     return `RULING ${index} — finding (${row.kind}): ${row.summary}${row.detail ? `\n${row.detail}` : ""}${row.reason ? `\nwhy it was flagged: ${row.reason}` : ""}\n\n<implicated_entries>\n${involvedBlock}\n</implicated_entries>\n\n<transcript_evidence relevance_selected_story_order>\n${evidenceBlock}\n</transcript_evidence>\n\nOWNER RULING: ${row.ruling ?? ""}`;
+  }
+
+  /** Transcript evidence for one finding: every search from `evidenceQueriesFor`, merged so each search
+   *  contributes its best hits, capped, in story order, with the words those searches matched. */
+  private findingEvidence(userId: string, campaignId: string, finding: { summary: string; detail?: string | null }, entries: ReadonlyArray<{ name: string; keys: string; content: string }>, perSearch: number, cap: number) {
+    const queries = evidenceQueriesFor(finding, entries);
+    const since = queries.some((q) => q.recent) ? this.messages.recentCutoffForCampaign(userId, campaignId, RECENT_EVIDENCE_MESSAGES) : null;
+    const searches = queries.filter((q) => !q.recent || since);
+    const lists = searches.map((q) => this.searchEvidence(userId, campaignId, q.terms, perSearch, q.stems, q.recent ? since : null));
+    return { hits: mergeEvidenceHits(lists, cap), terms: evidenceSearchedTerms(searches) };
   }
 
   /** Timed transcript-evidence search. Synchronous by nature (better-sqlite3),
    *  so a slow one blocks the worker loop: every search is measured into the
    *  run's report, and one over 2 s is logged with its term count. */
-  private searchEvidence(userId: string, campaignId: string, terms: string, limit: number) {
+  private searchEvidence(userId: string, campaignId: string, terms: string, limit: number, stems = false, since: string | null = null) {
     const started = performance.now();
-    const hits = this.messages.searchFtsForCampaign(userId, campaignId, terms, limit);
+    const hits = this.messages.searchFtsForCampaign(userId, campaignId, terms, limit, { stems, since });
     const ms = performance.now() - started;
     const stats = this.evidenceStatsFor(campaignId);
     stats.searches += 1;
@@ -1662,6 +2395,10 @@ export class CampaignAuditWorker {
     const batches: AuditFinding[][] = [];
     for (let i = 0; i < findings.length; i += batchSize) batches.push(findings.slice(i, i + batchSize));
     let unverdictedCount = 0;
+    // Each batch is also packed by size: one whose rendering exceeds a call to the model goes in parts, renumbered,
+    // and a finding too large for a call on its own is flagged unverdicted without a call.
+    const budget = (this.inputCeilings.get(modelId) ?? DEFAULT_AUDIT_INPUT_CEILING_CHARS) - system.length - 2_000;
+    const markOf = characterMarker(this.lorebook.listEnabledForCampaign(run.userId, run.campaignId));
     for (let b = 0; b < batches.length; b++) {
       if (signal?.aborted) throw abortError();
       const batch = batches[b]!;
@@ -1671,34 +2408,52 @@ export class CampaignAuditWorker {
       const rendered: string[] = [];
       for (let i = 0; i < batch.length; i++) {
         if (i > 0) await yieldToEventLoop();
-        rendered.push(this.renderFindingForPass(batch[i]!, i, run.userId, run.campaignId, stage, settledSourceForRun(run), inputs));
+        rendered.push(this.renderFindingForPass(batch[i]!, i, run.userId, run.campaignId, stage, settledSourceForRun(run), inputs, markOf));
       }
-      const items = rendered.join("\n\n");
-      this.runs.heartbeat(run.id);
-      this.persistTranscriptInputs(run.id, inputs);
-      const details = { stage, current: b + 1, total: batches.length };
-      this.persistProgress(run.id, details);
-      const text = await this.callModel(runtime, modelId, system, items, `campaign-audit-${run.id}-${stage}-${b}`, signal, tally, () => this.runs.heartbeat(run.id), effortDial, openaiFastMode);
-      const verdicts = parseVerdicts(text);
-      batch.forEach((f, i) => {
-        const v = verdicts.get(i);
-        if (!v) {
+      const parts: Array<Array<{ finding: AuditFinding; text: string }>> = [];
+      let part: Array<{ finding: AuditFinding; text: string }> = [];
+      let partSize = 0;
+      batch.forEach((finding, i) => {
+        const text = rendered[i]!;
+        if (text.length > budget) {
           unverdictedCount++;
-          flagged.push({ text: `unverdicted (${stage}): ${f.summary}`, finding: f, reason: `unverdicted at the ${stage} pass — the batch response carried no verdict for it` });
-        } else if (v.ok) {
-          if (stage === "validate" && v.fixedOp && f.op) {
-            // Accept validator-corrected ops but never let it change the target
-            // or escalate the op class (e.g. UPDATE→DELETE).
-            const sameTarget = (v.fixedOp.entry_id ?? f.op.entry_id) === f.op.entry_id;
-            const sameClass = v.fixedOp.op === f.op.op;
-            if (sameTarget && sameClass && v.fixedOp.content) f.op = { ...f.op, ...v.fixedOp,
-              expected_updated_at: f.op.expected_updated_at, expected_source_versions: f.op.expected_source_versions };
-          }
-          survivors.push(f);
-        } else {
-          refuted.push({ finding: f.summary, reason: v.reason ?? "refuted" });
+          flagged.push({ text: `unverdicted (${stage}): ${finding.summary}`, finding, reason: `too large to check in one ${stage} call on ${modelId}: ${text.length} characters against ${budget}` });
+          return;
         }
+        if (part.length > 0 && partSize + text.length + 2 > budget) { parts.push(part); part = []; partSize = 0; }
+        part.push({ finding, text });
+        partSize += text.length + 2;
       });
+      if (part.length > 0) parts.push(part);
+      for (let k = 0; k < parts.length; k++) {
+        const items = parts[k]!.map((x, j) => x.text.replace(/^FINDING \d+ /, `FINDING ${j} `)).join("\n\n");
+        this.runs.heartbeat(run.id);
+        this.persistTranscriptInputs(run.id, inputs);
+        const details = { stage, current: b + 1, total: batches.length };
+        this.persistProgress(run.id, details);
+        const requestId = parts.length === 1 ? `campaign-audit-${run.id}-${stage}-${b}` : `campaign-audit-${run.id}-${stage}-${b}-${k}`;
+        const text = await this.callModel(runtime, modelId, system, items, requestId, signal, tally, () => this.runs.heartbeat(run.id), effortDial, openaiFastMode);
+        const verdicts = parseVerdicts(text);
+        parts[k]!.forEach(({ finding: f }, i) => {
+          const v = verdicts.get(i);
+          if (!v) {
+            unverdictedCount++;
+            flagged.push({ text: `unverdicted (${stage}): ${f.summary}`, finding: f, reason: `unverdicted at the ${stage} pass — the batch response carried no verdict for it` });
+          } else if (v.ok) {
+            if (stage === "validate" && v.fixedOp && f.op) {
+              // Accept validator-corrected ops but never let it change the target
+              // or escalate the op class (e.g. UPDATE→DELETE).
+              const sameTarget = (v.fixedOp.entry_id ?? f.op.entry_id) === f.op.entry_id;
+              const sameClass = v.fixedOp.op === f.op.op;
+              if (sameTarget && sameClass && v.fixedOp.content) f.op = { ...f.op, ...v.fixedOp,
+                expected_updated_at: f.op.expected_updated_at, expected_source_versions: f.op.expected_source_versions };
+            }
+            survivors.push(f);
+          } else {
+            refuted.push({ finding: f.summary, reason: v.reason ?? "refuted" });
+          }
+        });
+      }
     }
     if (unverdictedCount > 0) {
       recordSystemEvent({
@@ -1718,27 +2473,36 @@ export class CampaignAuditWorker {
    *  per finding — findings are few relative to phase 1. */
   private async resolvePass(runtime: ChatRuntime, modelId: string, run: { id: string; userId: string; campaignId: string; detailsJson?: string | null }, findings: AuditFinding[], flagged: FlaggedItem[], signal?: AbortSignal, tally?: UsageTally, effortDial?: string | null, inputs?: PipelineTranscriptInput, openaiFastMode?: boolean | null): Promise<AuditFinding[]> {
     const resolvedOut: AuditFinding[] = [];
+    const markOf = characterMarker(this.lorebook.listEnabledForCampaign(run.userId, run.campaignId));
     for (let i = 0; i < findings.length; i++) {
       if (signal?.aborted) throw abortError();
       const f = findings[i]!;
       const entries = (f.entryIds ?? []).map((id) => this.lorebook.findById(run.userId, id)).filter((e): e is NonNullable<typeof e> => Boolean(e));
-      // Transcript evidence: FTS over the implicated entities' names + keys.
-      const terms = [...new Set(entries.flatMap((e) => {
-        let keys: string[] = [];
-        try { keys = JSON.parse(e.keys); } catch { /* name only */ }
-        return [e.name, ...keys.slice(0, 4)];
-      }))].slice(0, 10).join(" ");
-      const hits = terms ? this.searchEvidence(run.userId, run.campaignId, terms, 8) : [];
-      const evidence = inputs ? inputs.evidence(hits) : settledEvidence(this.messages, run.userId, hits, settledSourceForRun(run));
+      // Transcript evidence: the entities' names and keys, the finding's own words, and the words of the entry
+      // sentences that state the disputed fact.
+      // 24 hits, 8 a search: enough for the resolver to see the line that settles most findings. More hits a search
+      // crowd out the other searches' hits.
+      const found = entries.length > 0 ? this.findingEvidence(run.userId, run.campaignId, f, entries, 8, 24) : { hits: [], terms: [] };
+      const evidence = inputs ? inputs.evidence(found.hits) : settledEvidence(this.messages, run.userId, found.hits, settledSourceForRun(run));
       this.persistTranscriptInputs(run.id, inputs);
       // Full content: the resolver authors FULL-replacement UPDATEs
       // for these entries — a 2000-char view made long entries blind rewrites.
-      const entriesBlock = entries.map((e) => `### id=${e.id} | ${e.name}${e.isConstant || e.tag === "threads" ? " [PROTECTED — cannot be an op target]" : ""}\n${e.content}`).join("\n\n") || "(implicated entries not found)";
-      const evidenceLines = renderEvidenceExcerpts(evidence, 400);
+      const entriesBlock = entries.map((e) => `### id=${e.id} | ${e.name}${markOf(e)}${e.isConstant || e.tag === "threads" ? " [PROTECTED — cannot be an op target]" : ""}\n${e.content}`).join("\n\n") || "(implicated entries not found)";
+      const head = `<contradiction>\n${f.summary}${f.detail ? `\n${f.detail}` : ""}\n</contradiction>\n\n<implicated_entries>\n${entriesBlock}\n</implicated_entries>\n\n<transcript_evidence relevance_selected_story_order>\n`;
+      const room = (this.inputCeilings.get(modelId) ?? DEFAULT_AUDIT_INPUT_CEILING_CHARS) - RESOLVE_SYSTEM.length - head.length - 200;
+      const evidenceLines = resolverEvidenceLines(evidence, found.terms, room);
       const evidenceBlock = evidenceLines.length ? evidenceLines.join("\n") : "(no transcript evidence found — treat as UNRESOLVABLE unless the entries alone settle it)";
-      const user = `<contradiction>\n${f.summary}${f.detail ? `\n${f.detail}` : ""}\n</contradiction>\n\n<implicated_entries>\n${entriesBlock}\n</implicated_entries>\n\n<transcript_evidence relevance_selected_story_order>\n${evidenceBlock}\n</transcript_evidence>`;
+      const user = `${head}${evidenceBlock}\n</transcript_evidence>`;
       this.runs.heartbeat(run.id);
-      const text = await this.callModel(runtime, modelId, RESOLVE_SYSTEM, user, `campaign-audit-${run.id}-resolve-${i}`, signal, tally, () => this.runs.heartbeat(run.id), effortDial, openaiFastMode);
+      let text: string;
+      try {
+        text = await this.callModel(runtime, modelId, RESOLVE_SYSTEM, user, `campaign-audit-${run.id}-resolve-${i}`, signal, tally, () => this.runs.heartbeat(run.id), effortDial, openaiFastMode);
+      } catch (error) {
+        // A finding whose entries and evidence no single call can carry is left for the owner, not a failed run.
+        if (!(error instanceof AuditCapacityError)) throw error;
+        flagged.push({ text: `${f.kind} (unresolved: too large to resolve in one call): ${f.summary}`, finding: f, reason: error.message.slice(0, 600) });
+        continue;
+      }
       const parsed = parseFirstJson<{ resolved?: boolean; reason?: string; ops?: AuditOp[] }>(text, "{");
       const protectedIds = new Set(entries.filter((e) => e.isConstant || e.tag === "threads").map((e) => e.id));
       const validEntryIds = new Set(entries.map((e) => e.id));
@@ -1749,7 +2513,15 @@ export class CampaignAuditWorker {
         // One AuditFinding per authored op so each is validated independently.
         for (const op of ops) resolvedOut.push({ kind: f.kind, summary: `RESOLVE ${entries.find((e) => e.id === op.entry_id)?.name ?? op.entry_id}: ${f.summary}`, detail: f.detail, entryIds: f.entryIds, op: { ...op, basis: `resolver: ${f.summary}` } });
       } else {
-        const reason = parsed?.reason ? String(parsed.reason) : "the transcript doesn't settle it unambiguously";
+        // Three outcomes: no usable reply, a fix that targeted nothing it may change, or the resolver's own "unresolved".
+        const reason = !parsed ? "the resolver's reply could not be used"
+          : parsed.resolved ? "the resolver's fix targeted an entry it may not change or had no content"
+            : parsed.reason ? String(parsed.reason) : "the transcript doesn't settle it unambiguously";
+        if (!parsed || parsed.resolved) {
+          recordSystemEvent({ userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+            message: `campaign audit: the resolver's answer for one contradiction could not be applied (${reason}); it is flagged for the owner`,
+            details: { runId: run.id, finding: f.summary.slice(0, 300), ...(parsed ? { ops: Array.isArray(parsed.ops) ? parsed.ops.length : 0 } : { reply: unusableReplyEvidence(text, "no JSON object") }) } });
+        }
         flagged.push({
           text: `${f.kind} (unresolved: ${reason.slice(0, 120)}): ${f.summary}${f.detail ? ` — ${f.detail}` : ""}`,
           finding: f,
@@ -1760,7 +2532,7 @@ export class CampaignAuditWorker {
     return resolvedOut;
   }
 
-  private renderFindingForPass(f: AuditFinding, index: number, userId: string, campaignId: string, stage: "refute" | "validate", source?: ReturnType<typeof settledSourceForRun>, inputs?: PipelineTranscriptInput): string {
+  private renderFindingForPass(f: AuditFinding, index: number, userId: string, campaignId: string, stage: "refute" | "validate", source?: ReturnType<typeof settledSourceForRun>, inputs?: PipelineTranscriptInput, markOf: (entry: { name: string; tag: string | null }) => string = () => ""): string {
     const parts: string[] = [`FINDING ${index} (${f.kind}): ${f.summary}`];
     if (f.detail) parts.push(`detail: ${f.detail}`);
     if (f.basis) parts.push(`basis (from transcript): ${f.basis}`);
@@ -1778,14 +2550,14 @@ export class CampaignAuditWorker {
         // Whole target: the validator judges "UPDATE must be a
         // superset of everything still true" and authors fixedOp merges —
         // both need the full entry, not its first 6000 chars.
-        parts.push(target ? `target entry CURRENT content: ${target.content}` : `target entry ${f.op.entry_id} NOT FOUND`);
+        parts.push(target ? `target entry${markOf(target)} CURRENT content: ${target.content}` : `target entry ${f.op.entry_id} NOT FOUND`);
       }
     }
     for (const id of f.entryIds ?? []) {
       if (id === f.op?.entry_id) continue; // already rendered in full as the target
       const entry = this.lorebook.findById(userId, id);
       if (entry) {
-        parts.push(`entry ${id} (${entry.name}): ${entry.content}`);
+        parts.push(`entry ${id} (${entry.name})${markOf(entry)}: ${entry.content}`);
         if (stage === "validate" && f.op) f.op.expected_source_versions![id] = canonSourceVersion(entry);
       } else if (stage === "validate" && f.op) {
         f.op.expected_source_versions![id] = "missing";
@@ -1795,17 +2567,11 @@ export class CampaignAuditWorker {
     // Transcript evidence for lorebook-internal findings (the refute pass only —
     // validation judges information preservation, not story truth).
     if (stage === "refute" && f.kind !== "coverage") {
-      const terms = [...new Set((f.entryIds ?? []).flatMap((id) => {
-        const e = this.lorebook.findById(userId, id);
-        if (!e) return [];
-        let keys: string[] = [];
-        try { keys = JSON.parse(e.keys); } catch { /* name only */ }
-        return [e.name, ...keys.slice(0, 4)];
-      }))].slice(0, 8).join(" ");
-      if (terms) {
-        const candidates = this.searchEvidence(userId, campaignId, terms, 6);
-        const hits = inputs ? inputs.evidence(candidates) : settledEvidence(this.messages, userId, candidates, source);
-        const evidenceLines = renderEvidenceExcerpts(hits, 300);
+      const entries = (f.entryIds ?? []).map((id) => this.lorebook.findById(userId, id)).filter((e): e is NonNullable<typeof e> => Boolean(e));
+      if (entries.length > 0) {
+        const candidates = this.findingEvidence(userId, campaignId, f, entries, 6, 9);
+        const hits = inputs ? inputs.evidence(candidates.hits) : settledEvidence(this.messages, userId, candidates.hits, source);
+        const evidenceLines = renderEvidenceExcerpts(hits, COMPACT_EVIDENCE_VIEW, candidates.terms);
         if (evidenceLines.length > 0) {
           parts.push(`transcript evidence (most relevant excerpts, story order):\n${evidenceLines.join("\n")}`);
         } else {
@@ -1819,20 +2585,72 @@ export class CampaignAuditWorker {
   /** Synchronous write batch under a SCOPED revision context: the
    *  context is set for exactly this loop and restored after, so the shared
    *  instance can never carry one run's provenance onto another's writes. */
-  private applyOps(ctx: { source: "campaign_audit" | "campaign_audit_ruling"; pipelineRunId: string; assertSource?: () => void }, userId: string, campaignId: string, ops: AuditOp[]): ApplyResult {
-    return this.lorebook.withRevisionContext(ctx, () => this.lorebook.transact(() => { ctx.assertSource?.(); return this.applyOpsUnscoped(userId, campaignId, ops); }));
+  private applyOps(ctx: { source: "campaign_audit" | "campaign_audit_ruling"; pipelineRunId: string; assertSource?: () => void }, userId: string, campaignId: string, ops: AuditOp[], sceneWide?: SceneWideKeyNotes, playerNames: readonly string[] = []): ApplyResult {
+    return this.lorebook.withRevisionContext(ctx, () => this.lorebook.transact(() => { ctx.assertSource?.(); return this.applyOpsUnscoped(userId, campaignId, ops, sceneWide, playerNames); }));
   }
 
-  private applyOpsUnscoped(userId: string, campaignId: string, ops: AuditOp[]): ApplyResult {
+  /** The session's player-character names for a run: its own session's, or the campaign's newest live session's. */
+  private playerNamesFor(run: { userId: string; campaignId: string; sessionId?: string | null }): string[] {
+    const session = (run.sessionId ? this.sessions.findById(run.userId, run.sessionId) : undefined) ?? this.sessions.findNewestForCampaign(run.userId, run.campaignId);
+    return playerNamesOf(session?.contextOverridesJson);
+  }
+
+  /** `sceneWide` drops the scene-wide keys of every record a CREATE writes. The batch is first held to the core and
+   *  Now entry rule (characterNowWrites.ts) against the live lorebook, inside the write transaction; `playerNames` are
+   *  the session's player-character names, who never get a Now entry. A CREATE or UPDATE that would leave an entry
+   *  over its size cap (the rolling diff's caps: findOversizeOps, a characters entry by characterOpCaps) is held, with
+   *  everything the normalization made of its batch op, and returned in `sizeHeld`. */
+  private applyOpsUnscoped(userId: string, campaignId: string, batch: AuditOp[], sceneWide?: SceneWideKeyNotes, playerNames: readonly string[] = []): ApplyResult {
     const now = new Date().toISOString();
     const appliedDetails: Array<{ op: string; entryId: string | null; name: string }> = [];
     const toEmbed: Array<{ id: string; userId: string; content: string }> = [];
     const notes = emptyApplyNotes();
     const keyCaps = new KeyCapNotes();
+    const live = this.lorebook.listEnabledForCampaign(userId, campaignId);
+    // Knower lists in the campaign's scene names (canonicalKnowerOps): "Mara" is stored as the roster writes her.
+    const roster = parseRoster(this.campaigns.findById(userId, campaignId)?.characterRoster);
+    const normalized0 = normalizeCharacterNowOps(batch, live, { playerNames, roster });
+    const normalized = { ...normalized0, ops: canonicalKnowerOps(normalized0.ops, roster).ops };
+    const liveById = new Map(live.map((e) => [e.id, e]));
+    const overCap = new Map<number, OversizeItem[]>();
+    for (const item of findOversizeOps(normalized.ops, (id) => liveById.get(id)?.tag, (id) => Boolean(liveById.get(id)?.isConstant), characterOpCaps<DiffOp>(normalized.ops, live))) {
+      const source = normalized.sources[item.index]!;
+      overCap.set(source, [...(overCap.get(source) ?? []), item]);
+    }
+    const sizeHolds: Array<{ source: number; held: HeldOp; row: SizeHeldOp }> = [];
+    const heldForSize = new Set<number>();
+    const holdForSize = (source: number) => {
+      if (heldForSize.has(source)) return;
+      heldForSize.add(source);
+      for (const item of overCap.get(source) ?? []) {
+        const op = normalized.ops[item.index]!;
+        const name = op.op === "CREATE" ? op.name ?? "(unnamed)" : liveById.get(op.entry_id!)?.name ?? op.entry_id!;
+        sizeHolds.push({ source, held: { entryId: op.op === "CREATE" ? `(new) ${name}` : op.entry_id!, op: op.op, reason: "size" }, row: { op: batch[source]!, name, length: item.length, cap: item.cap } });
+      }
+    };
     // Targets that changed (or got archived) since the validator judged the op
     // — never written; the caller re-validates them once against fresh content.
+    // A conflict holds the batch's own op (the caller knows it by identity) and
+    // everything the normalization made of it; the next round normalizes it again.
     const conflicts: AuditOp[] = [];
-    for (const op of ops) {
+    const conflicted = new Set<number>();
+    // A knower list for a Now entry or a character's Records companion is held, never written as if applied: the
+    // character rule keeps their core's list (characterNowWrites.ts, rule g), and the audit has no knower check to
+    // mark the sentences the list was meant to hide. The fix comes back as inline markers.
+    const listHeld = new Set(normalized0.listProposals.flatMap((p) => (p.source !== undefined ? [p.source] : [])));
+    const listHeldNoted = new Set<number>();
+    for (const [position, op] of normalized.ops.entries()) {
+      const source = normalized.sources[position]!;
+      if (conflicted.has(source)) continue;
+      if (listHeld.has(source)) {
+        if (!listHeldNoted.has(source)) {
+          listHeldNoted.add(source);
+          const own = batch[source]!;
+          notes.held.push({ entryId: own.op === "CREATE" ? `(new) ${own.name ?? "(unnamed)"}` : own.entry_id ?? "(unknown)", op: own.op, reason: "knower-list" });
+        }
+        continue;
+      }
+      const conflict = () => { conflicted.add(source); conflicts.push(batch[source]!); };
       if (Object.entries(op.expected_source_versions ?? {}).some(([id, version]) => {
         const live = this.lorebook.findById(userId, id);
         // An implicated sibling the validator saw as MISSING (deleted between
@@ -1842,8 +2660,9 @@ export class CampaignAuditWorker {
         // held as "repeated mid-audit target changes".
         if (version === "missing") return Boolean(live);
         return !live || live.campaignId !== campaignId || canonSourceVersion(live) !== version;
-      })) { conflicts.push(op); continue; }
+      })) { conflict(); continue; }
       if (op.op === "CREATE" && op.name && op.content) {
+        if (overCap.has(source)) { holdForSize(source); continue; }
         const id = createId();
         // One tag sanitizer for every machine CREATE: the reserved
         // lifecycle tags (`threads`, `archived`) fall back to `events`. A stray
@@ -1856,9 +2675,11 @@ export class CampaignAuditWorker {
         // store a list the editor's full-payload save would reject.
         const createKeys = normalizeKeyList(op.keys ?? []);
         keyCaps.noteList(op.name, createKeys);
+        // A record is never keyed on the player character or on a word every current scene contains.
+        const keys = sceneWide && isRecordTag(tag.tag) ? sceneWide.filter(op.name, createKeys.keys) : createKeys.keys;
         this.lorebook.create({
           id, userId, campaignId, name: op.name, tag: tag.tag, content: op.content, comment: null,
-          keys: JSON.stringify(createKeys.keys), keysSecondary: "[]", selectiveLogic: "and_any", scanDepth: 4,
+          keys: JSON.stringify(keys), keysSecondary: "[]", selectiveLogic: "and_any", scanDepth: 4,
           position: "before_main", insertionOrder: 100, probability: 100, isConstant: 0, isEnabled: 1,
           sticky: 0, cooldown: 0, delay: 0, excludeRecursion: 0, preventRecursion: 0, delayUntilRecursion: 0,
           tokensEstimate: estimateTokens(op.content),
@@ -1879,9 +2700,10 @@ export class CampaignAuditWorker {
         // CAS: the entry changed (or got archived) after validation —
         // a full-replacement write here would clobber newer canon.
         if (!existing.isEnabled || (op.expected_updated_at && existing.updatedAt !== op.expected_updated_at)) {
-          conflicts.push(op);
+          conflict();
           continue;
         }
+        if (overCap.has(source)) { holdForSize(source); continue; }
         const updates: Record<string, unknown> = { content: op.content, tokensEstimate: estimateTokens(op.content), updatedAt: now };
         if (op.known_by !== undefined) updates.knownBy = storedKnownBy(op.known_by);
         // Proposed keys MERGE onto the live list; they used to
@@ -1908,13 +2730,13 @@ export class CampaignAuditWorker {
         // DISABLE for every tag
         // except `threads` (the tracker's) and constants, and never disables
         // an archive trigger, whose cold rows come back into context only
-        // through it (43 disabled triggers once stranded 157 cold rows on
-        // one campaign). A refused DISABLE is held for hand curation.
+        // through it (a disabled trigger strands its cold rows). A refused
+        // DISABLE is held for hand curation.
         const refusal = workerDisableRefusal(target, "campaign_audit");
         if (refusal) { notes.held.push({ entryId: op.entry_id, op: "DISABLE", reason: refusal }); continue; }
         if (!target.isEnabled) continue; // already disabled — nothing to do
         if (op.expected_updated_at && target.updatedAt !== op.expected_updated_at) {
-          conflicts.push(op);
+          conflict();
           continue;
         }
         this.lorebook.update(userId, op.entry_id, { isEnabled: 0, updatedAt: now } as never);
@@ -1922,7 +2744,15 @@ export class CampaignAuditWorker {
       }
     }
     notes.keyCaps.push(...keyCaps.list());
-    return { appliedDetails, toEmbed, conflicts, notes };
+    // A conflicting op goes to the next round, which measures it again.
+    const sizeHeld = sizeHolds.filter((h) => !conflicted.has(h.source));
+    notes.held.push(...sizeHeld.map((h) => h.held));
+    // The account of the core and Now entry rule covers what this round wrote; a conflicting op is accounted for when
+    // the next round normalizes it again, and an op held for its size wrote nothing.
+    const unwritten = (source: number) => conflicted.has(source) || heldForSize.has(source);
+    for (const [source, tallies] of normalized.sourceTallies) if (!unwritten(source)) addCharacterNowTallies(notes.characterNow.tallies, tallies);
+    notes.characterNow.notes.push(...normalized.notes.filter((_, i) => !unwritten(normalized.noteSources[i]!)));
+    return { appliedDetails, toEmbed, conflicts, notes, sizeHeld: sizeHeld.map((h) => h.row) };
   }
 
   /** Surfaces an apply batch's notes: visible, never silent. The
@@ -1943,11 +2773,63 @@ export class CampaignAuditWorker {
         details: { runId: run.id, retagged: notes.retagged },
       });
     }
+    const characterNow = notes.characterNow.tallies;
+    if (characterNow.split + characterNow.moved + characterNow.held > 0) {
+      // A writer that puts present tense in a core, or a Now entry where none may stand, is drifting from its prompt.
+      recordSystemEvent({
+        userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+        message: `${who} wrote a character's present tense outside the Now entry rule; the server moved it to the Now entry or held it, and the run's details (characterNow) keep every change and its text`,
+        details: { runId: run.id, ...characterNow, notes: notes.characterNow.notes },
+      });
+    }
+  }
+
+  /** Per-call budgets for one run on `modelId`: the input ceiling from the model's window, and the map-cluster and
+   *  reduce-group sizes, which shrink to fit a smaller window. */
+  private auditBudget(userId: string, modelId: string): { ceilingChars: number; clusterChars: number; shardChars: number } {
+    const ceilingChars = auditInputCeilingChars(resolveChatModelConfig(this.customEndpoints, userId, modelId));
+    this.inputCeilings.set(modelId, ceilingChars);
+    return {
+      ceilingChars,
+      clusterChars: Math.max(10_000, Math.min(CLUSTER_MAX_CHARS, ceilingChars - MAP_SYSTEM.length - 2_000)),
+      shardChars: Math.max(10_000, Math.min(REDUCE_SHARD_MAX_CHARS, ceilingChars - REDUCE_SHARD_SYSTEM.length - 2_000)),
+    };
+  }
+
+  /** The campaign summary, written from the reduce groups' notes. It informs the report and gates no write, so a
+   *  reply that cannot be used leaves the report without a summary, with a warning, and the findings stand. A
+   *  transient error still requeues the run, which resumes with every group it finished. */
+  private async auditSummary(run: { id: string; userId: string; campaignId: string }, runtime: ChatRuntime, modelId: string, notes: string[], counts: { entities: number; claims: number; groups: number }, signal?: AbortSignal, usage?: UsageTally, effortDial?: string | null, openaiFastMode?: boolean | null): Promise<string | null> {
+    const user = `<counts>\n${counts.entities} entities compared, ${counts.claims} claims, ${counts.groups} groups\n</counts>\n\n<notes>\n${notes.map((n, i) => `${i + 1}. ${n}`).join("\n")}\n</notes>`;
+    this.runs.heartbeat(run.id);
+    let text = "";
+    let problem: string;
+    try {
+      text = await this.callModel(runtime, modelId, REDUCE_SUMMARY_SYSTEM, user, `campaign-audit-${run.id}-reduce-summary`, signal, usage, () => this.runs.heartbeat(run.id), effortDial, openaiFastMode);
+      const parsed = parseFirstJson<{ analysis?: unknown }>(text, "{");
+      if (parsed && typeof parsed.analysis === "string" && parsed.analysis.trim()) return parsed.analysis.trim();
+      problem = "the reply has no \"analysis\" text";
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === "AbortError") || isResumableError(error, signal)) throw error;
+      problem = error instanceof Error ? error.message : String(error);
+    }
+    recordSystemEvent({
+      userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
+      message: `campaign audit summary could not be written (${problem.slice(0, 160)}); the findings stand and the report has no summary`,
+      details: { runId: run.id, modelId, ...unusableReplyEvidence(text, problem) },
+    });
+    return null;
   }
 
   private async callModel(runtime: ChatRuntime, modelId: string, systemPrompt: string, user: string, requestId: string, signal?: AbortSignal, tally?: UsageTally, heartbeat?: () => void, effortDial?: string | null, openaiFastMode?: boolean | null): Promise<string> {
-    if (/-(validate|resolve|refine|offscreen|execute)(-|$)/.test(requestId) && user.length > 400_000) {
-      throw new Error("complete canon preservation evidence exceeds the 400000-character worker budget — changes held instead of truncating facts");
+    const ceiling = this.inputCeilings.get(modelId) ?? DEFAULT_AUDIT_INPUT_CEILING_CHARS;
+    if (/-(validate|resolve|refine|offscreen|execute|plan)(-|$)/.test(requestId) && user.length > ceiling) {
+      throw new AuditCapacityError(`complete canon preservation evidence exceeds the ${ceiling}-character worker budget — changes held instead of truncating facts`);
+    }
+    // The map, reduce and sweep calls are built under the budget, so one over it is a fault worth stopping on. The
+    // refute and validate batches are packed by size in verdictPass instead.
+    if (/-(?:map-\d+(?:-reask)?|reduce-(?:\d+(?:-reask)?|summary)|sweep-\d+)$/.test(requestId) && systemPrompt.length + user.length > ceiling) {
+      throw new AuditCapacityError(`campaign audit call ${requestId} needs ${systemPrompt.length + user.length} characters, more than one call to ${modelId} can carry (${ceiling}); the call was not sent`);
     }
     let text = "";
     const effort = workerEffortFor(modelId, effortDial);
@@ -1957,10 +2839,9 @@ export class CampaignAuditWorker {
     // events), so a delta-driven beat starves and the 60-min stale sweeps
     // reap a perfectly healthy call. Beat on TIME while
     // the call is in flight; the per-call deadline still governs true zombies.
-    // A failed beat is logged, never swallowed: one audit's beats once stopped
-    // landing for an hour with no trace before the sweep reaped it.
-    // The main loop's touchActiveRuns now keeps the run live regardless; this
-    // line is the evidence if a stage beat breaks again.
+    // A failed beat is logged, never swallowed. The main loop's
+    // touchActiveRuns keeps the run live regardless; this line is the evidence
+    // if a stage beat breaks.
     const beatTimer = heartbeat ? setInterval(() => {
       try { heartbeat(); } catch (err) {
         const now = Date.now();
@@ -1978,7 +2859,7 @@ export class CampaignAuditWorker {
       // Engine dial (2026-09-09): OpenAI fast mode where the audit model supports it.
       speed: openaiFastModeFor(modelId, openaiFastMode),
       requestId, signal: dl,
-    }, { onStart: () => {}, onDelta: (d) => { text += d; }, onThinkingDelta: () => {}, onComplete: (r) => {
+    }, { onStart: () => {}, onDelta: (d) => { text += d; }, onReset: () => { text = ""; }, onThinkingDelta: () => {}, onComplete: (r) => {
       if (tally) {
         tally.calls += 1;
         tally.inputTokens += r.usage.inputTokens ?? 0;
@@ -2029,8 +2910,8 @@ export class CampaignAuditWorker {
    *  and missing-key failures record their own system_events inside the
    *  service; the one class it cannot see is OUR timeout (the call keeps
    *  running detached) — so every failure here surfaces as a warn event
-   *  (the offscreen-merge site used to swallow it silently). Stale
-   *  vectors backfill via the reembed tool. */
+   *  (the offscreen-merge site used to swallow it silently). The
+   *  lorebook's Rebuild Embeddings refreshes stale vectors. */
   private async reembed(run: { id: string; userId: string; campaignId: string }, entries: Array<{ id: string; userId: string; content: string }>, embedModelId: string, label: string): Promise<void> {
     await withTimeout(this.embedding.indexEntries(entries, embedModelId), WORKER_LLM_DEADLINE_MS, label)
       .catch((err: unknown) => {
@@ -2038,7 +2919,7 @@ export class CampaignAuditWorker {
         this.logger.warn({ runId: run.id, count: entries.length, err }, `${label} failed/timed out — vectors stale until backfill`);
         recordSystemEvent({
           userId: run.userId, source: "campaign_audit", severity: "warn", campaignId: run.campaignId,
-          message: `${label} failed for ${entries.length} entr${entries.length === 1 ? "y" : "ies"} — vectors stale until the reembed tool backfills them: ${message.slice(0, 160)}`,
+          message: `${label} failed for ${entries.length} entr${entries.length === 1 ? "y" : "ies"} — vectors stale until backfill: ${message.slice(0, 160)}`,
           details: { runId: run.id, entryIds: entries.map((e) => e.id).slice(0, 50) },
         });
       });

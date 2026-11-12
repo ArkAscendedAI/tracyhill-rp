@@ -15,9 +15,6 @@ import { describeIssues } from "../describeIssues";
  */
 export type CurrentTurnResolver = (userId: string, campaignId: string) => number | null;
 
-// Optional caller-supplied turn (the web composer knows the loaded
-// conversation's tail). Local extension until the contract carries it.
-
 export function createCharacterAttireController(
   attire: CharacterAttireRepository,
   campaigns: CampaignRepository,

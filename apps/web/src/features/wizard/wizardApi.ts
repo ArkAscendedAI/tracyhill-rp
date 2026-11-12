@@ -7,6 +7,8 @@ import type {
   ImportWizardRunRequest,
   ImportWizardRunResponse,
   RetryWizardRunResponse,
+  UpdateWizardDocumentRequest,
+  WizardDocumentResponse,
   WizardRunsResponse,
   WizardTemplatesResponse,
 } from "@tracyhill-rp/contracts";
@@ -23,6 +25,13 @@ export function updateWizardTemplates(payload: Omit<WizardTemplatesResponse["tem
   return apiFetch<WizardTemplatesResponse>("/api/wizard/templates", {
     method: "PUT",
     body: JSON.stringify(payload),
+  });
+}
+
+/** Puts the account's example system prompt back to the shipped default; answers as the GET does. */
+export function resetWizardTemplates() {
+  return apiFetch<WizardTemplatesResponse>("/api/wizard/templates/reset", {
+    method: "POST",
   });
 }
 
@@ -77,5 +86,20 @@ export function dismissWizardRun(runId: string) {
   return apiFetch<DismissWizardRunResponse>(`/api/wizard/runs/${runId}/dismiss`, {
     method: "POST",
     body: JSON.stringify({}),
+  });
+}
+
+/** A wizard session's campaign document, with what Generate Campaign still needs. */
+export function getWizardDocument(sessionId: string) {
+  return apiFetch<WizardDocumentResponse>(`/api/wizard/sessions/${encodeURIComponent(sessionId)}/document`, {
+    method: "GET",
+  });
+}
+
+/** Saves the person's edit of the document's sections; each one given is marked as theirs. */
+export function updateWizardDocument(sessionId: string, payload: UpdateWizardDocumentRequest) {
+  return apiFetch<WizardDocumentResponse>(`/api/wizard/sessions/${encodeURIComponent(sessionId)}/document`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
   });
 }

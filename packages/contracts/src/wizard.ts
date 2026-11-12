@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { CAMPAIGN_SYSTEM_PROMPT_MAX } from "./common";
 import { antagonistSchemeSchema } from "./drives";
 
 export const wizardRunStatusSchema = z.enum(["queued", "running", "completed", "failed", "canceled"]);
@@ -15,6 +16,8 @@ export const wizardTemplatesSchema = z.object({
 
 export type WizardTemplates = z.infer<typeof wizardTemplatesSchema>;
 
+/** The answer of `GET /api/wizard/templates`, of `PUT /api/wizard/templates` and of `POST /api/wizard/templates/reset`
+ *  (no body; writes the shipped default example template over the account's own). */
 export const wizardTemplatesResponseSchema = z.object({
   templates: wizardTemplatesSchema,
 });
@@ -31,7 +34,8 @@ export const wizardRunStepSchema = z.object({
   status: wizardStepStatusSchema,
   result: z.string().nullable(),
   error: z.string().nullable(),
-  // How far a long step has got ("Sorting entries: 40 of 120"), while it runs. A lorebook import works in batches.
+  // How far a long step has got ("Writing entries: 40 of 96"), while it runs. A generated corpus and a lorebook import
+  // work in batches.
   progress: z.string().nullable().optional(),
 });
 
@@ -75,6 +79,8 @@ export const lorebookCorpusEntrySchema = z.object({
   position: z.string().optional(),
   insertionOrder: z.number().optional(),
   scanDepth: z.number().optional(),
+  // An imported entry that carried its own scan depth in the file; a generated entry follows the session.
+  scanDepthOverride: z.boolean().optional(),
   startingAttire: z.string().optional(),
   startingDrives: z.object({
     wants: z.array(z.string()).optional(),
@@ -97,9 +103,18 @@ export const lorebookCorpusEntrySchema = z.object({
   startingSchemes: z.array(antagonistSchemeSchema).max(1).optional(),
   activation: lorebookCorpusActivationSchema.optional(),
   origin: lorebookCorpusOriginSchema.optional(),
+  // Who knows the entry, by the characters' full names; absent or null when anyone may know it. The wizard writes it on
+  // an entry only some characters know as a whole (the narrator baseline about the player character among them), and
+  // approval stores it as the entry's knower list, so the entry reaches the composer as narrator-only knowledge for
+  // anyone present who is not on it.
+  knownBy: z.array(z.string()).nullable().optional(),
 });
 
 export type LorebookCorpusEntry = z.infer<typeof lorebookCorpusEntrySchema>;
+
+/** The reasoning effort the campaign wizard starts at: its interview session's, and every generation call of a run
+ *  that does not carry the session's own. */
+export const WIZARD_DEFAULT_EFFORT = "high";
 
 export const wizardLintFindingSchema = z.object({
   code: z.string(),
@@ -130,6 +145,9 @@ export const wizardRunReviewSchema = z.object({
   wizardTranscript: z.string(),
   wizardSessionId: z.string().nullable(),
   playerCharacterName: z.string(),
+  // Whether the campaign's session starts with perspective switching on: the system prompt step's decision from the
+  // conversation, which the review can change. Absent on runs from before it and on lorebook imports (off).
+  perspectiveSwitching: z.boolean().optional(),
   systemPromptDraft: z.string().nullable(),
   lorebookCorpusDraft: z.array(lorebookCorpusEntrySchema).nullable(),
   autoCorrections: z.array(wizardAutoCorrectionSchema).default([]),
@@ -147,6 +165,10 @@ export const wizardRunReviewSchema = z.object({
     leftOut: z.array(z.string()),
     notes: z.string(),
   }).nullable().default(null),
+  // The campaign's opening scene, written after the system prompt and the corpus: the [SCENE] block and the prose of
+  // the session's first message. Null when the run wrote none (a lorebook import, a run from before it, or a failed
+  // step).
+  openingScene: z.string().nullable().optional(),
 });
 
 export type WizardRunReview = z.infer<typeof wizardRunReviewSchema>;
@@ -160,6 +182,8 @@ export const wizardRunSchema = z.object({
   steps: z.object({
     systemPrompt: wizardRunStepSchema,
     lorebookCorpus: wizardRunStepSchema,
+    // Absent on a lorebook import, which writes no opening scene, and on runs from before the step.
+    openingScene: wizardRunStepSchema.optional(),
   }),
   review: wizardRunReviewSchema,
   requestedAt: z.string(),
@@ -167,6 +191,9 @@ export const wizardRunSchema = z.object({
   completedAt: z.string().nullable(),
   approvedAt: z.string().nullable(),
   updatedAt: z.string(),
+  /** The reasoning effort the run's calls go out at, after the model's own levels; null when the model takes none.
+   *  Absent for a model outside the catalog, and from an older server. */
+  effort: z.string().nullable().optional(),
 });
 
 export type WizardRun = z.infer<typeof wizardRunSchema>;
@@ -218,7 +245,8 @@ export const importWizardRunRequestSchema = z.object({
   fileName: z.string().trim().max(255).default(""),
   campaignName: z.string({ required_error: "Name the campaign" }).trim().min(1, "Name the campaign").max(160),
   playerCharacterName: z.string({ required_error: "Name the character you will play" }).trim().min(1, "Name the character you will play").max(120),
-  // What {{char}} stands for (SillyTavern's name for the character card's character); blank leaves the macro as written.
+  // What {{char}} stands for (SillyTavern's name for the character card's character); left blank, each entry's {{char}}
+  // becomes the character that entry is about.
   charName: z.string().trim().max(120).default(""),
   notes: z.string().trim().max(20000).default(""),
   modelId: z.string().trim().min(1).max(160).optional(),
@@ -234,10 +262,16 @@ export type ImportWizardRunResponse = z.infer<typeof importWizardRunResponseSche
 
 export const approveWizardRunRequestSchema = z.object({
   campaignName: z.string().trim().max(160).optional(),
-  systemPromptDraft: z.string().trim().max(400000).optional(),
+  // The campaign editor's own cap, so the approved campaign can still be saved from the editor.
+  systemPromptDraft: z.string().trim().max(CAMPAIGN_SYSTEM_PROMPT_MAX).optional(),
   // Optional correction of the generated player-character name; Section A is
   // re-stamped with it. Omitted → the generated name (older clients).
   playerCharacterName: z.string().trim().min(1).max(120).optional(),
+  // The review's perspective switching choice. Omitted → the run's own (older clients).
+  perspectiveSwitching: z.boolean().optional(),
+  // The opening scene as edited in the review; empty approves without one. Omitted → the generated one. The cap is a
+  // chat message edit's, so the opening stays editable in the transcript.
+  openingScene: z.string().trim().max(200000).optional(),
 });
 
 export type ApproveWizardRunRequest = z.infer<typeof approveWizardRunRequestSchema>;

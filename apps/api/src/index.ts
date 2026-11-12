@@ -1,7 +1,17 @@
 import { createApp } from "./app/createApp";
 import { seedDemoUser } from "./domain/users/seedDemoUser";
 
-const { app, env, logger, sessionStore, stopBackgroundTimers, retrievalScoring, setup } = createApp();
+const {
+  app,
+  env,
+  logger,
+  sessionStore,
+  stopBackgroundTimers,
+  retrievalScoring,
+  setup,
+  settings,
+  apiJobs,
+} = createApp();
 
 if (env.exposeAuthCodes && process.env.NODE_ENV === "production") {
   throw new Error("EXPOSE_AUTH_CODES=1 is not allowed in production — verification codes would be returned in API responses");
@@ -9,6 +19,9 @@ if (env.exposeAuthCodes && process.env.NODE_ENV === "production") {
 
 if (env.seedDemoUser) {
   await seedDemoUser(env.dbFile, env.demoUsername, env.demoPassword);
+  // createApp pinned the server settings while the database had no account. A demo account is not a first-run setup,
+  // so the settings now take the values a server without setup gets (sign-up open, as before Server settings existed).
+  settings.initialize();
 }
 
 const server = app.listen(env.port, () => {
@@ -41,6 +54,8 @@ function shutdown(signal: NodeJS.Signals) {
   logger.info({ signal }, "api shutting down");
   stopBackgroundTimers();
   void retrievalScoring.shutdown();
+  // The API's running jobs stop and are marked failed, so their clients read that the server restarted.
+  void apiJobs.shutdown();
   const deadline = setTimeout(() => {
     logger.warn("shutdown deadline reached — exiting with open connections");
     process.exit(0);

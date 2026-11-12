@@ -15,6 +15,8 @@ export type ReviewDrafts = {
   campaignName: string;
   // The prompt with every Section A block / PLAYER_CHARACTER marker removed.
   systemPromptBody: string;
+  // The opening scene as generated: its [SCENE] block and prose. Approval parses the block.
+  openingScene: string;
 };
 
 export function seedReviewDrafts(run: WizardRun | null): ReviewDrafts {
@@ -22,6 +24,7 @@ export function seedReviewDrafts(run: WizardRun | null): ReviewDrafts {
   return {
     campaignName: run?.review.campaignName ?? "",
     systemPromptBody: raw ? stripWizardPcProtectionSections(raw) : "",
+    openingScene: run?.review.openingScene ?? "",
   };
 }
 

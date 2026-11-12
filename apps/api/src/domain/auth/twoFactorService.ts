@@ -91,6 +91,15 @@ export class TwoFactorService {
     return { key: groupKey(secret), otpauthUri: uri, qrSvgDataUrl: qrSvgDataUrl(uri) };
   }
 
+  /** The setup waiting for its first code, as startSetup returned it; null when none is waiting. */
+  waitingSetup(userId: string, accountName: string): TotpSetup | null {
+    const row = this.row(userId);
+    const secret = row?.pendingSecret ? this.read(row.pendingSecret) : "";
+    if (!secret) return null;
+    const uri = otpauthUri(ISSUER, accountName, secret);
+    return { key: groupKey(secret), otpauthUri: uri, qrSvgDataUrl: qrSvgDataUrl(uri) };
+  }
+
   /** Proves the pending secret with a current code, makes it the active one, and returns ten new recovery codes. */
   confirmSetup(userId: string, code: string): string[] {
     const row = this.row(userId);

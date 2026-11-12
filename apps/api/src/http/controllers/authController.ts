@@ -1,6 +1,6 @@
 import type { RequestHandler } from "express";
 
-import { checkLoginRateLimit, recordLoginFailure, clearLoginFailures, checkEndpointRateLimit, recordEndpointAttempt, type EndpointRateLimitBucket } from "../middleware/loginRateLimiter";
+import { checkAccountReauthLimit, checkLoginRateLimit, recordAccountReauthAttempt, recordLoginFailure, clearLoginFailures, checkEndpointRateLimit, recordEndpointAttempt, type EndpointRateLimitBucket } from "../middleware/loginRateLimiter";
 
 import {
   acceptInviteRequestSchema,
@@ -33,7 +33,7 @@ import { createLogger } from "@tracyhill-rp/logging";
 import type { AuditService } from "../../domain/audit/auditService";
 import type { AuthService } from "../../domain/auth/authService";
 import type { InviteService } from "../../domain/auth/inviteService";
-import { stampSessionExpiry } from "../../services/sessionCookie";
+import { beginSessionClock } from "../../services/sessionCookie";
 import type { SqliteSessionStore } from "../../services/sqliteSessionStore";
 import { getAuditContext } from "../auditContext";
 import { describeIssues } from "../describeIssues";
@@ -71,14 +71,24 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
     return false;
   };
 
+  // The account page's re-prompts (password change, authenticator setup and removal, new recovery codes) share one
+  // budget per signed-in account. Returns true when the caller has already been answered with a 429.
+  const reauthLimited = (req: Parameters<RequestHandler>[0], res: Parameters<RequestHandler>[1]) => {
+    const userId = req.session.userId!;
+    const rateLimitError = checkAccountReauthLimit(userId);
+    if (rateLimitError) { res.status(429).json({ error: rateLimitError }); return true; }
+    recordAccountReauthAttempt(userId);
+    return false;
+  };
+
   const register: RequestHandler = async (req, res, next) => {
     try {
       if (rateLimited(req, res, "registration")) return;
       const parsed = registerRequestSchema.safeParse(req.body);
       if (!parsed.success) {
-        // Every refusal in this controller names the field and the reason after the old prefix (the auth routes
-        // included). These schemas only
-        // check presence and type, and Zod's messages never quote a value, so no password, code or token is echoed.
+        // Every refusal in this controller names the field and the reason after the old prefix. Zod's type, presence
+        // and length messages carry no value; its enum messages quote the received value, so no field that can hold a
+        // password, code or token may be an enum.
         res.status(400).json({ error: `invalid registration request: ${describeIssues(parsed.error)}` });
         return;
       }
@@ -177,6 +187,11 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
       // A compromised-account reset must invalidate the attacker's live
       // sessions — they used to survive for up to 7 days.
       try { sessionStore?.destroyByUserId(userId); } catch { /* best effort */ }
+      // No one is signed in on this path, so the row has no actor; its target is the account whose password changed.
+      audit?.record({
+        ...getAuditContext(req, res, { targetType: "user", targetId: userId, actorUserId: null, actorRole: null }),
+        action: "account.password.reset",
+      });
       res.json({ ok: true });
     } catch (error) {
       next(error);
@@ -188,8 +203,9 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
   // registration verify paths did NOT regenerate at first — and MFA-enabled
   // accounts always authenticate via the MFA path, so the protection was absent
   // exactly where it mattered. regenerate() builds a fresh cookie from the
-  // 24-hour maxAge option, so the 3 AM anchor is re-stamped here before the
-  // explicit save; the store row derives expired_at from it.
+  // 24-hour maxAge option, so the session's clock (its week and its first
+  // sign-out hour) starts here before the explicit save; the store row derives
+  // expired_at from it.
   // Explicit save so the new session ID is persisted before we send the
   // response -- res.json could otherwise close the connection before
   // express-session's implicit on-finish save runs, leaving the user having
@@ -202,7 +218,7 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
     });
     req.session.userId = userId;
     req.session.role = role;
-    stampSessionExpiry(req.session);
+    beginSessionClock(req.session);
     await new Promise<void>((resolve, reject) => {
       req.session.save((err) => { if (err) reject(err); else resolve(); });
     });
@@ -313,6 +329,7 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
 
   const startTotp: RequestHandler = async (req, res, next) => {
     try {
+      if (reauthLimited(req, res)) return;
       const parsed = startTotpRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: `invalid authenticator setup request: ${describeIssues(parsed.error)}` });
@@ -341,6 +358,7 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
 
   const disableTotp: RequestHandler = async (req, res, next) => {
     try {
+      if (reauthLimited(req, res)) return;
       const parsed = disableTotpRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: `invalid authenticator removal request: ${describeIssues(parsed.error)}` });
@@ -356,6 +374,7 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
 
   const regenerateRecoveryCodes: RequestHandler = async (req, res, next) => {
     try {
+      if (reauthLimited(req, res)) return;
       const parsed = regenerateRecoveryCodesRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: `invalid recovery codes request: ${describeIssues(parsed.error)}` });
@@ -389,14 +408,16 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
         res.status(400).json({ error: `invalid invite request: ${describeIssues(parsed.error)}` });
         return;
       }
-      const result = await authService.acceptInvite(parsed.data, invites, req.session);
-      if ("twoFactorSetupRequired" in result) {
-        res.json(result);
+      const { account, twoFactorSetup } = await authService.acceptInvite(parsed.data, invites, req.session);
+      // Recorded as soon as the account exists, so an account sent to authenticator setup first has its row too
+      // (with no actor, since it is not signed in yet).
+      audit?.record({ ...getAuditContext(req, res, { targetType: "user", targetId: account.id }), action: "account.invite_accepted", metadata: { role: account.role } });
+      if (twoFactorSetup) {
+        res.json(twoFactorSetup);
         return;
       }
       await regenerateAuthedSession(req);
-      audit?.record({ ...getAuditContext(req, res, { targetType: "user", targetId: result.id }), action: "account.invite_accepted", metadata: { role: result.role } });
-      res.status(201).json({ ok: true, user: result });
+      res.status(201).json({ ok: true, user: account });
     } catch (error) {
       next(error);
     }
@@ -419,6 +440,7 @@ export function createAuthController(authService: AuthService, audit?: AuditServ
 
   const changePassword: RequestHandler = async (req, res, next) => {
     try {
+      if (reauthLimited(req, res)) return;
       const parsed = changePasswordRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: `invalid password change request: ${describeIssues(parsed.error)}` });

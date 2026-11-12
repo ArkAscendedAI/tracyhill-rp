@@ -1,7 +1,9 @@
-import type { CharacterCardImportResult, CreateLorebookEntryRequest, EmbeddingRebuildResponse, LorebookBulkAction, LorebookBulkResult, LorebookEmbeddingStatus, LorebookEntry, LorebookEntrySummary, LorebookExport, LorebookExportFormat, LorebookImportResult, LorebookListResponse, LorebookRevertResponse, LorebookRevisionListResponse, LorebookTagsResponse, UpdateLorebookEntryRequest } from "@tracyhill-rp/contracts";
+import type { CharacterCardImportResult, CreateLorebookEntryRequest, LorebookBulkAction, LorebookBulkResult, LorebookEmbeddingStatus, LorebookEntry, LorebookEntrySummary, LorebookExport, LorebookExportFormat, LorebookImportResult, LorebookListResponse, LorebookRevertResponse, LorebookRevisionListResponse, LorebookTagsResponse, UpdateLorebookEntryRequest } from "@tracyhill-rp/contracts";
 import { lorebookDeletedListResponseSchema, lorebookEntrySchema, lorebookSummaryListResponseSchema } from "@tracyhill-rp/contracts";
 
 import { apiFetch } from "../../shared/api/client";
+import { startJob, type StartJobOptions } from "../../shared/api/jobs";
+import type { ApiJobsQuery } from "../../shared/api/useApiJobs";
 
 type ListParams = { tag?: string; search?: string; sort?: string; order?: string; offscreen?: boolean; provisional?: boolean; isConstant?: boolean };
 
@@ -32,9 +34,9 @@ async function pageEntries<T extends { id: string }>(
   view: "full" | "summary",
   fetchPage: (url: string) => Promise<{ entries: T[]; total: number }>,
 ): Promise<{ entries: T[]; total: number }> {
-  // Page through the FULL list — the single limit=1000 request silently
-  // truncated large lorebooks (Mara: 2,629 entries) with no way to reach or
-  // manage the rest, and the header stats were computed over the truncation.
+  // Page through the FULL list: a single limit=1000 request would silently
+  // truncate a larger lorebook, with no way to reach or manage the rest, and
+  // the header stats would be computed over the truncation.
   const pageSize = 1000;
   let offset = 0;
   const seen = new Set<string>();
@@ -74,8 +76,10 @@ export function getThreadIndexEntries(campaignId: string) {
 
 // Response envelopes below match what lorebookController actually sends:
 // create/update return the ENTRY itself, delete `{ ok: true }`, bulk
-// `{ ok: true, warnings }` (lorebookBulkResultSchema, 2026-09-23). `{ tags }` /
-// `{ indexed, total }` have no contract schema yet.
+// `{ ok: true, warnings }` (lorebookBulkResultSchema, 2026-09-23). `{ tags }` and
+// `{ indexed, total }` are typed by lorebookTagsResponseSchema and
+// embeddingRebuildResponseSchema, though neither the routes nor these calls parse
+// against them.
 export function getLorebookTags(campaignId: string) {
   return apiFetch<LorebookTagsResponse>(`/api/lorebook/campaigns/${campaignId}/tags`);
 }
@@ -153,12 +157,14 @@ export function revertEntry(entryId: string, revisionId: string) {
   });
 }
 
-// `staleOnly`: the route has long honoured it, but the web
-// never sent it, so every web rebuild re-embedded the whole lorebook. The panel's dialog
-// always sends it (default true); absent, the server's default (false) applies.
-export function rebuildEmbeddings(campaignId: string, model?: string, opts?: { staleOnly?: boolean }) {
-  return apiFetch<EmbeddingRebuildResponse>("/api/context/embeddings/rebuild", {
-    method: "POST",
-    body: JSON.stringify({ campaignId, ...(model ? { model } : {}), ...(opts?.staleOnly !== undefined ? { staleOnly: opts.staleOnly } : {}) }),
-  });
+/**
+ * Starts rebuilding a campaign's embeddings under `model` (without one, the server's default) as a job: every enabled
+ * entry, or with `staleOnly` only those with no vector yet or a changed text. The job counts the entries it embeds as
+ * its progress; its result is how many were embedded, and how many entries are enabled.
+ */
+export function startEmbeddingRebuild(campaignId: string, model: string | undefined, staleOnly: boolean, options?: StartJobOptions) {
+  return startJob("embeddings", "/api/context/embeddings/rebuild-jobs", { campaignId, ...(model ? { model } : {}), staleOnly }, options);
 }
+
+/** The account's embedding rebuilds, every campaign's, running or ended in the last ten minutes. */
+export const EMBEDDING_JOBS_QUERY: ApiJobsQuery<"embeddings"> = { kind: "embeddings" };

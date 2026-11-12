@@ -113,7 +113,7 @@ export class AuditFindingRepository {
     this.db.update(auditFindings).set({ status: "open", executorQuestion: question, updatedAt: now }).where(eq(auditFindings.id, id)).run();
   }
 
-  /** Queue hygiene (offscreen-flow 2026-07-17): a completed audit is the
+  /** Queue hygiene: a completed audit is the
    *  freshest whole-picture verdict — open findings it did NOT re-derive were
    *  resolved elsewhere (rulings, offscreen reconciliation, live play, later
    *  audits refuting them) and would otherwise sit in the owner's queue

@@ -1,11 +1,11 @@
 /**
- * Scene Tempo — the server-rolled pacing gear (2026-08-30,
- * mined from Realistic Frankenstein 2.0's Neutral Gear module).
+ * Scene Tempo — the server-rolled pacing gear (adapted from the Neutral Gear
+ * module of the SillyTavern preset "Realistic Frankenstein 2.0").
  *
  * The problem it solves: the composer treats every turn as "something must
  * advance", so every reply takes the same escalating shape and quiet human
- * texture never happens. The preset's authors are explicit that a prose-only
- * fix fails — "nothing happens" must arrive as a rolled instruction, not a
+ * texture never happens. A prose-only fix fails: "nothing happens" must
+ * arrive as a rolled instruction, not a
  * choice the assistant persona makes against its own grain. So the ENGINE
  * rolls the gear:
  *

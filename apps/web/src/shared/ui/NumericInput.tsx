@@ -28,16 +28,27 @@ export function normalizeNumericInput(raw: string, bounds: { min?: number; max?:
   return Math.round(next * 1e10) / 1e10;
 }
 
+/**
+ * What leaving the field does: the text to show, and the value to save (null for none). A field left with the text it
+ * showed saves nothing, so a stored value outside the current bounds or off the step stays as stored until the person
+ * types; a typed value is rounded and clamped, and saved when it differs from the stored one.
+ */
+export function numericCommit(draft: string, value: number, bounds: { min?: number; max?: number; step?: number }): { draft: string; commit: number | null } {
+  if (draft === String(value)) return { draft, commit: null };
+  const next = normalizeNumericInput(draft, bounds);
+  if (next == null) return { draft: String(value), commit: null };
+  return { draft: String(next), commit: next !== value ? next : null };
+}
+
 export function NumericInput({ value, onChange, min, max, step, disabled, style, "aria-label": ariaLabel, className }: NumericInputProps) {
   const [draft, setDraft] = useState(String(value));
 
   useEffect(() => { setDraft(String(value)); }, [value]);
 
   const commit = () => {
-    const next = normalizeNumericInput(draft, { min, max, step });
-    if (next == null) { setDraft(String(value)); return; }
-    setDraft(String(next));
-    if (next !== value) onChange(next);
+    const next = numericCommit(draft, value, { min, max, step });
+    setDraft(next.draft);
+    if (next.commit != null) onChange(next.commit);
   };
 
   return (

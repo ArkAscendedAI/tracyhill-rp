@@ -83,10 +83,10 @@ once, without a restart.
 | Email | SendGrid or SMTP, the sender, and a test email ([§ 5](#5-email)) |
 | Shared keys | server-wide provider API keys ([§ 2](#2-chat-providers)) and server-wide Claude and ChatGPT sign-ins ([§ 4](#4-subscription-runner)) |
 | Sessions | the hour and time zone of the daily sign-out |
-| New sessions | the starting world stance and depiction tier of new sessions that inherit no campaign settings |
-| Server | read-only: `TRUST_PROXY`, `ALLOWED_IPS`, and which coding panels are set up |
+| New sessions | the starting world stance and depiction tier of new sessions |
+| Server | read-only: `TRUST_PROXY`, `ALLOWED_IPS`, and the state of each coding panel |
 
-The values live in the database. Secrets entered there (the SendGrid key, the SMTP password, the shared keys) are
+The values live in the database. Secrets entered there (the SendGrid key, the SMTP password and the shared keys) are
 encrypted with a key derived from `SESSION_SECRET`; after saving, the page shows only that one is set and its last four
 characters.
 
@@ -120,7 +120,7 @@ page afterwards.
 ### Empty values
 
 A blank value (`NAME=` in `.env`) counts as unset for most variables: everything the API reads through its
-configuration loader, `LOG_LEVEL`, `DEFAULT_MODEL_ID`, `CODEX_TURN_LIMIT`, `CODEX_DESCENDANT_TURN_LIMIT`, the worker's
+configuration loader (the coding panels' settings included), `LOG_LEVEL`, `DEFAULT_MODEL_ID`, the worker's
 `SESSION_SECRET` and `PIPELINE_POLL_MS` (which logs a warning), and the variables of the init service and the runner.
 The exceptions:
 
@@ -148,15 +148,15 @@ it reads `RUNNER_SECRET_FILE` (set by the Compose file) and `INIT_DATA_DIR` (def
 
 ### Running without Docker
 
-The images use Node.js 20. Outside Docker:
+The images use Node.js 24. Outside Docker:
 
 - The npm scripts do not read `.env`: export the variables in each shell.
 - Several defaults differ from the Compose file. `PORT` is 4010; inline workers are on unless `INLINE_WORKERS=0`;
-  `ALLOWED_IPS` is empty, which allows every peer; `DB_FILE`, `IMAGE_DIR`, `WEB_DIST_DIR` and the session secret file
+  `ALLOWED_IPS` is empty, which allows every peer; `DB_FILE`, `WEB_DIST_DIR` and the session secret file
   (`data/v2/session.secret`) resolve against the process's working directory.
 - `npm run start:api` and `npm run start:worker` run from the repository root, so the two share `./data`. The
   `dev:api` and `dev:worker` scripts run inside `apps/api` and `apps/worker`. With them, set the same absolute
-  `DB_FILE` and `IMAGE_DIR` in both shells, and the same `SESSION_SECRET`: otherwise each process looks for its own
+  `DB_FILE` in both shells, and the same `SESSION_SECRET`: otherwise each process looks for its own
   `data/v2/session.secret`, and the worker refuses to start when it finds none.
 - Run jobs in one place only: the API alone with inline workers, or the API with `INLINE_WORKERS=0` plus the worker.
 - The subscription runner needs its own dependencies (`npm --prefix apps/runner ci`), then `npm run start:runner`.
@@ -227,23 +227,14 @@ Path of the SQLite database.
 
 - **Default:** `/app/data/v2/tracyhill-rp-v2.sqlite` under Compose; `data/v2/tracyhill-rp-v2.sqlite` under the working
   directory outside Docker
-- **Read by:** the API, the worker, and the two server commands
-  ([email adoption](#moving-email-from-env-into-server-settings) and [recovery](#lost-phone-or-locked-out)), which take
-  it from the app container's environment
+- **Read by:** the API, the worker, and the three server commands
+  ([email adoption](#moving-email-from-env-into-server-settings), [recovery](#lost-phone-or-locked-out) and the
+  re-encryption of a copied database's secrets, [README § Data persistence](README.md#data-persistence)), which take it
+  from the app container's environment
 - **Compose:** listed for the API and the worker
 - **Notes:** the API and the worker create the folder when it is missing. Under Compose keep the file inside
   `/app/data`, the bind-mounted `./data`: anywhere else the database does not survive a container rebuild, and the
   app's user may not be allowed to write there.
-
-### `IMAGE_DIR`
-
-Folder for generated images.
-
-- **Default:** `/app/data/v2/images` under Compose; `data/v2/images` under the working directory outside Docker
-- **Read by:** the API
-- **Compose:** listed for the API and the worker (the worker does not use it)
-- **Notes:** a flat folder of `<imageId>.png` (PNG images) and `<imageId>.bin` (any other image type), created when
-  missing. Files attached to messages are stored in the database.
 
 ### `WEB_DIST_DIR`
 
@@ -405,20 +396,22 @@ provider), a new session starts as described below for a server without the vari
 written into the session so none of them falls back to the variable's model, and the wizard and the lorebook import
 preselect a model the account has. While an account can use no provider at all, the variable's model stands.
 
-Without it, a session that has no earlier session of its campaign to inherit from (a new campaign's first session, the
-first session of the wizard or a lorebook import, or a session outside any campaign) starts on Claude Opus 4.6 when the
+Without it, a new session (a campaign's session, the wizard's or a lorebook import's, or a session outside any campaign)
+starts on Claude Opus 4.6 when the
 account can use it: `claude-opus-4-6` with an Anthropic key, else `claude-opus-4-6-bridge` with a Claude sign-in. When it
 cannot, the session starts on the first catalog model of the first provider the account can reach, in this order:
 Anthropic, Claude sign-in, OpenAI, ChatGPT sign-in, Google, xAI, DeepSeek, Moonshot, Z.ai, Xiaomi, Fireworks, GMICloud,
 then the account's custom endpoints. "Can reach" counts the account's own key or sign-in, a server-wide one, and the
 environment's keys. The helper and worker dials keep their shipped Claude defaults when the account has a Claude
 sign-in; with an Anthropic key and no sign-in they move to the same models through the API, and otherwise to the
-session's own model. The choices are written into that first session, and later sessions of the campaign inherit them.
+session's own model. The choices are written into the session.
 
-Embedding models are not affected by this variable. A first session whose account cannot reach Google's embedding model
+An administrator can give one account its own model for new sessions in Admin: Users. It comes first for that account
+whenever the account can use it, ahead of this variable and the built-in default, and covers the same sessions.
+
+Embedding models are not affected by this variable. A new session whose account cannot reach Google's embedding model
 embeds with OpenAI's `text-embedding-3-large`, or with the local server when `LOCAL_EMBEDDING_URL` is set, and keeps the
-Google default otherwise (keyword retrieval only until one is available). Engine settings belong to each session, and a
-new campaign session takes the settings of the campaign's newest session.
+Google default otherwise (keyword retrieval only until one is available). Engine settings belong to each session.
 
 - **Default:** unset (each surface keeps its built-in default)
 - **Example:** `DEFAULT_MODEL_ID=claude-sonnet-4-6`
@@ -437,7 +430,11 @@ The time zone a new server's daily sign-out falls back to.
 - **Compose:** `.env` only
 - **Notes:** first-run setup normally records the time zone of the browser that ran it; `TZ` applies when that browser
   reported no zone the server knows, and before setup has run. After setup the zone is a Server setting (Sessions
-  page). `TZ` is also the standard variable for a process's local time zone.
+  page). `TZ` is also the standard variable for a process's local time zone. It must be an IANA time zone name such as
+  `Europe/Berlin` or `America/New_York`: POSIX forms the operating system also accepts (`CET-1CEST`, `UTC0`,
+  `EST5EDT,M3.2.0,M11.1.0`, `:/etc/localtime`) are not zone names to the API, so do not set one. If one is set, the
+  API uses UTC instead and records a warning among the system events; a stored Sessions zone that cannot be loaded
+  falls back the same way, with an error event, until the page is saved again.
 
 ---
 
@@ -457,14 +454,14 @@ returns a stored key, only a short preview.
 |---|---|---|---|
 | `ANTHROPIC_API_KEY` | Anthropic: Claude models | listed | [console.anthropic.com](https://console.anthropic.com/) |
 | `DEEPSEEK_API_KEY` | DeepSeek models | listed | [platform.deepseek.com](https://platform.deepseek.com/) |
-| `FIREWORKS_API_KEY` | Fireworks AI: Kimi K3 and K3 Fast | `.env` only | [fireworks.ai](https://fireworks.ai/) |
+| `FIREWORKS_API_KEY` | Fireworks AI: Kimi K3.1 Pro, K3 and K3 Fast | `.env` only | [fireworks.ai](https://fireworks.ai/) |
 | `GMICLOUD_API_KEY` | GMICloud: Xiaomi MiMo models | `.env` only | [gmicloud.ai](https://www.gmicloud.ai/) |
-| `GOOGLE_API_KEY` | Google: Gemini chat and image models, Google embeddings | listed | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
-| `MOONSHOT_API_KEY` | Moonshot AI: Kimi K3 and K2.6 | `.env` only | [platform.moonshot.ai](https://platform.moonshot.ai/) |
-| `OPENAI_API_KEY` | OpenAI: GPT models, GPT Image models, OpenAI embeddings | listed | [platform.openai.com](https://platform.openai.com/api-keys) |
-| `XAI_API_KEY` | xAI: Grok chat models and Grok Imagine | listed | [console.x.ai](https://console.x.ai/) |
+| `GOOGLE_API_KEY` | Google: Gemini models, Google embeddings | listed | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
+| `MOONSHOT_API_KEY` | Moonshot AI: Kimi K3.1 Pro (and HighSpeed), K3 and K2.6 | `.env` only | [platform.moonshot.ai](https://platform.moonshot.ai/) |
+| `OPENAI_API_KEY` | OpenAI: GPT models, OpenAI embeddings | listed | [platform.openai.com](https://platform.openai.com/api-keys) |
+| `XAI_API_KEY` | xAI: Grok models | listed | [console.x.ai](https://console.x.ai/) |
 | `XIAOMI_API_KEY` | Xiaomi MiMo models | `.env` only | [platform.xiaomimimo.com](https://platform.xiaomimimo.com/) |
-| `ZAI_API_KEY` | z.ai: GLM chat models and GLM Image | listed | [z.ai](https://z.ai/) |
+| `ZAI_API_KEY` | z.ai: GLM models | listed | [z.ai](https://z.ai/) |
 
 All ten are read by the API and the worker; "listed" means listed for both.
 
@@ -595,8 +592,8 @@ nothing needs to be set for the shipped deployment.
 
 ### `RUNNER_URL`
 
-Base URL of the runner. The API and the worker call `/v1/messages`, `/v2/composer/messages`, `/accounts/...` and
-`/healthz` under it.
+Base URL of the runner. The API and the worker call `/v1/messages`, `/v2/composer/messages`, `/accounts/...`, `/homes`
+and `/healthz` under it.
 
 - **Default:** `http://tracyhill-rp-runner:7710` (the Compose service name)
 - **Read by:** the API and the worker
@@ -636,7 +633,7 @@ those in a [`docker-compose.override.yml`](#override-file) under `tracyhill-rp-r
 | `RUNNER_DATA_DIR` | `/srv/subscriptions` | Where the credential homes live; the `subscriptions` volume is mounted here. |
 | `RUNNER_SECRET_FILE` | `/run/tracyhill-secrets/runner.secret` | Where the init service writes, and the runner reads, the derived secret. |
 | `RUNNER_CODEX_IDLE_MS` | `1800000` (30 minutes) | A signed-in account's Codex app server stops after this long unused. |
-| `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | `64000` | Handed to every Claude Code process the runner starts. |
+| `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | `64000` | The output cap of a Claude Code process whose request names none; a request's own `max_tokens` (the API sends the model's catalog figure) replaces it. |
 | `MAX_BODY_BYTES` | `104857600` (100 MiB) | The largest request body the runner accepts. |
 | `CODEX_BIN` | `apps/runner/node_modules/.bin/codex` | The Codex binary. |
 | `CLAUDE_CLI_WRAPPER` | `apps/runner/cli-wrapper.sh` | The script that starts the SDK's bundled Claude Code binary (behind a pipe, which keeps very large inputs readable for it). |
@@ -753,7 +750,7 @@ the password, the person enters the authenticator code, a recovery code, or, whe
 
 ### Lost phone or locked out
 
-An administrator resets someone's two-step sign-in in **Admin: Users** (Reset 2FA), which removes the authenticator,
+An administrator resets someone's two-step sign-in in **Admin: Users** (open the person, then Reset two-step sign-in), which removes the authenticator,
 the recovery codes and the trusted devices. For the administrator's own account, or when nobody can sign in, run the
 recovery command in the app container:
 
@@ -776,28 +773,91 @@ Flags can be combined in one run. Every run writes an entry to the audit log.
 ## 7. Coding panels
 
 Administrators can open three full-screen coding workspaces from the **Coding** menu (desktop layout): **Claude
-Code**, **Kimi (K3)** and **Codex**. Each one drives an agent service that runs outside this app, on a machine you
-choose; the API connects to it over HTTPS with a pre-shared secret. A panel gives this app's administrators a coding
-agent on that machine, able to read and change files and run commands there as far as the agent's mode and its
-operating-system account allow, so run each service under an account limited to what you want reachable.
+Code**, **Kimi (K3)** and **Codex**. All three run on one agent service that ships in this repository,
+`tools/coding-agent-service`. It runs outside Docker, on the machine the agents should work on and under the account
+they should work as, and the API connects to it over HTTPS with a shared secret. The service runs Claude Code through
+the Claude Agent SDK for the Claude Code panel, the same Claude Code pointed at Moonshot's Anthropic-compatible
+endpoints for the Kimi panel, and the Codex App Server for the Codex panel. The composer's `-codex-bridge` chat models
+do not use this service; they run on the [subscription runner](#4-subscription-runner), like the `-bridge` models.
 
-**None is set up automatically.** A panel counts as set up when its host and secret are set (the port has a default;
-the CA file is not part of this check). Until then:
+**What the agents can do.** They act on that machine as the service's account. In the Claude Code and Kimi panels'
+**Full Execution** mode and in the Codex panel's **YOLO** mode they read and change files and run commands with all of
+that account's access, without asking first. **Research & Planning** (Claude Code and Kimi) and **Read Only** (Codex)
+are the restricted modes, and new sessions start in them unless the browser remembers another choice. Both still let
+the agent read every file the account can read, and a Research & Planning session with shell access turned on runs
+commands as that account. Run the service under an account that holds only what you are willing to hand to every
+administrator of this app.
 
-- the Coding button shows greyed out when no panel is set up, and still opens its menu;
-- each panel that is not set up is disabled in the menu ("Not set up on this server") and left out of the command
-  palette, and its keyboard shortcut does nothing;
-- the API records an info event at start for each panel that is not set up;
-- **Admin: Server settings → Server** shows each panel as "Set up" or "Not set up".
+To turn the panels on: run the service ([Running the coding-agent service](#running-the-coding-agent-service)), make
+its certificate readable inside the API container, set `CODING_AGENT_HOST`, `CODING_AGENT_SECRET` and
+`CODING_AGENT_CA_PATH` in `.env`, run `docker compose up -d`, and reload the app in the browser. All the panel
+variables are read by the API only.
 
-To turn a panel on: run its agent service, make its CA certificate readable inside the API container, set the panel's
-variables in `.env`, run `docker compose up -d`, and reload the app in the browser. All panel variables are read by the
-API only.
+### Panel states
+
+**Nothing is set up automatically.** The API gives each panel one of five states, from its connection settings and
+from what the service reports on its service route
+([What the service offers the app](#what-the-service-offers-the-app)):
+
+| State | Meaning | In the Coding menu |
+|---|---|---|
+| Ready | the service offers the panel and has the sign-in or key it needs | offered |
+| Not set up | the panel has no host or no secret ([Connection settings](#connection-settings)) | greyed out: "Not set up on this server" |
+| Not offered by its service | the service answers, but its `PANELS` setting leaves the panel out | greyed out |
+| Not ready | the service offers the panel but lacks its sign-in or key, or cannot report on it | greyed out, with the reason |
+| Service not answering | no usable answer: the service is down or out of reach, refuses this server's secret or address, fails the certificate check, or is not the coding-agent service | offered: the panel opens and reports the error |
+
+- A greyed-out panel shows its reason as a tooltip, is left out of the command palette, and leaves its keyboard
+  shortcut (Ctrl/⌘+Shift+C, X or K) to the browser. While the states load, or when they cannot be read, every panel is
+  offered.
+- The Coding button shows greyed out when no panel is offered, and still opens its menu, where a note points to the
+  setup steps or to the reasons.
+- At start the API records one info event that names the panels that are not set up.
+- **Admin: Server settings → Server** shows each panel's state, with the reason or the settings that connect it.
+- The Claude Code panel's model and effort pickers, and the Kimi panel's effort picker, list what the service reports.
+
+The browser reads the states from `GET /api/coding-panels` (administrators only): the Coding menu when the app loads,
+the Server page each time it opens. The API keeps the service route's answer for a minute (ten seconds after a
+failure).
+
+### Connection settings
+
+| Variable | Default | Compose | What it does |
+|---|---|---|---|
+| `CODING_AGENT_HOST` | none (the panels are not set up) | listed | the service machine's host name or address, as the API container reaches it |
+| `CODING_AGENT_PORT` | `7702` | listed | the service's `AGENT_PORT` |
+| `CODING_AGENT_SECRET` | none | listed | the service's `AGENT_SECRET` |
+| `CODING_AGENT_CA_PATH` | none (public authorities only) | listed | the service's certificate, or the CA that signed it, as the API container sees it |
+| `CODING_AGENT_SERVERNAME` | `coding-agent` | listed | the name the service's certificate carries |
+| `CODEX_TURN_LIMIT` | `40` | `.env` only | how many of a session's newest turns the Codex panel loads |
+| `CODEX_DESCENDANT_TURN_LIMIT` | `4` | `.env` only | how many newest turns it loads for each subagent thread |
+
+Every panel uses the `CODING_AGENT_*` connection unless it has a service of its own, on another machine or under
+another account. A panel whose own `_HOST` is set uses all five of its own settings and none of the shared ones, so a
+secret meant for one service is never sent to another; with a host but no secret of its own, it is not set up.
+
+| Panel | Its own settings | Default port | Default server name |
+|---|---|---|---|
+| Claude Code | `CLAUDE_CODE_HOST`, `CLAUDE_CODE_PORT`, `CLAUDE_CODE_SECRET`, `CLAUDE_CODE_CA_PATH`, `CLAUDE_CODE_SERVERNAME` | `7702` | `coding-agent` |
+| Kimi (K3) | `KIMI_CODE_HOST`, `KIMI_CODE_PORT`, `KIMI_CODE_SECRET`, `KIMI_CODE_CA_PATH`, `KIMI_CODE_SERVERNAME` | `7702` | `coding-agent` |
+| Codex | `CODEX_HOST`, `CODEX_PORT`, `CODEX_SECRET`, `CODEX_CA_PATH`, `CODEX_SERVERNAME` | `7701` | `codex-agent` |
+
+The shipped Compose file lists all fifteen for the API, blank unless set, so these defaults apply. Panels that share a
+connection share one read of its service route.
+
+A panel's own connection may also lead to an older agent service that serves that panel alone and has no service
+route. When `GET /v2/service` answers 404 there, the app uses that service's old paths (the root for Claude Code and
+Kimi, `/v2/` for Codex) and counts the panel as ready. On the shared connection the same 404 is an error: that service
+is not the coding-agent service, and its panels show as not answering.
+
+The two Codex limits bound what the panel shows at once and say so in the panel when turns are left out; the export
+always contains the full history. A blank, zero, negative or non-numeric limit means the default, and the service caps
+both at 500.
 
 ### Making a CA file readable inside the container
 
-The API checks each agent's certificate against the panel's `*_CA_PATH` file. The image contains no certificate
-folder, and the shipped Compose file mounts only `./data`, so mount a folder with the CA files into the API container
+The API checks the service's certificate against the connection's `*_CA_PATH` file. The image contains no certificate
+folder, and the shipped Compose file mounts only `./data`, so mount a folder with the CA file into the API container
 with an override file:
 
 ```yaml
@@ -808,29 +868,191 @@ services:
       - ./certs:/app/certs:ro
 ```
 
-Put the CA files in `./certs` next to `docker-compose.yml` (readable by the app's user, UID 1001) and give each path
-relative to `/app`, for example `CODEX_CA_PATH=certs/codex-panel.pem`; an absolute path inside the container works
-too. Only the API needs them. Without a CA path the API accepts only certificates from the public authorities Node.js
-trusts, and records a warning at start that the CA path is unset. A CA file that cannot be read does not stop the app:
-the API records a warning at start, and every request to that panel fails with the reason.
+Put the CA file in `./certs` next to `docker-compose.yml` (readable by the app's user, UID 1001) and give its path
+relative to `/app`, for example `CODING_AGENT_CA_PATH=certs/coding-agent.pem`; an absolute path inside the container
+works too. Only the API needs it. For a self-signed certificate, the CA file is the service's certificate itself.
+Without a CA path the API accepts only certificates from the public authorities Node.js trusts, and records a warning
+at start that the CA path is unset. A CA file that cannot be read does not stop the app: the API records a warning at
+start, and the panels on that connection show as not answering and fail every request with the reason.
 
-### What each agent service must provide
+### Running the coding-agent service
 
-- HTTPS on the panel's host and port. The API verifies the certificate against the CA file and sends the panel's
-  `*_SERVERNAME` as the TLS server name; the certificate must carry that name (as a DNS subject alternative name). The
-  host may be an IP address.
-- Every request carries `Authorization: Bearer <the panel's secret>`, and bodies are JSON.
-- The API opens a new connection for each request. JSON requests time out after 30 seconds (some Codex requests after
-  120 seconds).
+The service needs Linux (x64 or arm64: it starts Claude Code through a script that finds the SDK's Linux builds) and
+Node.js 22 or later. On that machine, as the account the agents should work as:
+
+1. Give each panel what it needs there:
+
+   | Panel | What it needs |
+   |---|---|
+   | Claude Code | a Claude Code sign-in for the account, kept as `.credentials.json` in `~/.claude` (or in `CLAUDE_CONFIG_DIR`), or `ANTHROPIC_API_KEY` in the service's environment. To sign in, run Claude Code once as that account; the service's dependencies include it (`node_modules/@anthropic-ai/claude-agent-sdk-linux-*/claude`). |
+   | Kimi (K3) | `KIMI_API_KEY` (Moonshot's API, billed per token) or `KIMI_SUB_KEY` (a Kimi For Coding subscription) in the service's environment |
+   | Codex | the Codex CLI on the `PATH` (for example `npm install -g @openai/codex`; this release is built against the version pinned in `apps/runner/package.json`), signed in once as that account with `codex login`, which keeps the credential in `~/.codex` (or in `CODEX_HOME`) |
+
+   A panel the service offers without its sign-in or key shows as not ready. `PANELS` chooses the panels the service
+   offers (all three by default). Leave out a panel the machine cannot run: while it offers Codex, the service does not
+   start when it cannot start the Codex CLI.
+
+2. Install the service's dependencies from a copy of this repository (an instance that offers only Codex needs none):
+
+   ```bash
+   npm --prefix tools/coding-agent-service ci
+   ```
+
+3. Create its TLS key and certificate in its `certs` folder, under these exact names. A self-signed certificate for the
+   default server name:
+
+   ```bash
+   cd tools/coding-agent-service
+   openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=coding-agent" \
+     -addext "subjectAltName=DNS:coding-agent" -keyout certs/agent-key.pem -out certs/agent-cert.pem
+   chmod 600 certs/agent-key.pem
+   ```
+
+   The API sends `CODING_AGENT_SERVERNAME` as the TLS server name, and the certificate must carry that name as a DNS
+   subject alternative name. The host the API connects to may be an IP address.
+
+4. Start it with a long random secret (`openssl rand -hex 32` prints one) and the addresses the app connects from
+   ([Which address to allow](#which-address-to-allow)):
+
+   ```bash
+   AGENT_SECRET=<a long random value> ALLOWED_IPS=<address or range> npm start
+   ```
+
+   It logs `Coding agent service <version> listening on https://0.0.0.0:7702`, then the panels it offers, each engine,
+   its data and upload folders, and the allowed addresses. It does not start without `AGENT_SECRET` or the two
+   certificate files. It listens on every interface of the machine, so its address check and its secret decide who may
+   use it. An instance that offers Codex exits after an unexpected error and expects to be restarted: keep the service
+   under a service manager, such as the systemd unit below.
+
+### Running it under systemd
+
+`tools/coding-agent-service/coding-agent.service.in` is a systemd unit template that runs one instance per account
+from a release folder:
+
+- The instance name is the account: `coding-agent@<user>` runs as the user `<user>` and the group of the same name,
+  from `/home/<user>/.local/share/coding-agent`. The part of the unit's name before the `@` names that folder, so the
+  same file installed again as `coding-agent-test@.service` runs a separate instance, with its own data, certificate
+  and settings, from `/home/<user>/.local/share/coding-agent-test`.
+- That folder holds `current` (a link to the release in use), `releases/`, `data/`, `certs/` (`agent-cert.pem` and
+  `agent-key.pem`) and `agent.env`: an owner-only file of `NAME=value` lines with the service's variables, such as
+  `AGENT_SECRET`, `ALLOWED_IPS`, `AGENT_PORT`, `PANELS` and any keys. The unit points `DATA_DIR` and `CERT_DIR` at the
+  folder's `data` and `certs`.
+- It runs `/usr/bin/node --max-old-space-size=2048 server.js` in `current` (a 2 GB JavaScript heap), restarts it 5
+  seconds after any exit, and caps the instance's memory at 13 GB (`MemoryMax`) plus 2 GB of swap. An out-of-memory
+  kill takes only the offending process (`OOMPolicy=continue`), normally a command an agent started, so the service and
+  its other sessions keep running. On a smaller machine, lower `MemoryMax` with
+  `sudo systemctl edit coding-agent@<user>`.
+
+To set it up:
+
+1. Install the template once, as root:
+
+   ```bash
+   sudo install -m 644 tools/coding-agent-service/coding-agent.service.in /etc/systemd/system/coding-agent@.service
+   sudo systemctl daemon-reload
+   ```
+
+2. As the account, install a release from a clone of this repository.
+   `bin/release.sh <instance-folder> <package.tar> <release-name> [--no-install]` unpacks the package into
+   `releases/<release-name>`, runs `npm ci --omit=dev` there (`--no-install` skips it, for an instance that offers
+   only Codex) and points `current` at it. It creates the instance folder, `data/` and `certs/` owner-only when they
+   are missing, keeps the three newest releases and the one in use, and does not restart the service.
+
+   ```bash
+   git archive -o /tmp/coding-agent.tar HEAD:tools/coding-agent-service
+   tools/coding-agent-service/bin/release.sh ~/.local/share/coding-agent /tmp/coding-agent.tar \
+     "$(git rev-parse --short HEAD)"
+   ```
+
+3. Put `agent-cert.pem` and `agent-key.pem` in the instance's `certs/`, and its settings in its `agent.env`
+   (`chmod 600 ~/.local/share/coding-agent/agent.env`).
+4. Start it with `sudo systemctl enable --now coding-agent@<user>`; `journalctl -u coding-agent@<user>` shows the lines
+   it logs at start.
+
+To update, install the new release the same way and run `sudo systemctl restart coding-agent@<user>`. A restart ends
+the running turns of every panel the instance offers; their sessions survive it.
+
+### Connecting the app
+
+On the Docker host:
+
+1. Copy the service's `certs/agent-cert.pem` to `./certs/coding-agent.pem` next to `docker-compose.yml`, and mount
+   `./certs` as shown in
+   [Making a CA file readable inside the container](#making-a-ca-file-readable-inside-the-container).
+2. In `.env`, set `CODING_AGENT_HOST` to the service machine's address, `CODING_AGENT_SECRET` to the service's
+   `AGENT_SECRET`, and `CODING_AGENT_CA_PATH=certs/coding-agent.pem`. When the service runs on the Docker host itself,
+   use the host's network address: inside the container, `localhost` is the container. Keep `CODING_AGENT_PORT` and
+   `CODING_AGENT_SERVERNAME` in step with `AGENT_PORT` and the certificate's name if you changed them.
+3. Run `docker compose up -d` and reload the app. **Admin: Server settings → Server** shows each panel's state.
+
+### Which address to allow
+
+The service's `ALLOWED_IPS` is a comma-separated list of exact addresses and IPv4 ranges in CIDR form; IPv6 ranges are
+not supported. An IPv4-mapped IPv6 peer (`::ffff:192.0.2.10`) matches its IPv4 entry, and loopback (`127.0.0.1`,
+`::1`) is always allowed. The service answers any other address with 403, which the app reports as the service
+refusing this server's address; a wrong secret gets 401, reported as the service refusing this server's secret. The
+service's `ALLOWED_IPS` is unrelated to the app's variable of the same name.
+
+- **The service on another machine:** connections from the API container normally arrive from the Docker host's own
+  address. Allow that address.
+- **The service on the Docker host itself:** connections arrive from the API container's address on its Compose
+  network, which can change when the container is recreated. Allow the range Docker gives its networks instead,
+  `172.16.0.0/12` on a default install. The range lets every container on the host past the address check; the secret
+  still applies. This command shows the API container's current address, which should fall in the range:
+
+  ```bash
+  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' tracyhill-rp
+  ```
+
+### What the service offers the app
+
+What follows is the contract between the app and the service, for anyone replacing the service. The API's client for
+it is `apps/api/src/domain/codingAgent/codingAgentClient.ts`.
+
+- **HTTPS** on the connection's host and port, with a certificate that the CA file verifies and that carries the
+  connection's server name as a DNS subject alternative name.
+- **Authorization:** every request, the service route included, carries `Authorization: Bearer <secret>`. The service
+  answers 401 to a wrong secret and 403 to an address it does not allow.
+- **JSON:** request and answer bodies are JSON, apart from the event streams and the Markdown exports. An error answer
+  carries `{"error": "<message>"}`, and the app shows the message.
+- **Timeouts:** the API opens a fresh connection for every request. It gives a JSON call 30 seconds, and a call that
+  starts or reshapes work (a turn, a fork, a compaction, a review, a rewind, a shell command), diagnostics, the MCP
+  server list, the Kimi key probe and reading a Codex session 120 seconds. A download may go 60 seconds without data.
+- **Event streams** are server-sent events. Both engines send a keepalive every 10 seconds while a stream is open, and
+  the app drops a stream that carries no data for 120 seconds.
+- **The service route**, `GET /v2/service`, says which panels the service offers; the app gives it 15 seconds. A
+  shortened answer:
+
+```json
+{
+  "ok": true,
+  "service": "coding-agent",
+  "version": "1.0.0",
+  "panels": [
+    { "id": "claude-code", "ok": true, "ready": true, "auth": "sign-in",
+      "models": [{ "id": "claude-opus-4-8", "label": "Opus 4.8" }], "defaultModel": "claude-opus-4-8",
+      "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "max" },
+    { "id": "kimi", "ok": true, "ready": false, "efforts": ["low", "high", "max"], "defaultEffort": "max" }
+  ]
+}
+```
+
+`panels` lists the panels the service offers, by the ids `claude-code`, `kimi` and `codex`. Each entry carries `ok`
+(`false`, with an `error`, when the service could not report on the panel) and `ready` (whether the panel has the
+sign-in or key it needs); for the Claude Code and Kimi pickers the app also reads `models` (entries with an `id` and a
+`label`), `defaultModel`, `efforts` and `defaultEffort`. The service adds what each engine reports: `auth` (`sign-in`,
+`api-key` or `missing`; Codex also `not-needed` or `unknown`), `protocol`, `activeSessions`, the SDK or CLI version,
+Kimi's `servingModes`, and for Codex the body of its `/status` route. A 404 marks an older service (see
+[Connection settings](#connection-settings)); any other failure, or a body without a `panels` list, shows the panels
+as not answering.
 
 <a name="6-claude-code-admin-panel-optional-admin-feature"></a>
 
-### Claude Code panel
+### Claude Code panel routes
 
-The agent service for this panel is **not part of this repository**. It is an HTTPS service that runs Claude Code
-sessions (for example through the Claude Agent SDK) and implements the panel's protocol: routes at the root of the
-server, bodies as defined by the `claudeCode` schemas in `packages/contracts/src/claudeCode.ts`. The API's client for
-it is `apps/api/src/domain/claudeCode/claudeCodeBridgeService.ts`.
+The panel's routes are under `/v2/claude-code/`, with bodies as defined by the `claudeCode` schemas in
+`packages/contracts/src/claudeCode.ts`. The API's client for them is
+`apps/api/src/domain/claudeCode/claudeCodeBridgeService.ts`.
 
 | Method and path | Purpose |
 |---|---|
@@ -846,124 +1068,101 @@ it is `apps/api/src/domain/claudeCode/claudeCodeBridgeService.ts`.
 
 The stream's events follow `claudeCodeStreamEventSchema`. A turn ends with an `event: done` frame and the replay of an
 idle session with `event: stream_end`; the API reports an error to the browser when a stream closes without either.
-Send keepalive comments regularly: the API gives up on a stream after 10 minutes without data.
-
-| Variable | Default | Compose |
-|---|---|---|
-| `CLAUDE_CODE_HOST` | none (the panel is not set up) | listed |
-| `CLAUDE_CODE_PORT` | `7702` | listed |
-| `CLAUDE_CODE_SECRET` | none | listed |
-| `CLAUDE_CODE_CA_PATH` | none (public authorities only) | listed |
-| `CLAUDE_CODE_SERVERNAME` | `claude-agent` | listed |
 
 <a name="6b-kimi-coding-panel-optional-admin-feature"></a>
 
-### Kimi (K3) panel
+### Kimi (K3) panel routes
 
-The same workspace for Kimi K3. Its agent service is **not part of this repository** either: it implements the Claude
-Code panel's protocol above with Kimi K3 as the model, plus three routes for how Kimi is served, `GET /serving`,
-`POST /serving/probe` and `POST /sessions/<id>/serving`, with the modes `api` and `subscription` (the `kimiServing`
-schemas in the same contracts file).
-
-| Variable | Default | Compose |
-|---|---|---|
-| `KIMI_CODE_HOST` | none (the panel is not set up) | `.env` only |
-| `KIMI_CODE_PORT` | `7704` | `.env` only |
-| `KIMI_CODE_SECRET` | none | `.env` only |
-| `KIMI_CODE_CA_PATH` | none (public authorities only) | `.env` only |
-| `KIMI_CODE_SERVERNAME` | `kimi-agent` | `.env` only |
+The Kimi panel uses the Claude Code panel's routes under `/v2/kimi/`, where each route sees only Kimi's sessions, plus
+three routes for how Kimi is served: `GET /serving` (the serving modes, `api` and `subscription`, and which of them
+have a key), `POST /serving/probe` (one small request with a mode's key) and `POST /sessions/<id>/serving` (move a
+session to another mode). Their bodies are the `kimiServing` schemas in the same contracts file.
 
 <a name="7-codex-panel-and-codexbridge-provider-optional"></a>
 
-### Codex panel
+### Codex panel routes
 
-The Codex panel's agent service ships with this repository: `tools/codex-agent-service`, a small Node.js service (no
-npm dependencies) that runs the Codex CLI's app server and keeps the panel's sessions and a reconnectable event log.
-The panel offers two modes, switchable during a session: **Read Only** (no file writes, no network) and **YOLO** (full
-access to the machine as the service's account, with approvals off). Its workspaces are the folders sessions can start
-in. The composer's `-codex-bridge` chat models do not use this service; they run on the
-[subscription runner](#4-subscription-runner).
+The panel's routes are under `/v2/codex/`, with bodies as defined by the `codex` schemas in
+`packages/contracts/src/codex.ts`. The API's client for them is `apps/api/src/domain/codex/codexBridgeService.ts`.
 
-| Variable | Default | Compose | What it does |
-|---|---|---|---|
-| `CODEX_HOST` | none (the panel is not set up) | listed | the sidecar's host name or address, as the API container reaches it |
-| `CODEX_PORT` | `7701` | listed | the sidecar's `AGENT_PORT` |
-| `CODEX_SECRET` | none | listed | the sidecar's `AGENT_SECRET` |
-| `CODEX_CA_PATH` | none (public authorities only) | listed | the sidecar's certificate, or the CA that signed it |
-| `CODEX_SERVERNAME` | `codex-agent` | listed | the name the sidecar's certificate carries |
-| `CODEX_TURN_LIMIT` | `40` | `.env` only | how many of a session's newest turns the panel loads |
-| `CODEX_DESCENDANT_TURN_LIMIT` | `4` | `.env` only | how many newest turns it loads for each subagent thread |
+| Method and path | Purpose |
+|---|---|
+| `GET /status` | the models, workspaces, modes and warnings |
+| `GET /sessions`, `POST /sessions` | list sessions; start a turn (in a new session when the request names none) |
+| `GET /sessions/<id>?turnLimit=<n>&descendantTurnLimit=<n>` | a session with its newest turns |
+| `PATCH /sessions/<id>`, `DELETE /sessions/<id>` | rename or pin a session; delete it |
+| `GET /sessions/<id>/stream?after=<n>` | server-sent `codex_event` frames, replayed from cursor `n` |
+| `POST /sessions/<id>/steer`, `/settings`, `/interrupt`, `/compact`, `/fork`, `/review`, `/shell`, `/answer`, `/archive`, `/unarchive` | session controls |
+| `GET /sessions/<id>/export` | a Markdown export |
+| `GET /fs/search`, `GET /skills`, `GET /mcp`, `GET /doctor` | file search in a workspace, skills, MCP servers, diagnostics |
+| `POST /upload` | attachments |
 
-The two limits bound what the panel shows at once and say so in the panel when turns are left out; the export always
-contains the full history. A blank, zero or negative limit means the default.
+The stream's events follow `codexStreamEventSchema`; a client that loses the stream reconnects from the last cursor it
+received. The service also answers `POST /v2/codex/composer/messages`, which this release of the app does not call.
 
-### Running the Codex sidecar
+### Service variables
 
-On the machine that will run it, as the account it will run under:
+The service reads its own variables, not the app's `.env`; under systemd they come from the instance's `agent.env`. Its
+data folder holds a folder per engine (`claude-code`, `codex`) with the session lists and event logs, and the uploads.
 
-1. Install Node.js (the app's images use version 20) and the Codex CLI (for example `npm install -g @openai/codex`;
-   the version pinned in `apps/runner/package.json` is the one this release is built against).
-2. Sign in to Codex once as that account (`codex login`; see `codex login --help` for the sign-in methods). Codex keeps
-   the credential in that account's `~/.codex`, or in `CODEX_HOME` when that is set.
-3. Copy `tools/codex-agent-service` from this repository to the machine.
-4. Create its TLS key and certificate in its `certs` folder, under these exact names. A self-signed certificate for
-   the default server name:
-
-   ```bash
-   cd codex-agent-service
-   openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
-     -keyout certs/agent-key.pem -out certs/agent-cert.pem \
-     -subj "/CN=codex-agent" -addext "subjectAltName=DNS:codex-agent"
-   chmod 600 certs/agent-key.pem
-   ```
-
-5. Start it with its variables (below), under a service manager that restarts it: the sidecar exits on an unexpected
-   error and expects to be restarted. For example:
-
-   ```bash
-   AGENT_SECRET=<a long random value> ALLOWED_IPS=<the API's address as the sidecar sees it> node server.js
-   ```
-
-   It logs `Codex Agent Service v2 listening on https://0.0.0.0:7701` and the allowed addresses. It does not start
-   without the two certificate files.
-
-Then, on the Docker host:
-
-1. Copy the sidecar's `certs/agent-cert.pem` to `./certs/codex-panel.pem` and mount `./certs` as shown in
-   [Making a CA file readable inside the container](#making-a-ca-file-readable-inside-the-container).
-2. In `.env`, set `CODEX_HOST` to the sidecar machine's address, `CODEX_SECRET` to the same value as `AGENT_SECRET`,
-   and `CODEX_CA_PATH=certs/codex-panel.pem`. Keep `CODEX_PORT` and `CODEX_SERVERNAME` in step with `AGENT_PORT` and
-   the certificate's name if you changed them.
-3. Run `docker compose up -d` and reload the app.
-
-**Which address to allow.** The sidecar compares the connection's source address exactly (no ranges). When it runs on
-another machine than Docker, that is normally the Docker host's own address. When it runs on the Docker host itself,
-it is normally the API container's address on the Compose network, which can change when the container is recreated.
-This command shows the current one:
-
-```bash
-docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' tracyhill-rp
-```
-
-### Sidecar variables
-
-The sidecar reads its own variables; it does not read the app's `.env`. Its `ALLOWED_IPS` is unrelated to the app's
-variable of the same name. Its data (the session list and the event logs) is kept in its own `data` folder.
+Every panel:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_PORT` | `7701` | HTTPS port |
-| `AGENT_SECRET` | none | the bearer secret; until it is set every request is refused (401) |
-| `ALLOWED_IPS` | `127.0.0.1,::1,::ffff:127.0.0.1` | comma-separated source addresses allowed to connect, compared exactly after removing a `::ffff:` prefix; anything else gets 403 |
-| `CODEX_BIN` | `codex` | the Codex CLI to run |
-| `WORKSPACES_JSON` | the account's home folder plus each folder in `~/projects` | the workspaces, as JSON: `{"notes": {"name": "Notes", "cwd": "/srv/notes"}}` |
-| `UPLOAD_DIR` | `/tmp/codex-uploads` | files attached in the panel; a file a turn used is removed 2 hours later, an unused one 24 hours after upload |
-| `COMPOSER_DIR` | `/tmp/codex-composer` | working folder of the sidecar's composer endpoint, which this release of the app does not call |
-| `MAX_BODY_BYTES` | `83886080` (80 MiB) | the largest request body; one upload is also limited to 20 MB |
-| `EVENTS_RETENTION_DAYS` | `30` | the event log of a session untouched this long is cut down to a stub |
-| `EVENTS_MAX_MB` | `500` | when all event logs together exceed this, the oldest inactive ones are cut first |
+| `AGENT_SECRET` | none | the bearer secret the app sends; the service does not start without it |
+| `AGENT_PORT` | `7702` | HTTPS port |
+| `ALLOWED_IPS` | none (loopback only) | comma-separated addresses and IPv4 CIDR ranges allowed to connect besides loopback; anything else gets 403 |
+| `PANELS` | `claude-code,kimi,codex` | the panels this instance offers; an unknown name stops it at start |
+| `DATA_DIR` | `data` in the service folder | the session lists, the event logs and the uploads |
+| `CERT_DIR` | `certs` in the service folder | the folder that holds `agent-key.pem` and `agent-cert.pem` |
+| `MAX_BODY_BYTES` | `83886080` (80 MiB) | the largest JSON request body any panel accepts (a larger one gets 413, one that does not parse 400); one Codex upload is also limited to 20 MB |
+| `UPLOAD_DIR` | `uploads` in the data folder | files attached in the panels, in a folder per panel. Claude Code and Kimi remove a file when the query that sent it ends, and an unsent one 24 hours after its upload (a send naming a removed one is refused with `attachment_expired`); Codex removes one a turn used 2 hours after that use, and an unused one 24 hours after its upload |
+| `EVENTS_RETENTION_DAYS` | `30` | the event log of a session untouched this long is removed (Claude Code and Kimi) or cut down to a stub (Codex); the session itself still opens from Claude Code's or Codex's own session store |
+| `EVENTS_MAX_MB` | `750` for Claude Code and Kimi, `500` for Codex | when an engine's event logs together exceed this, its oldest inactive ones go first. The two engines keep separate logs and separate caps, and a value set here applies to each |
+
+Claude Code and Kimi (K3):
+
+| Variable | Default | What it does |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | none | Claude Code runs on this key instead of the account's sign-in |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's folder: its sign-in, its session store and the memory files |
+| `DEFAULT_CWD` | the account's home folder | where a session starts when the panel names no folder, and the root of the file browser |
+| `CONTEXT_USAGE_WAIT_MS` | `5000` | how long a turn's end waits for Claude Code's context-usage snapshot before going on without it |
+| `RETENTION_SWEEP_MS` | `21600000` (6 hours) | how often the event logs are pruned, besides at start (Codex prunes every 6 hours) |
+| `KIMI_API_KEY` | none | the Moonshot API key of the `api` serving mode; without it that mode is unavailable |
+| `KIMI_API_BASE` | `https://api.moonshot.ai/anthropic` | the `api` mode's endpoint |
+| `KIMI_API_MODEL` | `kimi-k3` | the `api` mode's model |
+| `KIMI_API_SMALL_MODEL` | `KIMI_API_MODEL` | the model for Claude Code's small background calls in the `api` mode |
+| `KIMI_API_CONTEXT` | `1048576` | the `api` mode's context window in tokens; Kimi sessions run up to it and are never compacted |
+| `KIMI_SUB_KEY` | none | the Kimi For Coding key of the `subscription` serving mode; without it that mode is unavailable |
+| `KIMI_SUB_BASE` | `https://api.kimi.com/coding` | the `subscription` mode's endpoint |
+| `KIMI_SUB_MODEL` | `k3` | the `subscription` mode's model |
+| `KIMI_SUB_SMALL_MODEL` | `KIMI_SUB_MODEL` | the model for small background calls in the `subscription` mode |
+| `KIMI_SUB_CONTEXT` | `262144` | the `subscription` mode's context window in tokens |
+| `KIMI_DEFAULT_MODE` | `api` | the serving mode used when neither the request nor the session names one; `subscription` makes it Kimi For Coding |
+| `KIMI_MAX_OUTPUT_TOKENS` | none | replaces `CLAUDE_CODE_MAX_OUTPUT_TOKENS` in Kimi sessions |
+| `KIMI_ENABLE_TODO_TOOLS` | none | Kimi sessions keep `CLAUDE_CODE_ENABLE_TODO_TOOLS` only when this is set |
+| `KIMI_STALL_MS` | `360000` (6 minutes) | a Kimi turn that produces nothing for this long is interrupted with an error, unless it waits for an answer or a plan approval |
+
+Codex:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `CODEX_BIN` | `codex` | the Codex CLI the service runs (`codex app-server`) |
+| `WORKSPACES_JSON` | the account's home folder plus each folder in `~/projects` | the folders Codex sessions can start in, as JSON: `{"notes": {"name": "Notes", "cwd": "/srv/notes"}}` |
 | `LIVE_EVENTS_MAX_MB` | `4` | how much of a running turn's events one session read or stream subscriber may carry |
 | `BOOT_COMPACT_MIN_MB` | `8` | event logs larger than this are compacted once at start |
+| `COMPOSER_DIR` | `codex/composer` in the data folder | the working folder of the service's composer route, which this release of the app does not call |
+
+The engines pass their environment on: Claude Code's own variables (for example `CLAUDE_CODE_MAX_OUTPUT_TOKENS`) reach
+the Claude Code the service runs, and the Codex CLI's (for example `CODEX_HOME`) reach Codex. A Kimi session also gets
+its serving mode's endpoint, key and models in place of any Anthropic settings.
+
+`LEGACY_PANEL`, `LEGACY_LISTENERS`, `AGENT_SECRET_<port>` and `CERT_DIR_<port>` exist only to keep an older client
+working on an older agent service's paths and ports while it moves to the new ones. `LEGACY_PANEL` names the panel that
+answers paths without a panel segment (the root for Claude Code and Kimi, `/v2/` for Codex), `LEGACY_LISTENERS` adds
+ports that each answer one panel's old paths (`<port>:<panel>`, comma-separated), and `AGENT_SECRET_<port>` and
+`CERT_DIR_<port>` give such a port its own secret and certificate. A new installation leaves them unset.
 
 ---
 
@@ -1031,10 +1230,10 @@ Password of the seeded administrator. The seed does not apply the password rules
 
 ### `MOCK_PROVIDER`
 
-With `1`, the API answers chat turns and image requests with built-in mock runtimes, the worker runs pipeline jobs on
-a mock chat runtime, and the campaign wizard uses a deterministic stand-in, for fixture tests and interface work. It
-does not isolate the server from the network: embeddings, email, the coding panels and subscription sign-ins still use
-their real services, so keep real credentials and endpoints out of a test environment.
+With `1`, the API answers chat turns with a built-in mock runtime, the worker runs pipeline jobs on a mock chat
+runtime, and the campaign wizard uses a deterministic stand-in, for fixture tests and interface work. It does not
+isolate the server from the network: embeddings, email, the coding panels and subscription sign-ins still use their
+real services, so keep real credentials and endpoints out of a test environment.
 
 - **Default:** `0`
 - **Values:** `0` or `1`

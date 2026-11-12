@@ -37,10 +37,13 @@ export function createSubscriptionRoutes(subscriptions: SubscriptionService, aud
   const auditTarget = (userId: string) => scope?.auditTarget ?? { targetType: "user", targetId: userId };
   const action = (name: string) => `${scope?.auditPrefix ?? "subscriptions."}${name}`;
 
+  // `verify=1` answers the stored statuses at once and checks the sign-ins with the runner in the background; a status
+  // reads `verifying` until its check has ended, and the client reads again, without `verify`, until then.
   router.get("/", async (req, res, next) => {
     try {
       const userId = userOf(req);
-      res.json(req.query.verify === "1" ? await subscriptions.listVerified(userId) : subscriptions.list(userId));
+      res.setHeader("cache-control", "no-store");
+      res.json(req.query.verify === "1" ? await subscriptions.listChecking(userId) : subscriptions.list(userId));
     } catch (error) { next(error); }
   });
 
@@ -48,7 +51,8 @@ export function createSubscriptionRoutes(subscriptions: SubscriptionService, aud
     try {
       const userId = userOf(req);
       const provider = providerOf(req);
-      res.json(req.query.verify === "1" ? await subscriptions.verify(userId, provider) : subscriptions.status(userId, provider));
+      res.setHeader("cache-control", "no-store");
+      res.json(req.query.verify === "1" ? await subscriptions.checkInBackground(userId, provider) : subscriptions.status(userId, provider));
     } catch (error) { next(error); }
   });
 

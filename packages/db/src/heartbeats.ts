@@ -7,8 +7,8 @@ import type { DatabaseClient } from "./client";
 type Db = DatabaseClient["db"];
 
 // Shared read/write helpers for service_heartbeats (0074).
-// The dedicated worker beats; the API health endpoint, the API liveness
-// monitor, the deploy verification, and the external loop watcher read.
+// The dedicated worker beats; the API health endpoint and the API liveness
+// monitor read, as can a check outside the app.
 export const WORKER_SERVICE = "worker";
 
 export function beatHeartbeat(db: Db, service: string, details?: unknown): void {

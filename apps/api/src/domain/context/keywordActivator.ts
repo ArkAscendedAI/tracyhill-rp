@@ -16,11 +16,11 @@ export interface KeywordActivationResult {
 // ── Keyword scoring (2026-09-02) ──
 export const KEYWORD_BASE = 800;
 /** Per distinct non-PC primary key matched anywhere in the scan window, capped.
- *  Replaces the old precision fraction (matched / total keys × 100), which ranked
- *  an entry LOWER the more keys it carried — so the synonym expansion that makes
- *  an entry findable pushed it to the bottom of the budget race. Measured on
- *  one long campaign 2026-09-02: 16–20-key character cores at 870 vs 3-key entries at
- *  947, with three cores dropped on the very turn their location came into the scene. */
+ *  A precision fraction (matched / total keys × 100) would rank
+ *  an entry LOWER the more keys it carries, so the synonym expansion that makes
+ *  an entry findable would push it to the bottom of the budget race: a character
+ *  core with twenty keys would score below a three-key entry and be dropped on
+ *  the very turn its location comes into the scene. */
 export const MATCH_BONUS_PER_KEY = 25;
 export const MATCH_BONUS_MAX = 100;
 /** Fresh-relevance signal. A key in the player's CURRENT message is the strongest
@@ -83,10 +83,11 @@ export function runKeywordActivation(
   // keyword/hybrid gate. `skipKeywordScan` keeps those three but suppresses the
   // keyword-matching phase so semantic mode doesn't gain keyword activations.
   skipKeywordScan = false,
-  // Per-entry scan-depth override: when an entry's scanDepth differs
-  // from the engine's global scanDepth, its keyword match runs against a buffer
-  // built for THAT depth (resolver supplied by the caller, which owns the
-  // message history). Entries at the global depth keep using `scanBuffer`.
+  // Per-entry scan-depth override: when an entry carries its own scanDepth
+  // (scanDepthOverride) and it differs from the engine's global scanDepth, its
+  // keyword match runs against a buffer built for THAT depth (resolver supplied
+  // by the caller, which owns the message history). Every other entry uses
+  // `scanBuffer`, the session's depth.
   globalScanDepth?: number,
   scanBufferForDepth?: (depth: number) => string,
   // Fresh-relevance buffers: the player's current message and the
@@ -104,8 +105,10 @@ export function runKeywordActivation(
   // regex compile + full-buffer scan per key. recursionExtra only grows between
   // passes, so the per-pass cache is exact.
   let passIndexes = new Map<number | "global", ScanIndex>();
+  // An entry scans its own depth only with `scanDepthOverride`; every other
+  // entry follows the session's dial, whatever depth it stores.
   const indexFor = (entry: LorebookEntry): ScanIndex => {
-    const ownDepth = scanBufferForDepth !== undefined && globalScanDepth !== undefined && entry.scanDepth !== globalScanDepth;
+    const ownDepth = entry.scanDepthOverride === true && scanBufferForDepth !== undefined && globalScanDepth !== undefined && entry.scanDepth !== globalScanDepth;
     const cacheKey = ownDepth ? entry.scanDepth : "global";
     let index = passIndexes.get(cacheKey);
     if (index === undefined) {
@@ -176,10 +179,7 @@ export function runKeywordActivation(
       // other keyword entry activated this turn. Its keys are then matched
       // against the whole window — the chat text plus the activated entries'
       // content — exactly as SillyTavern does (a port of ST's
-      // world-info.js); a unit test pins both halves. (The old
-      // check lived inside the depth>0 branch with an unsatisfiable condition,
-      // making the flag a no-op, and this comment used to claim "never from the
-      // raw chat buffer".)
+      // world-info.js).
       if (entry.delayUntilRecursion && recursionDepth === 0) continue;
       // excludeRecursion = this entry must NOT be activated BY recursion (i.e. it
       // can only fire from the raw chat buffer at depth 0). preventRecursion is a
@@ -226,9 +226,9 @@ export function runKeywordActivation(
     // 100 characters already appear in the scan text — but it is evaluated
     // against ONE concatenation per pass (grown as content is appended, exactly
     // as the per-hit rebuild saw it) and an entry is considered once: its head
-    // can only be more present on a later pass, never less. The per-hit
-    // rebuild + scan of a megabyte buffer was ~0.4 s of the remaining cost on
-    // a 386-entry campaign after the regex removal (profiled 2026-09-21).
+    // can only be more present on a later pass, never less. A per-hit
+    // rebuild + scan of a megabyte buffer costs a large campaign tenths of a
+    // second on every turn.
     if (newActivations && recursionDepth < maxRecursion) {
       let combined = scanBuffer + recursionExtra;
       for (const [, hit] of activated) {
@@ -256,15 +256,11 @@ interface MatchResult {
   totalPrimaryKeys: number;
 }
 
-/** Evaluate an entry's primary keys and secondary gate against a scan window.
- *  Accepts a pre-built ScanIndex (the hot path) or a plain string (tests, one-off callers). */
 /** A blank key (empty or whitespace only) is never evidence of relevance.
- *  The whole-word matcher reproduces the retired regex, which
- *  finds "" at almost every boundary, and the substring test finds it everywhere,
- *  so one stored blank key activated its entry on every turn and a blank
- *  secondary key decided the entry's gate by itself. The matcher skips them;
- *  scanIndex.ts keeps its oracle parity for "". Both clients drop blank keys and
- *  production held none on 2026-09-29; the write paths are closed separately. */
+ *  A whole-word match finds "" at almost every boundary, and the substring test
+ *  finds it everywhere, so one stored blank key would activate its entry on every
+ *  turn and a blank secondary key would decide the entry's gate by itself. The
+ *  matcher skips them; scanIndex.ts keeps its oracle parity for "". */
 function usableKeys(keys: readonly unknown[]): string[] {
   for (const key of keys) {
     if (typeof key !== "string" || key.trim() === "") return keys.filter((k): k is string => typeof k === "string" && k.trim() !== "");
@@ -272,6 +268,8 @@ function usableKeys(keys: readonly unknown[]): string[] {
   return keys as string[];
 }
 
+/** Evaluate an entry's primary keys and secondary gate against a scan window.
+ *  Accepts a pre-built ScanIndex (the hot path) or a plain string (tests, one-off callers). */
 export function matchesEntry(entry: LorebookEntry, buffer: string | ScanIndex, regexBudget = new RegexBudget()): MatchResult {
   const primaryKeys = usableKeys(entry.keys);
   const secondaryKeys = usableKeys(entry.keysSecondary);
@@ -343,11 +341,11 @@ function matchKey(key: string, index: ScanIndex, caseSensitive: boolean, wholeWo
   return index.includes(searchKey, caseSensitive);
 }
 
-// The retired whole-word matcher (in service 2026-09-02 → 2026-09-21).
+// The whole-word rule as a regular expression.
 // Unicode-aware: JS `\b` without the `u` flag is a boundary between
 // [A-Za-z0-9_] and anything else, so a key whose first or last character is a
-// non-ASCII letter ("José", "Élise", "Zoë") or punctuation ("Mr.") had NO
-// boundary at that edge next to a space and could never match. ScanIndex now
+// non-ASCII letter ("José", "Élise", "Zoë") or punctuation ("Mr.") has NO
+// boundary at that edge next to a space and can never match with it. ScanIndex
 // implements the identical boundary rule without a regex; this stays exported
 // as the oracle for the scan-index tests and for one-off callers.
 export function wholeWordRegex(literal: string, flags: string): RegExp {

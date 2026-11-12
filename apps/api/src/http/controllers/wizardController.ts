@@ -1,13 +1,51 @@
 import type { RequestHandler } from "express";
 
-import { approveWizardRunRequestSchema, enqueueWizardRunRequestSchema, importWizardRunRequestSchema, updateWizardTemplatesRequestSchema } from "@tracyhill-rp/contracts";
+import { approveWizardRunRequestSchema, enqueueWizardRunRequestSchema, importWizardRunRequestSchema, updateWizardDocumentRequestSchema, updateWizardTemplatesRequestSchema } from "@tracyhill-rp/contracts";
 
 import type { AuditService } from "../../domain/audit/auditService";
+import type { WizardDocumentService } from "../../domain/wizard/wizardDocumentService";
 import type { WizardService } from "../../domain/wizard/wizardService";
 import { getAuditContext } from "../auditContext";
 import { describeIssues } from "../describeIssues";
 
-export function createWizardController(wizard: WizardService, audit: AuditService) {
+export function createWizardController(wizard: WizardService, audit: AuditService, documents: WizardDocumentService | null = null) {
+  // A wizard session's campaign document: read it, or save the person's edit of its sections.
+  const getDocument: RequestHandler = (req, res, next) => {
+    try {
+      if (!documents) {
+        res.status(404).json({ error: "this server keeps no campaign document" });
+        return;
+      }
+      res.json(documents.get(req.session.userId!, String(req.params.sessionId)));
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  const updateDocument: RequestHandler = (req, res, next) => {
+    try {
+      if (!documents) {
+        res.status(404).json({ error: "this server keeps no campaign document" });
+        return;
+      }
+      const parsed = updateWizardDocumentRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: `invalid campaign document request: ${describeIssues(parsed.error)}` });
+        return;
+      }
+      const sessionId = String(req.params.sessionId);
+      const response = documents.updateSections(req.session.userId!, sessionId, parsed.data);
+      audit.record({
+        ...getAuditContext(req, res, { targetType: "wizard-document", targetId: sessionId }),
+        action: "wizard.document.updated",
+        metadata: { sections: Object.keys(parsed.data.sections) },
+      });
+      res.json(response);
+    } catch (error) {
+      next(error);
+    }
+  };
+
   const listActiveRuns: RequestHandler = (req, res, next) => {
     try {
       res.json(wizard.listActiveRuns(req.session.userId!));
@@ -37,6 +75,19 @@ export function createWizardController(wizard: WizardService, audit: AuditServic
       audit.record({
         ...getAuditContext(req, res, { targetType: "wizard-templates", targetId: req.session.userId! }),
         action: "wizard.templates.updated",
+      });
+      res.json(response);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  const resetTemplates: RequestHandler = (req, res, next) => {
+    try {
+      const response = wizard.resetTemplates(req.session.userId!);
+      audit.record({
+        ...getAuditContext(req, res, { targetType: "wizard-templates", targetId: req.session.userId! }),
+        action: "wizard.templates.reset",
       });
       res.json(response);
     } catch (error) {
@@ -176,5 +227,5 @@ export function createWizardController(wizard: WizardService, audit: AuditServic
     }
   };
 
-  return { listActiveRuns, getTemplates, updateTemplates, listRuns, enqueueRun, importRun, approveRun, retryRun, cancelRun, dismissRun };
+  return { listActiveRuns, getTemplates, updateTemplates, resetTemplates, listRuns, enqueueRun, importRun, approveRun, retryRun, cancelRun, dismissRun, getDocument, updateDocument };
 }

@@ -31,7 +31,7 @@ body {
 }
 /* Brand art. The auth shell
    carries the photographic night backdrop behind the card; the empty states and the waiting row carry the
-   line-and-glow illustrations. All files live in public/brand/ (chosen from the generated batches). */
+   line-and-glow art. All files live in public/brand/. */
 .auth-shell {
   background-color: var(--bg);
   background-image: linear-gradient(180deg, rgba(13, 17, 23, .55) 0%, rgba(13, 17, 23, .25) 45%, rgba(13, 17, 23, .7) 100%), url("/brand/login-backdrop.webp");
@@ -136,7 +136,7 @@ body {
   padding: 0.75rem;
   background: var(--accent);
   border: none;
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border-radius: 8px;
   font-weight: 600;
   font-size: 0.875rem;
@@ -774,8 +774,6 @@ textarea {
   border-color: var(--purple);
 }
 .wizard-import-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 4px 10px; font-size: 12px; color: var(--purple); }
-.sidebar-footer-panel,
-.sidebar-options-menu,
 .status-bar,
 .status-bar-content,
 .status-stat {
@@ -799,13 +797,11 @@ textarea {
 .sidebar-user-row,
 .sidebar-search-row,
 .sidebar-actions-row,
-.sidebar-explorer-head,
-.workspace-topbar {
+.sidebar-explorer-head {
   display: flex;
   align-items: center;
 }
-.sidebar-explorer-head,
-.workspace-topbar {
+.sidebar-explorer-head {
   justify-content: space-between;
 }
 .sidebar-title {
@@ -896,14 +892,6 @@ textarea {
   display: grid;
   gap: 0.2rem;
 }
-.sidebar-subhead {
-  margin: 4px 0 0;
-  padding-left: 4px;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  font-family: var(--font-mono);
-}
 .sidebar-section {
   padding: 8px;
   border-top: 1px solid var(--surface-border);
@@ -951,9 +939,6 @@ textarea {
   border-top: 1px solid var(--surface-border);
 }
 .wizard-session-card {
-  /* Replaced the flat `background: rgba(188,140,255,0.06)` with the
-     gradient from the duplicate rule (was ~line 730, later in source = winner)
-     and deleted that duplicate. */
   padding: 6px 10px;
   border-radius: 8px;
   border-left: 3px solid var(--purple);
@@ -963,56 +948,12 @@ textarea {
 .wizard-session-card .ghost-button {
   font-size: 13px;
 }
-.workspace-topbar {
-  padding: 0.2rem 0 0.1rem;
-}
-.workspace-burger,
 .sidebar-collapse-button {
   flex-shrink: 0;
-}
-.sidebar-footer-panel {
-  gap: 4px;
-  padding: 8px 16px;
-  border-top: 1px solid var(--surface-border);
-  flex-shrink: 0;
-}
-.sidebar-footer-button {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  justify-content: space-between;
-  background: none;
-  border: none;
-  color: var(--text2);
-  cursor: pointer;
-  padding: 6px 0;
-  font-size: 13px;
-  font-family: "DM Sans", sans-serif;
-  border-radius: 0;
-  transition: color 0.1s;
-}
-.sidebar-footer-button:hover {
-  color: var(--text);
-}
-.sidebar-options-button {
-  display: flex;
-  align-items: center;
-}
-.sidebar-options-menu {
-  gap: 2px;
-  padding: 2px 0 2px 0;
-  border-left: 2px solid var(--surface-border);
-  margin-left: 12px;
-}
-.sidebar-options-menu .ghost-button {
-  font-size: 13px;
-  padding: 4px 10px;
 }
 .danger-text {
   color: var(--danger-soft);
 }
-/* Removed duplicate `.wizard-session-card` background rule — the
-   gradient is now set directly on the primary rule above. */
 .wizard-status-panel {
   background: linear-gradient(180deg, rgba(35, 27, 53, 0.64), rgba(13, 17, 23, 0.92));
 }
@@ -1385,9 +1326,7 @@ textarea {
   background: linear-gradient(135deg, var(--wizard-ready-grad-a-hover), var(--wizard-ready-grad-b-hover));
   transform: translateY(-1px);
 }
-/* Dropped `.workspace-main` from this `display:grid` group — the later
-   standalone `.workspace-main { display:flex; ... }` (~line 1340) is the intended
-   winner; the grid membership was dead-on-arrival and contradictory. */
+/* `.workspace-main` is not in this group: its own `.workspace-main { display: flex; … }` rule lays it out. */
 .sidebar-section,
 .stack-tight {
   display: grid;
@@ -1510,12 +1449,13 @@ textarea {
   color: var(--red);
   background: rgba(248, 81, 73, 0.1);
 }
-.session-row-meta {
-  margin: 0;
-  padding: 0 10px 6px 32px;
-  font-size: 10px;
-  line-height: 1.2;
-  font-family: var(--font-mono);
+.session-row-when {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .workspace-main {
   display: flex;
@@ -1539,11 +1479,8 @@ textarea {
   flex: 1;
   height: 100%;
 }
-/* V1-style topbar */
+/* Topbar */
 .detail-head {
-  /* Merged the second `.detail-head` rule (was ~line 1940, only added
-     `justify-content: space-between`) into this primary rule and deleted the
-     duplicate. */
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1688,13 +1625,6 @@ textarea {
   letter-spacing: 0.04em;
   opacity: 0.8;
 }
-.inherit-hint {
-  font-size: 10px;
-  color: var(--text2);
-  opacity: 0.6;
-  font-style: italic;
-  margin-left: 4px;
-}
 /* Thread tracker popover */
 .thread-list {
   display: flex;
@@ -1730,7 +1660,7 @@ textarea {
   background: var(--surface-border);
   color: var(--text);
 }
-.thread-status-badge.thread-open { background: var(--accent); color: var(--text-on-accent); }
+.thread-status-badge.thread-open { background: var(--accent); color: var(--text-on-accent-dark); }
 .thread-status-badge.thread-active { background: var(--green, #3fb950); color: var(--text-on-green); }
 .thread-status-badge.thread-stalled { background: var(--amber, #d29922); color: var(--text-on-amber); }
 .thread-status-badge.thread-resolved,
@@ -1797,7 +1727,7 @@ textarea {
   font-size: 12px;
   line-height: 1.5;
 }
-/* V1-style ctrl bar */
+/* Ctrl bar */
 .ctrl-bar {
   display: flex;
   align-items: center;
@@ -1808,7 +1738,7 @@ textarea {
   flex-wrap: wrap;
   flex-shrink: 0;
 }
-/* V1-style ctrl group */
+/* Ctrl group */
 .ctrl-group {
   display: flex;
   align-items: center;
@@ -1844,7 +1774,7 @@ textarea {
 .ctrl-group input[inputmode="decimal"] { width: 75px; }
 .ctrl-group select:focus,
 .ctrl-group input:focus { outline: none; border-color: var(--accent); }
-/* V1-style toggle pill */
+/* Toggle pill */
 .toggle-pill {
   display: flex;
   align-items: center;
@@ -1865,7 +1795,7 @@ textarea {
   color: var(--purple);
   background: rgba(188, 140, 255, 0.08);
 }
-/* V1-style ctrl bar divider */
+/* Ctrl bar divider */
 .ctrl-divider {
   width: 1px;
   height: 24px;
@@ -1946,19 +1876,21 @@ textarea {
 .ctx-source-pill.semantic { background: rgba(188, 140, 255, 0.12); color: var(--purple); }
 .ctx-source-pill.researcher { background: rgba(63, 185, 80, 0.12); color: var(--green); }
 .ctx-source-pill.scene-present { background: rgba(247, 120, 186, 0.12); color: var(--pink); }
+/* A present character past the present-character guarantee's cap: it competed for the budget. */
+.ctx-source-pill.scene-present.competed { background: transparent; box-shadow: inset 0 0 0 1px rgba(247, 120, 186, 0.55); }
 .ctx-source-pill.sticky { background: rgba(210, 153, 34, 0.12); color: var(--amber); }
 .ctx-source-pill.constant { background: rgba(139, 148, 158, 0.12); color: var(--text2); }
 .ctx-source-pill.cold-inflate { background: rgba(56, 189, 248, 0.12); color: var(--cyan); }
 /* A disabled cold entry's keyword hit (same cold family as cold-inflate). */
 .ctx-source-pill.cold-keyword { background: rgba(56, 189, 248, 0.12); color: var(--cyan); }
-/* V1-style inline panel (replaces old) */
+/* Inline panel */
 .inline-panel {
   padding: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
 }
-/* V1-style input area */
+/* Input area */
 .input-area {
   padding: 6px 24px 12px;
   background: transparent;
@@ -2033,8 +1965,8 @@ textarea {
   background: var(--accent-hover);
 }
 .input-wrap textarea:focus { outline: none; border-color: var(--accent); }
-/* Composer action bar — utilities (📋 📎) left, actions (🖼 🎭 🌍) + Send right,
-   one equal-sized icon-button grid. Send is the accented variant. */
+/* Composer action bar: utilities on the left, actions and Send on the right, one equal-sized icon-button grid.
+   Send is the accented variant. */
 .composer-actions {
   display: flex;
   align-items: center;
@@ -2081,7 +2013,7 @@ textarea {
   box-shadow: 0 0 0 1px var(--green), 0 0 10px rgba(63, 185, 80, 0.55);
 }
 .composer-btn.is-roll-override.is-armed:hover:not(:disabled) { border-color: var(--green-bright); }
-/* V1-style toolbar buttons */
+/* Toolbar buttons */
 .tb-btn {
   background: var(--surface2);
   border: 1px solid var(--surface-border);
@@ -2096,7 +2028,7 @@ textarea {
   gap: 6px;
 }
 .tb-btn:hover { border-color: var(--accent); }
-/* V1-style file chips */
+/* File chips */
 .file-chips {
   display: flex;
   flex-wrap: wrap;
@@ -2123,8 +2055,6 @@ textarea {
   font-size: 14px; padding: 0 2px; line-height: 1;
 }
 .file-chip-x:hover { color: var(--red); }
-/* Removed duplicate `.detail-head` rule — folded its sole unique
-   declaration (`justify-content: space-between`) into the primary rule above. */
 .search-panel,
 .search-results {
   display: grid;
@@ -2370,7 +2300,7 @@ textarea {
 }
 .msg-refusal-tag {
   background: var(--danger);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   padding: 0.1rem 0.5rem;
   border-radius: 3px;
   font-size: 10.5px;
@@ -2418,7 +2348,7 @@ textarea {
   margin: 0;
   white-space: pre-wrap;
 }
-/* V1-style markdown message body */
+/* Markdown message body */
 .msg-body {
   font-size: var(--msg-font-size, 14.5px);
   line-height: 1.7;
@@ -2454,9 +2384,8 @@ textarea {
   overflow: hidden; background: var(--bg-code);
 }
 .cb-header {
-  /* Dropped duplicate `padding: 6px 12px` — the refinement rule
-     `.cb-header { padding: 4px 10px }` (later in source, ~line 4220) wins; keep
-     background/border-bottom here since the later rule doesn't set them. */
+  /* Padding comes from the "Code block wrap" `.cb-header` rule further down, which does not set the background or
+     the border. */
   display: flex; justify-content: space-between; align-items: center;
   background: rgba(255,255,255,0.04); border-bottom: 1px solid var(--surface-border);
 }
@@ -2597,23 +2526,6 @@ textarea {
   padding: 0 0.08rem;
   border-radius: 0.2rem;
 }
-.generated-image-list {
-  display: grid;
-  gap: 0.75rem;
-  margin-top: 0.85rem;
-}
-.generated-image-card {
-  margin: 0;
-  display: grid;
-  gap: 0.4rem;
-}
-.generated-image {
-  width: 100%;
-  max-width: 32rem;
-  border-radius: 1rem;
-  border: 1px solid rgba(88, 166, 255, 0.2);
-  background: var(--bg-well);
-}
 .status-bar {
   gap: 0.55rem;
   margin-top: 1rem;
@@ -2739,16 +2651,6 @@ textarea {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* Destructive-action callout (DeleteAccountDialog carries this inline today); tint derived from --danger. */
-.danger-callout {
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
-  border-radius: 12px;
-  padding: 16px;
-  color: var(--danger);
-}
-.danger-callout p { margin: 0; }
-.danger-callout p + p { margin-top: 8px; }
 .admin-users-dialog {
   width: min(44rem, 100%);
   max-height: calc(100vh - 4rem);
@@ -2848,11 +2750,6 @@ textarea {
   background: var(--surface2);
   border-color: var(--accent);
 }
-/* The content box sizes itself to the entry (AutoTextarea, 12–200 rows); the editor panel scrolls
-   as a whole and the action bar below stays pinned, so no entry needs the handle to be read or
-   edited (2026-09-24; before this the box was a flex-filled slot of whatever room
-   the other fields left, often ~100 px, and every entry scrolled inside it). */
-/* (duplicate .danger-text removed — the earlier soft-tone rule is canonical) */
 /* Dialog topbar (Campaign Manager / Lorebook headers — repurposed from the retired ClaudeCode dialog) */
 .cc-topbar {
   padding: 8px 12px;
@@ -2961,6 +2858,9 @@ textarea {
 .scene-divider { padding: 6px 16px; }
 .scene-divider-label { font-size: 10.5px; padding: 3px 10px; border: 1px solid var(--surface-border); border-radius: var(--r-pill); background: var(--surface); color: var(--text2); }
 .scene-divider-line::before, .scene-divider-line::after { opacity: .6; }
+/* A message is a row: its scene divider, then its card. */
+.message-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+.message-row-main, .message-row-divider { min-width: 0; }
 .input-area { padding: 6px 24px 10px; }
 .input-wrap { gap: 0; background: var(--surface-input); border: 1px solid var(--surface-border); border-radius: var(--r-xl); padding: 6px 8px; transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
 .input-wrap:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
@@ -2974,6 +2874,9 @@ textarea {
 .composer-btn.is-send:disabled { opacity: .35; }
 .composer-btn.is-send.is-stop { background: var(--surface2); border-color: var(--surface-border); color: var(--text); }
 .composer-btn.is-roll-override.is-armed { background: rgba(63, 185, 80, .18); border-color: var(--green); color: var(--green-bright); }
+/* Perspective switching: the character played, beside the scene actions. Wider than the icon buttons so the name shows. */
+.composer-btn.is-perspective { width: auto; padding: 0 10px; gap: 6px; }
+.composer-perspective-name { font-size: 12px; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-chips { margin-bottom: 6px; }
 .status-bar { margin-top: 0; padding: 6px 24px 8px; border-top: 1px solid var(--surface-border); background: var(--bg-deep); gap: 6px; }
 .status-bar-toggle { font-size: var(--fs-2xs); letter-spacing: .04em; text-transform: uppercase; color: var(--text2); gap: 6px; }
@@ -3029,8 +2932,6 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
 }
 .drives-want-row > .drives-pressure, .drives-want-row > .drives-onhold, .drives-want-row > .ghost-button, .drives-want-row > select, .drives-want-row > .muted,
 .drives-conceal > .ghost-button, .drives-conceal > .drives-disp-target { margin-top: 3px; }
-/* The goal row's status select must not take the text field's width: the select sizes to its longest
-   option and the field gets the rest (the first cut let the select's width:100% inherit win). */
 /* ── Lorebook editor legibility (2026-09-24, against walls of text spread too wide). Three
    tricks: a capped measure (the eye loses the return sweep past ~100 characters), a reading face
    (the transcript's sans at 14.5px / 1.7 instead of 12px mono), and on wide panels a second column
@@ -3042,11 +2943,6 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
    a modal with margins instead of a strip of text on a dark field. */
 .dialog-card.lorebook-dialog { width: min(100%, 1560px); }
 .dialog-card.campaign-dialog { width: min(100%, 1400px); }
-@media (min-width: 1200px) {
-  /* Two columns from a laptop up: the name and content column takes the measure (and shrinks first when
-     the panel is tight), the metadata column sits right beside it and absorbs what is left up to 460 px,
-     so nothing floats at the far edge and no strip of space sits beside the text. */
-}
 /* ── Context Engine settings dialog (2026-09-24; features/chat/EngineSettingsDialog.tsx) ─────────
    Five pages in a left nav, one row per dial: plain-words label + visible one-line explanation on
    the left, the control on the right; switches for booleans. Same dials as the old popover. The
@@ -3080,6 +2976,9 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
 .eng-requires { color: var(--accent); display: inline-flex; align-items: center; gap: 4px; }
 /* An admin-only dial seen by anyone else: the value shows, the control is disabled. */
 .eng-locked { color: var(--amber); display: inline-flex; align-items: center; gap: 4px; }
+/* A saved value above what the session's model takes in a turn, or a row another switch keeps from running. */
+.eng-over { color: var(--amber); display: inline-flex; align-items: center; gap: 4px; }
+.eng-save-error { margin: 0; padding: 8px 16px; color: var(--danger); display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--surface-border); }
 .eng-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .eng-label { font-size: var(--fs-sm); color: var(--text); }
 .eng-hint { font-size: var(--fs-2xs); color: var(--text2); line-height: 1.4; }
@@ -3262,29 +3161,13 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
   display: flex;
   flex-direction: column;
 }
-/* ─── Session rail (left) ──────────────────────────────────────────── */
-/* The ONE ccp-pulse — @keyframes names are global and last-declared wins for every consumer
-   (.ccp-live-dot, .ccp-tool-dot.is-running, .ccp-spinner-glyph). A second opacity-only copy in the
-   CLI-parity block used to silently replace this scale pulse. */
+/* The one ccp-pulse: @keyframes names are global and the last one declared wins for every consumer
+   (.ccp-live-dot, .ccp-tool-dot.is-running, .ccp-spinner-glyph), so no other sheet declares this name. */
 @keyframes ccp-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.75); } }
-/* ─── Main column ──────────────────────────────────────────────────── */
-/* Legacy Claude header/banner/timeline/user-bubble rules were purged
-   2026-06-17 and replaced by the CLI-parity block later in this file. */
-/* Thinking block */
 /* Tool chip */
 .ccp-tool-dot.is-running { background: var(--amber, #d29922); animation: ccp-pulse 1.2s ease-in-out infinite; }
-/* Removed dead `.ccp-tool-dot.is-error` — ToolChip status is only running/done/pending (ToolChip.tsx:128), never "error". */
 /* Terminal expansion for Bash */
 @keyframes ccp-blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
-/* Diff */
-/* Lossless tool output: preview + expand-all, never truncated */
-/* Thinking expand/collapse via grid-rows (no max-height hacks) */
-/* ─── Composer ─────────────────────────────────────────────────────── */
-/* Slash + at popups */
-/* Removed dead `.ccp-slash-badge` (no JSX emits the class). */
-/* ─── Command palette (Cmd+K) ──────────────────────────────────────── */
-/* Was `outline: none` with no replacement — give the palette input a
-   visible focus indicator via its existing bottom border. */
 /* ─── Syntax highlighting tokens ───────────────────────────────────── */
 .tok-comment { color: var(--muted); font-style: italic; }
 .tok-string, .tok-value-string { color: var(--code-string); }
@@ -3341,20 +3224,6 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
   font-size: var(--fs-md);
   background: var(--bg-deep);
 }
-/* Narrow-viewport tweaks */
-/* ═══════════════════════════════════════════════════════════════════
-   ClaudeCode — mode + question + plan approval + revert + modals
-   ═══════════════════════════════════════════════════════════════════ */
-/* (legacy header mode-pill + mode-transition-banner rules purged 2026-06-17 —
-   mode now lives in the status footer as .ccp-status-mode.) */
-/* Question card */
-/* Plan approval card */
-/* Revert button on Edit/Write tool chips */
-/* Modals (Doctor + Memory) */
-/* Doctor grid */
-/* Memory modal layout */
-/* Removed dead `.ccp-composer-controls select.ccp-mode-live` (no JSX emits `ccp-mode-live`;
-   the composer mode UI is the binary `.ccp-mode-opt` toggle) and its now-orphaned `@keyframes ccp-mode-flash`. */
 /* ═══════════════════════════════════════════════════════════════════
    Pipeline activity bar (v2 — split active/reviewable + drawer)
    ═══════════════════════════════════════════════════════════════════ */
@@ -3514,7 +3383,6 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
   background: var(--surface);
 }
 .pipeline-drawer-actions button { font-size: 12px; }
-/* Drawer "View context" trigger (PipelineReviewDrawer). Delete with that button when the artifacts modal goes. */
 /* Pipeline Queue Pill */
 .pq-pill-wrap { position: relative; display: inline-block; }
 .pq-pill {
@@ -3652,9 +3520,6 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
   border-color: color-mix(in srgb, var(--warning, #d29922) 60%, transparent);
   color: var(--warning, #d29922);
 }
-/* (legacy .ccp-error-banner purged 2026-06-17 — stream errors now render inline
-   as .ccp-notice-error in the transcript, never as a sticky banner.) */
-/* Lorebook info banner (import success used to render in the error style) */
 /* Pipeline action errors (approve/cancel/retry/abandon used to fail silently). A refused cancel is one line with
    its own dismiss control; with nothing live the bar shrinks to that line. */
 .pipeline-bar-error {
@@ -3671,39 +3536,6 @@ select { appearance: none; -webkit-appearance: none; padding-right: 28px; backgr
 .pipeline-bar.is-refusal-only { padding: 0; }
 .pipeline-bar.is-refusal-only .pipeline-bar-error { border-top: none; }
 .pipeline-drawer-body .pipeline-bar-error { border-top: none; padding-inline: 0; }
-/* ─── ClaudeCode panel v2 ──────────────────────────────────────────── */
-/* (legacy .ccp-task-panel "task strip" purged 2026-06-17 — todos render as the
-   in-place .ccp-todos checklist and subagents nest under their Task block.) */
-/* Subagent nested timeline */
-/* Compaction marker */
-/* Answered-question record */
-/* Plan approval body + revise row */
-/* (legacy .ccp-context-* meter/popover purged 2026-06-17 — context now shows as
-   "% ctx left" in the status footer.) */
-/* Binary mode toggle + shell checkbox (composer) */
-/* Prompt suggestion chips */
-/* Slash menu group label */
-/* Model fallback notice (Fable → Opus downstep) */
-/* ═══════════════════════════════════════════════════════════════════════════
-   CLI-parity rewrite: the shell (topbar · single transcript · spinner ·
-   inline notices · status footer · welcome · shortcuts). Later rules win over
-   the legacy .ccp-* block above on equal specificity. Legacy leaf styles
-   (.ccp-tool-*, .ccp-thinking*, .ccp-plan-*, .ccp-question-*, .ccp-markdown…)
-   are still in use by the reused renderers (kept — verified live 2026-09-02).
-   ═══════════════════════════════════════════════════════════════════════════ */
-/* ── Top bar ── */
-/* ── Transcript (single CLI scrollback) ── */
-/* user turn: `> input`, left-aligned, subtly inset */
-/* assistant blocks: `●` gutter + body; `⎿` connector lives inside ToolChip */
-/* inline notices (NEVER sticky banners) */
-/* Background-task strip above the composer (Transcript.tsx; rows also carry .ccp-notice .ccp-notice-system). */
-/* working spinner */
-/* transient flash → centered floating pill (overrides legacy full-width bar) */
-/* ── Status footer ── */
-/* ── Welcome / intro ── */
-/* ── Shortcuts overlay ── */
-/* ── In-place todo checklist ── */
-/* ── "Show earlier" (transcript windowing) ── */
 /* ══ Living World — character drives ══ */
 button.small { font-size: 11.5px; padding: 3px 8px; }
 /* ── Cast chip + spotlight ── */
@@ -3734,8 +3566,6 @@ button.small { font-size: 11.5px; padding: 3px 8px; }
   .audit-findings-chip.glow { animation: none; box-shadow: 0 0 6px 1px rgba(210, 153, 34, 0.45); }
 }
 .lorebook-facet-pill.active { border-color: var(--purple, #bc8cff); color: var(--purple, #bc8cff); }
-/* Entry revision history (LorebookHistory) + the editor/history tab row (LorebookPanel). Mirrors the
-   inline styles those components still carry, so they can move out without a visual change. */
 /* Dramatist — admin-only Behind-the-Curtain telemetry */
 .dramatist-log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 18px; }
 .dramatist-empty { flex: 1; display: grid; place-items: center; color: var(--muted); }

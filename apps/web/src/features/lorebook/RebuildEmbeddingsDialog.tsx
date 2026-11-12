@@ -10,6 +10,8 @@ type Props = {
   modelLabel: string;
   status: LorebookEmbeddingStatus | undefined;
   pending: boolean;
+  /** How far the rebuild under way is: the entries it has embedded of those it embeds. */
+  progress?: { done: number; total: number } | null;
   onClose: () => void;
   onRebuild: (staleOnly: boolean) => void;
 };
@@ -20,7 +22,7 @@ type Props = {
  * rebuild on one click, re-embedding every entry however few had changed. The panel mounts
  * this only while it is open, so every opening starts on the default.
  */
-export function RebuildEmbeddingsDialog({ campaignName, modelLabel, status, pending, onClose, onRebuild }: Props) {
+export function RebuildEmbeddingsDialog({ campaignName, modelLabel, status, pending, progress = null, onClose, onRebuild }: Props) {
   const [staleOnly, setStaleOnly] = useState(true);
   return (
     <Dialog
@@ -59,6 +61,7 @@ export function RebuildEmbeddingsDialog({ campaignName, modelLabel, status, pend
           </span>
         </label>
       </div>
+      {pending && progress && progress.total > 0 ? <p className="muted small-copy" role="status">Embedding {progress.done} of {progress.total} entries.</p> : null}
       {pending ? <p className="muted small-copy">The rebuild keeps running if you close this; the result appears at the top of the lorebook panel.</p> : null}
     </Dialog>
   );

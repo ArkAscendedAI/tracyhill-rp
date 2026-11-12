@@ -8,9 +8,8 @@ import { createDatabaseClient, migrateDatabase } from "@tracyhill-rp/db";
 import { createLogger } from "@tracyhill-rp/logging";
 import {
   createMockChatRuntime,
-  createMockImageGenerationRuntime,
   type ChatRuntime,
-  type ImageGenerationRuntime,
+  type CodingPanelKey,
 } from "@tracyhill-rp/provider-runtime";
 
 import { AuthService } from "../domain/auth/authService";
@@ -30,10 +29,15 @@ import { ProviderKeyService } from "../domain/providerKeys/providerKeyService";
 import { ProviderConnectionRepository } from "../domain/subscriptions/providerConnectionRepository";
 import { RunnerClient } from "../domain/subscriptions/runnerClient";
 import { SubscriptionService } from "../domain/subscriptions/subscriptionService";
-import { createChatRuntimeForUser, createImageRuntimeForUser } from "../domain/providerKeys/providerKeyRuntime";
+import {
+  createChatRuntimeForUser,
+} from "../domain/providerKeys/providerKeyRuntime";
 import { PromptTemplateRepository } from "../domain/promptTemplates/promptTemplateRepository";
 import { PromptTemplateService } from "../domain/promptTemplates/promptTemplateService";
 import { WizardRunRepository } from "../domain/wizard/wizardRunRepository";
+import { WizardDocumentRepository } from "../domain/wizard/wizardDocumentRepository";
+import { WizardDocumentService } from "../domain/wizard/wizardDocumentService";
+import { createWizardLookupClient } from "../domain/wizard/wizardLookups";
 import { WizardService } from "../domain/wizard/wizardService";
 import { WizardTemplateRepository } from "../domain/wizard/wizardTemplateRepository";
 import { ChatService } from "../domain/chat/chatService";
@@ -44,11 +48,10 @@ import { MessageAttachmentRepository } from "../domain/chat/messageAttachmentRep
 import { MessageContextSnapshotRepository } from "../domain/chat/messageContextSnapshotRepository";
 import { MessageRepository } from "../domain/chat/messageRepository";
 import { PendingAssistantMessageRepository } from "../domain/chat/pendingAssistantMessageRepository";
-import { GeneratedImageRepository } from "../domain/images/generatedImageRepository";
-import { ImageService } from "../domain/images/imageService";
-import { ImageStore } from "../domain/images/imageStore";
+import { ApiJobRepository } from "../domain/jobs/apiJobRepository";
+import { ApiJobs } from "../domain/jobs/apiJobs";
 import { SettingsService } from "../domain/settings/settingsService";
-import { defaultChatModelFor, startingModelOverrides, type StartingModels } from "../domain/providerKeys/defaultModels";
+import { defaultChatModelFor, wizardChatModelFor, startingModelOverrides, type StartingModels } from "../domain/providerKeys/defaultModels";
 import { SERVER_SUBSCRIPTION_HOME, ServerConnectionRepository } from "../domain/subscriptions/serverConnectionRepository";
 import { withSharedKeys } from "../domain/settings/sharedKeys";
 import { TwoFactorService } from "../domain/auth/twoFactorService";
@@ -59,6 +62,8 @@ import { loadEnv } from "../config/env";
 import { initEncryptionKey } from "../lib/crypto";
 import { ClaudeCodeBridgeService, type ClaudeCodeBridge } from "../domain/claudeCode/claudeCodeBridgeService";
 import { CodexBridgeService, type CodexBridge } from "../domain/codex/codexBridgeService";
+import { CodingAgentClient } from "../domain/codingAgent/codingAgentClient";
+import { codingPanelsReadiness } from "../domain/codingAgent/panelReadiness";
 import { ContextEngine } from "../domain/context/contextEngine";
 import { RetrievalScoringPool } from "../domain/context/retrievalScoringPool";
 import { EmbeddingService, buildEmbeddingProviders } from "../domain/context/embeddingService";
@@ -83,7 +88,7 @@ import { createAuthRoutes } from "../http/routes/authRoutes";
 import { createAccountRoutes } from "../http/routes/accountRoutes";
 import { createCampaignRoutes } from "../http/routes/campaignRoutes";
 import { createChatRoutes } from "../http/routes/chatRoutes";
-import { createContextRoutes } from "../http/routes/contextRoutes";
+import { createContextRoutes, embeddingDeadlineMs } from "../http/routes/contextRoutes";
 import { createCharacterAttireRoutes } from "../http/routes/characterAttireRoutes";
 import { createDrivesRoutes } from "../http/routes/drivesRoutes";
 import { createWorldRoutes } from "../http/routes/worldRoutes";
@@ -93,7 +98,7 @@ import { createLorebookRoutes } from "../http/routes/lorebookRoutes";
 import { createModelCatalogRoutes } from "../http/routes/modelCatalogRoutes";
 import { createClaudeCodeRoutes } from "../http/routes/claudeCodeRoutes";
 import { createCodexRoutes } from "../http/routes/codexRoutes";
-import { createImageRoutes } from "../http/routes/imageRoutes";
+import { createJobRoutes } from "../http/routes/jobRoutes";
 import { createPipelineRoutes } from "../http/routes/pipelineRoutes";
 import { createProviderKeyRoutes } from "../http/routes/providerKeyRoutes";
 import { createSubscriptionRoutes } from "../http/routes/subscriptionRoutes";
@@ -109,13 +114,20 @@ import { createSystemEventRoutes } from "../http/routes/systemEventRoutes";
 import { initSystemEvents, sweepSystemEvents, recordSystemEvent } from "../domain/system/systemEvents";
 import { checkPipelineLiveness, getWorkerStatus } from "../domain/system/livenessMonitor";
 import { checkCatalogInvariants } from "@tracyhill-rp/model-catalog";
-import { createSessionMiddleware } from "../services/sessionCookie";
+import { createSessionMiddleware, isValidTimeZone } from "../services/sessionCookie";
 import { AuthEmailService } from "../services/authEmail";
 import { PipelineQueueService } from "../domain/pipeline/pipelineQueueService";
 import { PipelineWorker } from "../../../worker/src/pipeline/pipelineWorker";
 import { WizardWorker } from "../../../worker/src/wizard/wizardWorker";
 
-export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRuntime?: ImageGenerationRuntime | null; pipelineRuntime?: ChatRuntime | null; wizardRuntime?: ChatRuntime | null; claudeCodeBridge?: ClaudeCodeBridge | null; kimiCodeBridge?: ClaudeCodeBridge | null; codexBridge?: CodexBridge | null }) {
+export function createApp(options?: {
+  chatRuntime?: ChatRuntime | null;
+  pipelineRuntime?: ChatRuntime | null;
+  wizardRuntime?: ChatRuntime | null;
+  claudeCodeBridge?: ClaudeCodeBridge | null;
+  kimiCodeBridge?: ClaudeCodeBridge | null;
+  codexBridge?: CodexBridge | null;
+}) {
   const env = loadEnv();
   initEncryptionKey(env.sessionSecret);
   const logger = createLogger("tracyhill-rp-v2-api");
@@ -165,6 +177,7 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   const promptTemplates = new PromptTemplateRepository(db);
   const wizardTemplates = new WizardTemplateRepository(db);
   const wizardRuns = new WizardRunRepository(db);
+  const wizardDocumentRepo = new WizardDocumentRepository(db);
   const messages = new MessageRepository(db);
   const attachments = new MessageAttachmentRepository(db);
   // Per-reply context snapshots: the chat turn writes
@@ -174,28 +187,46 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   const characterAttire = new CharacterAttireRepository(db);
   const characterDrives = new CharacterDrivesRepository(db);
   // Adversarial World state (phases 3-6). Gated on worldStance internally, so
-  // constructing it is free at the shipped default.
+  // constructing it is free below stance 2.
   const adversarialWorld = new AdversarialWorldRepository(db);
   const scheduledBeats = new ScheduledBeatRepository(db);
-  const generatedImages = new GeneratedImageRepository(db);
-  const imageStore = new ImageStore(env.imageDir);
+  // The API's jobs (a scene's resolution, an embedding rebuild): each answers its start at once and runs on in this
+  // process. Jobs a stopped process left running are marked failed now, and rows of jobs that ended more than a day
+  // ago go at boot and every hour. Shutdown stops the running ones (index.ts).
+  const apiJobs = new ApiJobs(new ApiJobRepository(db), { logger });
+  apiJobs.recover();
+  const sweepJobs = () => { try { apiJobs.sweep(); } catch (err) { logger.warn({ err }, "api job sweep failed (non-fatal)"); } };
+  sweepJobs();
+  every(60 * 60 * 1000, sweepJobs);
   // The server settings (Admin: Server settings): read through this service, and a value the
   // environment sets wins and shows locked. The coding panels' readiness is read lazily: the bridges come later.
   let codingPanelsReady = () => ({ claudeCode: false, codex: false, kimi: false });
-  const settings = new SettingsService(db, {
+  // TZ must be an IANA zone name (Europe/Berlin). A POSIX rule or a glibc form (CET-1CEST, :America/New_York) cannot
+  // be loaded here and would stop the server at boot, so it is set aside for UTC with a warning.
+  const envTimeZone = process.env.TZ?.trim() ?? "";
+  const defaultTimeZone = envTimeZone && isValidTimeZone(envTimeZone) ? envTimeZone : "UTC";
+  if (envTimeZone && defaultTimeZone !== envTimeZone) {
+    const message = `TZ "${envTimeZone.slice(0, 64)}" is not an IANA time zone name (such as Europe/Berlin); the daily sign-out falls back to UTC`;
+    logger.warn({ source: "settings" }, message);
+    recordSystemEvent({ userId: "__system__", source: "auth", severity: "warn", message });
+  }
+  const settingsEnvironment = {
     sendgridApiKey: env.sendgridApiKey,
     emailFrom: env.emailFrom,
     emailFromName: env.emailFromName,
     exposeAuthCodes: env.exposeAuthCodes,
     trustProxy: process.env.TRUST_PROXY?.trim() ?? "",
     allowedIps: env.allowedIps,
-    defaultTimeZone: process.env.TZ?.trim() || "UTC",
+    defaultTimeZone,
     codingPanels: () => codingPanelsReady(),
     providerKeys: {
       anthropic: env.anthropicApiKey, deepseek: env.deepseekApiKey, fireworks: env.fireworksApiKey, gmicloud: env.gmicloudApiKey,
       google: env.googleApiKey, moonshot: env.moonshotApiKey, openai: env.openaiApiKey, xai: env.xaiApiKey, xiaomi: env.xiaomiApiKey, zai: env.zaiApiKey,
     },
-  });
+  };
+  const settings = new SettingsService(db, settingsEnvironment);
+  // The campaign wizard's document, and its web lookups through the server's web search key.
+  const wizardDocuments = new WizardDocumentService(sessions, wizardDocumentRepo, createWizardLookupClient(() => settings.webSearchKey()));
   settings.initialize();
   const authEmail = new AuthEmailService({
     exposeAuthCodes: env.exposeAuthCodes,
@@ -229,7 +260,14 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   // the pre-write row so worker rewrites are auditable + revertible.
   const lorebookRevisions = new LorebookRevisionRepository(db);
   const lorebookRepo = new LorebookRepository(db, lorebookRevisions);
-  const campaignService = new CampaignService(users, campaigns, campaignVersions, folders, lorebookRepo, sessions);
+  const campaignService = new CampaignService(
+    users,
+    campaigns,
+    campaignVersions,
+    folders,
+    lorebookRepo,
+    sessions,
+  );
   // Account deletion (self-service AND admin) runs the campaign SERVICE delete
   // per owned campaign inside the account transaction, so the account path
   // inherits every campaign-scoped cascade instead of re-listing tables.
@@ -240,11 +278,28 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   let subscriptionServiceRef: SubscriptionService;
   const twoFactor = new TwoFactorService(db);
   const invites = new InviteService(db);
-  const auth = new AuthService(users, generatedImages, imageStore, authEmail, deleteUserCampaigns, (userId) => subscriptionServiceRef.disconnectAll(userId), {
-    registrationOpen: () => settings.accounts().registration === "open",
-    termsRequired: () => settings.accounts().termsRequired,
-  }, { settings: () => settings.twoFactor(), service: twoFactor });
-  const admin = new AdminService(users, preferences, sessions, messages, providerKeys, generatedImages, imageStore, env.dbFile, env.imageDir, sessionMiddleware.store, deleteUserCampaigns, (userId) => subscriptionServiceRef.disconnectAll(userId));
+  const auth = new AuthService(
+    users,
+    authEmail,
+    deleteUserCampaigns,
+    (userId) => subscriptionServiceRef.disconnectAll(userId),
+    {
+      registrationOpen: () => settings.accounts().registration === "open",
+      termsRequired: () => settings.accounts().termsRequired,
+    },
+    { settings: () => settings.twoFactor(), service: twoFactor },
+  );
+  const admin = new AdminService(
+    users,
+    preferences,
+    sessions,
+    messages,
+    providerKeys,
+    env.dbFile,
+    sessionMiddleware.store,
+    deleteUserCampaigns,
+    (userId) => subscriptionServiceRef.disconnectAll(userId),
+  );
   const lorebookEmbeddingRepo = new LorebookEmbeddingRepository(db);
   // Embedding-coverage watchdog: every 6h, surface campaigns whose lorebook has a
   // significant missing/stale-vector gap so the drift class becomes observable
@@ -257,7 +312,7 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   const lorebookService = new LorebookService(users, lorebookRepo, embeddingService, lorebookEmbeddingRepo, campaigns, lorebookRevisions, sessions);
   const providerKeyService = new ProviderKeyService(users, providerKeys, customEndpoints, providerConnections, runtimeDefaults, env.customEndpointAllowHosts);
   const runnerClient = new RunnerClient({ runnerUrl: env.runnerUrl, runnerSecret: env.runnerSecret });
-  const subscriptionService = new SubscriptionService(users, providerConnections, runnerClient);
+  const subscriptionService = new SubscriptionService(users, providerConnections, runnerClient, undefined, undefined, providerConnections);
   subscriptionServiceRef = subscriptionService;
   // The Claude and ChatGPT sign-ins of accounts deleted while the runner could not be reached: removed shortly after
   // start and every six hours (a no-op without a runner; never under NODE_ENV=test, like the runner probe below).
@@ -280,15 +335,17 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   );
   const getChatRuntimeForUser = (userId: string) => options?.chatRuntime
     ?? (env.mockProvider ? createMockChatRuntime() : createChatRuntimeForUser(providerKeys, customEndpoints, providerConnections, userId, runtimeDefaults));
-  const getImageRuntimeForUser = (userId: string) => options?.imageRuntime
-    ?? (env.mockProvider ? createMockImageGenerationRuntime() : createImageRuntimeForUser(providerKeys, userId, runtimeDefaults));
-  // What a session with nothing to inherit starts on, for one account (defaultModels.ts): the providers it can reach now
-  // (its own key or sign-in, a server-wide one, or the environment's) decide between Claude Opus 4.6 and a fallback.
-  const startingModels: StartingModels = (userId, requestedModelId) => {
+  // What a session with nothing to inherit starts on, for one account (defaultModels.ts): the account's own model for new
+  // sessions, then the providers it can reach now (its own key or sign-in, a server-wide one, or the environment's)
+  // decide between Claude Opus 4.6 and a fallback.
+  const startingModels: StartingModels = (userId, requestedModelId, purpose) => {
     const { providers, customEndpoints: endpoints } = providerKeyService.listKeys(userId);
     const usable = new Set(Object.entries(providers).filter(([, status]) => status.configured).map(([provider]) => provider));
     const customModelIds = buildCustomChatModels(endpoints).map((model) => model.id);
-    const modelId = requestedModelId?.trim() || defaultChatModelFor(usable, customModelIds);
+    const accountModelId = users.findById(userId)?.defaultModelId ?? null;
+    const modelId = requestedModelId?.trim()
+      || (purpose === "wizard" ? wizardChatModelFor(usable, accountModelId) : null)
+      || defaultChatModelFor(usable, customModelIds, accountModelId);
     return { modelId, overrides: startingModelOverrides(usable, modelId, { localEmbeddings: Boolean(env.localEmbeddingUrl) }) };
   };
   const workspace = new WorkspaceService(
@@ -300,8 +357,6 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
     messages,
     attachments,
     pendingAssistantMessages,
-    generatedImages,
-    imageStore,
     customEndpoints,
     embeddingService,
     lorebookRepo,
@@ -317,22 +372,41 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   const promptTemplateService = new PromptTemplateService(users, promptTemplates);
   const wizardRuntime = options?.wizardRuntime ?? (env.mockProvider ? null : undefined);
   const inlineWizardWorker = env.inlineWorkers ? new WizardWorker(env.dbFile, { runtime: wizardRuntime, runtimeDefaults }) : null;
-  const wizard = new WizardService(users, campaigns, sessions, preferences, folders, messages, attachments, pendingAssistantMessages, generatedImages, imageStore, wizardTemplates, wizardRuns, customEndpoints, inlineWizardWorker, lorebookRepo, characterAttire, embeddingService, characterDrives, adversarialWorld, () => settings.sessionDefaultOverrides(), startingModels);
+  const wizard = new WizardService(
+    users,
+    campaigns,
+    sessions,
+    preferences,
+    messages,
+    attachments,
+    pendingAssistantMessages,
+    wizardTemplates,
+    wizardRuns,
+    customEndpoints,
+    inlineWizardWorker,
+    lorebookRepo,
+    characterAttire,
+    embeddingService,
+    characterDrives,
+    adversarialWorld,
+    () => settings.sessionDefaultOverrides(),
+    startingModels,
+    wizardDocumentRepo,
+  );
   // Per-turn retrieval scoring runs on a worker thread (CONTEXT_SCORING_WORKER=0 keeps it inline).
   const retrievalScoring = new RetrievalScoringPool({ enabled: env.contextScoringWorker });
   const contextEngine = new ContextEngine(lorebookRepo, lorebookEmbeddingRepo, embeddingService, getChatRuntimeForUser, retrievalScoring);
   // The API fills the pipeline queue in BOTH worker topologies — auto-enqueue
-  // (evaluateAndEnqueue) runs on turn completion in this process regardless of
-  // who executes the runs. Only the kick shortcut is inline-only; the dedicated
+  // (evaluateAndEnqueue) runs in this process when the next fresh user message
+  // settles a reply (chatService's settle phase), regardless of who executes the
+  // runs. Only the kick shortcut is inline-only; the dedicated
   // worker container discovers queued runs by polling (PIPELINE_POLL_MS).
-  // Gating the queue itself on inlinePipelineWorker silently killed ALL
-  // auto-pipeline work under INLINE_WORKERS=0, masked for a month by an older
-  // deployment setup that forced inline mode.
+  // Gating the queue itself on inlinePipelineWorker would silently stop ALL
+  // auto-pipeline work under INLINE_WORKERS=0.
   const pipelineQueue = new PipelineQueueService(db, pipelineRuns, inlinePipelineWorker ? () => inlinePipelineWorker.kick() : () => {});
   // Boot attestation: state the
-  // effective topology once, loudly, where operators already look. The
-  // month-long masking of the split-topology bugs happened precisely because
-  // nothing ever recorded what mode was actually running.
+  // effective topology once, loudly, where operators already look, so the
+  // mode that is actually running is on record.
   recordSystemEvent({
     userId: "__system__", source: "pipeline", severity: "info",
     message: `boot: api online — topology=${env.inlineWorkers ? "inline-workers" : "split-worker"}, pipeline queue active${env.inlineWorkers ? "" : " (dedicated worker drains by poll)"}`,
@@ -358,41 +432,82 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   // run fresh; a dead process's rows are requeued by recoverOrphanedRunningJobs at
   // the next boot) and was removed.
   if (inlineWizardWorker) setTimeout(() => inlineWizardWorker.kick(), 5000).unref?.();
-  const worldService = new WorldService(users, campaigns, sessions, messages, pipelineRuns, characterDrives, scheduledBeats, lorebookRepo, contextEngine, embeddingService, inlinePipelineWorker ? () => inlinePipelineWorker.kick() : null, adversarialWorld);
+  // A reviewed tick's new entries are embedded in a job of their own, so its apply answers once the canon commits.
+  const embedApplied = (input: { userId: string; campaignId: string; runId: string; entries: Array<{ id: string; userId: string; content: string }>; modelId: string }) => {
+    const embed = (signal?: AbortSignal, onProgress?: (done: number, total: number) => void) => embeddingService.indexEntries(input.entries, input.modelId, { signal, onProgress });
+    try {
+      apiJobs.start({
+        userId: input.userId, kind: "world-embed", target: { campaignId: input.campaignId, runId: input.runId }, stage: "Embedding the new entries",
+        deadlineMs: embeddingDeadlineMs(input.entries.length),
+        run: async ({ signal, progress }) => ({ indexed: await embed(signal, progress), total: input.entries.length }),
+      });
+    } catch (err) {
+      // Past the jobs' limits, or while shutting down: embedded without a job (a failure records its own event, and
+      // stale vectors backfill).
+      logger.warn({ err, runId: input.runId }, "world apply's embedding runs without a job");
+      void embed().catch(() => {});
+    }
+  };
+  const worldService = new WorldService(users, campaigns, sessions, messages, pipelineRuns, characterDrives, scheduledBeats, lorebookRepo, contextEngine, embeddingService, inlinePipelineWorker ? () => inlinePipelineWorker.kick() : null, adversarialWorld, embedApplied);
   const campaignAuditService = new CampaignAuditService(users, campaigns, sessions, pipelineRuns, contextEngine, customEndpoints, inlinePipelineWorker ? () => inlinePipelineWorker.kick() : null, messages, new AuditFindingRepository(db), lorebookRepo);
-  const chat = new ChatService(users, sessions, campaigns, messages, attachments, pendingAssistantMessages, generatedImages, imageStore, wizardTemplates, customEndpoints, getChatRuntimeForUser, contextEngine, pipelineRuns, pipelineQueue, characterAttire, characterDrives, scheduledBeats, adversarialWorld, contextSnapshots);
-  const images = new ImageService(users, sessions, messages, generatedImages, getImageRuntimeForUser, imageStore, chat);
+  const chat = new ChatService(
+    users,
+    sessions,
+    campaigns,
+    messages,
+    attachments,
+    pendingAssistantMessages,
+    wizardTemplates,
+    customEndpoints,
+    getChatRuntimeForUser,
+    contextEngine,
+    pipelineRuns,
+    pipelineQueue,
+    characterAttire,
+    characterDrives,
+    scheduledBeats,
+    adversarialWorld,
+    contextSnapshots,
+    wizardDocuments,
+  );
   const requireAdmin = createRequireAdmin(users);
-  const claudeCodeBridge = options?.claudeCodeBridge ?? new ClaudeCodeBridgeService({
-    host: env.claudeCodeHost,
-    port: env.claudeCodePort,
-    secret: env.claudeCodeSecret,
-    caPath: env.claudeCodeCaPath || undefined,
-    servername: env.claudeCodeServername,
-  });
-  const codexBridge = options?.codexBridge ?? new CodexBridgeService({
-    host: env.codexAgentHost,
-    port: env.codexAgentPort,
-    secret: env.codexAgentSecret,
-    caPath: env.codexAgentCaPath || undefined,
-    servername: env.codexAgentServername,
-  });
-  // Kimi coding panel — a second ClaudeCode-harness bridge pointed at the
-  // external Kimi agent service (default port 7704), which serves Kimi K3 via the Claude Code CLI.
-  const kimiCodeBridge = options?.kimiCodeBridge ?? new ClaudeCodeBridgeService({
-    host: env.kimiCodeHost,
-    port: env.kimiCodePort,
-    secret: env.kimiCodeSecret,
-    caPath: env.kimiCodeCaPath || undefined,
-    servername: env.kimiCodeServername,
-    exportFilePrefix: "kimi-code",
-  });
+  // The coding panels reach the coding-agent service through one client per connection: the panels on the shared
+  // CODING_AGENT_* connection share one client, so its service route is read once for all of them.
+  const agentClients = new Map<string, CodingAgentClient>();
+  const agentClientFor = (panel: CodingPanelKey) => {
+    const connection = env.codingAgents[panel];
+    const key = connection.source === "shared" ? "shared" : panel;
+    let client = agentClients.get(key);
+    if (!client) {
+      client = new CodingAgentClient({
+        host: connection.host,
+        port: connection.port,
+        secret: connection.secret,
+        caPath: connection.caPath || undefined,
+        servername: connection.servername,
+        source: connection.source,
+      });
+      agentClients.set(key, client);
+    }
+    return client;
+  };
+  const claudeCodeClient = agentClientFor("claudeCode");
+  const codexClient = agentClientFor("codex");
+  const kimiClient = agentClientFor("kimi");
+  const claudeCodeBridge = options?.claudeCodeBridge ?? new ClaudeCodeBridgeService({ client: claudeCodeClient, panel: "claude-code" });
+  const codexBridge = options?.codexBridge ?? new CodexBridgeService({ client: codexClient, turnLimit: env.codexTurnLimit, descendantTurnLimit: env.codexDescendantTurnLimit });
+  const kimiCodeBridge = options?.kimiCodeBridge ?? new ClaudeCodeBridgeService({ client: kimiClient, panel: "kimi" });
   codingPanelsReady = () => ({ claudeCode: claudeCodeBridge.isConfigured(), codex: codexBridge.isConfigured(), kimi: kimiCodeBridge.isConfigured() });
-  // The coding panels are optional and never set up automatically: an unset panel is an
-  // info event at boot, not an alert, and the web greys it out (GET /api/coding-panels). The -codex-bridge chat models
-  // do not depend on CODEX_*: they run on the subscription runner since 2026-09-25.
-  if (!codexBridge.isConfigured()) {
-    recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "info", message: "The Codex panel is not set up: it needs CODEX_HOST and CODEX_SECRET. It is optional, and the coding menu shows it greyed out." });
+  const readCodingPanels = () => codingPanelsReadiness({ claudeCode: claudeCodeClient, codex: codexClient, kimi: kimiClient });
+  // The coding panels are optional and never set up automatically: an unset panel is an info event at boot, not an
+  // alert, and the coding menu shows it greyed out (GET /api/coding-panels). The -codex-bridge chat models do not
+  // depend on the panels: they run on the subscription runner.
+  const unsetPanels = ([["Claude Code", claudeCodeBridge], ["Codex", codexBridge], ["Kimi", kimiCodeBridge]] as const)
+    .filter(([, bridge]) => !bridge.isConfigured())
+    .map(([label]) => label);
+  if (unsetPanels.length) {
+    const named = unsetPanels.length === 1 ? `The ${unsetPanels[0]} panel is` : `The ${unsetPanels.slice(0, -1).join(", ")} and ${unsetPanels.at(-1)} panels are`;
+    recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "info", message: `${named} not set up: the coding panels need the coding-agent service's CODING_AGENT_HOST and CODING_AGENT_SECRET, or a panel's own CLAUDE_CODE_*, KIMI_CODE_* or CODEX_* settings. They are optional, and the coding menu shows them greyed out.` });
   }
   if (!runnerClient.configured) {
     recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "warn", message: "Subscription runner is not configured (RUNNER_URL and RUNNER_SECRET, or SESSION_SECRET) — Claude and ChatGPT subscription sign-ins and their models will be unavailable" });
@@ -409,23 +524,15 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
       });
     }, 15_000).unref();
   }
-  if (!kimiCodeBridge.isConfigured()) {
-    recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "info", message: "The Kimi (K3) panel is not set up: it needs KIMI_CODE_HOST and KIMI_CODE_SECRET. It is optional, and the coding menu shows it greyed out." });
+  // isConfigured() ignores the CA: with the CA path unset or unreadable every TLS handshake to the self-signed service
+  // fails at request time, so it is a warning at boot, once per connection.
+  const clientPanels = new Map<CodingAgentClient, string[]>();
+  for (const [label, client] of [["Claude Code", claudeCodeClient], ["Codex", codexClient], ["Kimi", kimiClient]] as const) {
+    clientPanels.set(client, [...(clientPanels.get(client) ?? []), label]);
   }
-  if (!claudeCodeBridge.isConfigured()) {
-    recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "info", message: "The Claude Code panel is not set up: it needs CLAUDE_CODE_HOST and CLAUDE_CODE_SECRET. It is optional, and the coding menu shows it greyed out." });
-  }
-  // isConfigured() ignores the CA: with *_CA_PATH unset or unreadable every
-  // TLS handshake to the self-signed agents fails at request time with no
-  // boot signal. configWarning() is
-  // optional on the interfaces so test mocks need not implement it.
-  for (const [label, bridge] of [
-    ["ClaudeCode panel bridge", claudeCodeBridge],
-    ["CodexBridge", codexBridge],
-    ["Kimi coding bridge", kimiCodeBridge],
-  ] as const) {
-    const warning = bridge.configWarning?.();
-    if (warning) recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "warn", message: `${label}: ${warning}` });
+  for (const [client, labels] of clientPanels) {
+    const warning = client.configWarning();
+    if (warning) recordSystemEvent({ userId: "__system__", source: "pipeline", severity: "warn", message: `Coding-agent connection for ${labels.join(", ")}: ${warning}` });
   }
 
   const app = express();
@@ -474,8 +581,8 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   app.use("/api/setup", createSetupRoutes(setup, audit));
   app.use("/api/account", createAccountRoutes(auth, audit, users, sessionMiddleware.store));
   app.use("/api/campaigns", createCampaignRoutes(campaignService, users));
-  app.use("/api/chat", createChatRoutes(chat, users, { contextSnapshots, sessions }));
-  app.use("/api/context", createContextRoutes({ contextEngine, embeddingService, lorebook: lorebookRepo, users, sessions, campaigns, messages }));
+  app.use("/api/chat", createChatRoutes(chat, users, { contextSnapshots, sessions, jobs: apiJobs }));
+  app.use("/api/context", createContextRoutes({ contextEngine, embeddingService, lorebook: lorebookRepo, users, sessions, campaigns, messages, customEndpoints, jobs: apiJobs }));
   app.use("/api/lorebook", createLorebookRoutes(lorebookService, users));
   // Current-turn resolver for manual attire/drive edits: the campaign's newest
   // live session's max ACTIVE sort_order + 1 —
@@ -490,16 +597,16 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   app.use("/api/drives", createDrivesRoutes(characterDrives, campaigns, users, resolveCurrentTurn));
   app.use("/api/world", createWorldRoutes(worldService, users));
   app.use("/api/claude-code", createClaudeCodeRoutes(claudeCodeBridge, audit, requireAdmin, users));
-  app.use("/api/kimi-code", createClaudeCodeRoutes(kimiCodeBridge, audit, requireAdmin, users, { serving: true }));
+  app.use("/api/kimi-code", createClaudeCodeRoutes(kimiCodeBridge, audit, requireAdmin, users, { panel: "kimi" }));
   app.use("/api/codex", createCodexRoutes(codexBridge, audit, requireAdmin, users));
-  app.use("/api/coding-panels", createCodingPanelRoutes({ claudeCode: claudeCodeBridge, codex: codexBridge, kimi: kimiCodeBridge }, requireAdmin, users));
-  app.use("/api/images", createImageRoutes(images, users));
+  app.use("/api/coding-panels", createCodingPanelRoutes(readCodingPanels, requireAdmin, users));
+  app.use("/api/jobs", createJobRoutes(apiJobs, users));
   app.use("/api/models", createModelCatalogRoutes(users));
   app.use("/api/pipeline", createPipelineRoutes(pipeline, audit, users, pipelineRuns, campaignAuditService));
   app.use("/api/provider-keys", createProviderKeyRoutes(providerKeyService, audit, users));
   app.use("/api/providers/subscriptions", createSubscriptionRoutes(subscriptionService, audit, users));
   app.use("/api/prompt-templates", createPromptTemplateRoutes(promptTemplateService, users));
-  app.use("/api/wizard", createWizardRoutes(wizard, audit, users));
+  app.use("/api/wizard", createWizardRoutes(wizard, audit, users, wizardDocuments));
   app.use("/api/workspace", createWorkspaceRoutes(workspace, users));
   app.use("/api/system-events", createSystemEventRoutes(users));
   // Unknown /api/* paths answer in the JSON {error} shape every client parses,
@@ -517,5 +624,16 @@ export function createApp(options?: { chatRuntime?: ChatRuntime | null; imageRun
   // sessionStore is exposed so index.ts can close its handle + prune timer on
   // SIGTERM and tests can release it.
   const stopBackgroundTimers = () => { for (const t of backgroundTimers.splice(0)) clearInterval(t); };
-  return { app, env, logger, pipelineQueue, sessionStore: sessionMiddleware.store, stopBackgroundTimers, retrievalScoring, setup, settings };
+  return {
+    app,
+    env,
+    logger,
+    pipelineQueue,
+    sessionStore: sessionMiddleware.store,
+    stopBackgroundTimers,
+    retrievalScoring,
+    setup,
+    settings,
+    apiJobs,
+  };
 }

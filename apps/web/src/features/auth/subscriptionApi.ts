@@ -14,9 +14,9 @@ import { apiFetch } from "../../shared/api/client";
 // sees connection state and account identity, never a token.
 const BASE = "/api/providers/subscriptions";
 
-// The dialog opens with `verify`, so a sign-in the runner already holds (one
-// that finished after the app's wait ran out, or a restored credential volume)
-// shows as connected instead of stale state; the stored rows answer otherwise.
+// The cards open with one `verify` read: the server answers the stored rows at once and checks each sign-in with the
+// runner in the background (`verifying` until the check ends), so a sign-in the runner already holds (one that finished
+// elsewhere, or a restored credential volume) shows as connected once it is checked. Plain reads answer the stored rows.
 export function getSubscriptions(options?: { verify?: boolean }) {
   const suffix = options?.verify ? "?verify=1" : "";
   return apiFetch<SubscriptionsResponse>(`${BASE}${suffix}`, { method: "GET" });
@@ -44,9 +44,8 @@ export function logoutSubscription(provider: SubscriptionProvider) {
   return apiFetch<SubscriptionStatus>(`${BASE}/${provider}/logout`, { method: "POST" });
 }
 
-// `verify` asks the server to re-check the connection with the runner instead of
-// answering from its stored row. The device-code poll uses it so a login that
-// completed on the provider's page is seen on the next tick.
+// `verify` asks the server to check the connection with the runner. The device-code poll uses it so a login that
+// completed on the provider's page is seen on a later tick.
 export function getSubscriptionStatus(provider: SubscriptionProvider, options?: { verify?: boolean }) {
   const suffix = options?.verify ? "?verify=1" : "";
   return apiFetch<SubscriptionStatus>(`${BASE}/${provider}/status${suffix}`, { method: "GET" });

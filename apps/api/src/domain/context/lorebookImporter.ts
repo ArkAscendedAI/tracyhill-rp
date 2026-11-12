@@ -36,6 +36,8 @@ export interface STEntry {
   delayUntilRecursion?: boolean | number;
   probability?: number;
   scanDepth?: number | null;
+  // Native extra of this app's own export: whether the entry scans its own depth.
+  scanDepthOverride?: boolean;
   sticky?: number | null;
   cooldown?: number | null;
   delay?: number | null;
@@ -291,6 +293,9 @@ export function mapStEntryToRow(entry: STEntry, ctx: RowMapContext): Parameters<
     keysSecondary: JSON.stringify(keysSecondary),
     selectiveLogic: SELECTIVE_LOGIC_MAP[integer("selectiveLogic", entry.selectiveLogic, 0, 0, 3)]!,
     scanDepth: integer("scanDepth", entry.scanDepth ?? ctx.defaultScanDepth, 4, 0, 100),
+    // Our own export says so; a SillyTavern entry scans its own depth when it carries one (null there means the
+    // book's global, which is the session dial here).
+    scanDepthOverride: (typeof entry.scanDepthOverride === "boolean" ? entry.scanDepthOverride : entry.scanDepth != null) ? 1 : 0,
     position: POSITION_MAP[integer("position", entry.position, 0, 0, 5)]!,
     insertionOrder: integer("order", entry.order ?? entry.displayIndex, 100, 0, 10_000),
     // `useProbability: false`: SillyTavern ignores the probability and the

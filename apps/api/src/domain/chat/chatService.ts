@@ -1,8 +1,8 @@
-import type { ChatMessage, ChatSendRequest, ChatUsage, ChatStreamEvent, SceneOutlineResponse, SessionDetailResponse, SessionExportResponse, SessionExportJsonResponse, ContextPreviewEntry, ContextAssemblyDebug, DriveSheet } from "@tracyhill-rp/contracts";
-import { buildMessageContextSnapshot, STALE_WANT_PRESSURE, TRUNCATE_UNCONFIRMED_LIMIT } from "@tracyhill-rp/contracts";
+import type { ChatMessage, ChatSendRequest, ChatUsage, ChatStreamEvent, SceneOutlineResponse, SessionDetailResponse, SessionExportResponse, SessionExportJsonResponse, ContextPreviewEntry, ContextAssemblyDebug, ContextSettings, DriveSheet } from "@tracyhill-rp/contracts";
+import { buildMessageContextSnapshot, CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS, contextSettingsSchema, parseWizardReply, STALE_WANT_PRESSURE, TRUNCATE_UNCONFIRMED_LIMIT, wizardVisiblePrefix, type ParsedWizardReply } from "@tracyhill-rp/contracts";
 import { characterNameKey } from "./characterNames";
 import type { ChatPromptAttachment, ChatRuntime } from "@tracyhill-rp/provider-runtime";
-import { estimateCacheSavingsUsd, estimateHelperOverheadUsd, estimateUsageCostUsd, getChatModel, getConfiguredDefaultModelId, openaiFastModeFor, type HelperOverheadUsage } from "@tracyhill-rp/model-catalog";
+import { estimateCacheSavingsUsd, estimateHelperOverheadUsd, estimateUsageCostUsd, getChatModel, getConfiguredDefaultModelId, getPricingModel, openaiFastModeFor, type HelperOverheadUsage } from "@tracyhill-rp/model-catalog";
 import { createLogger } from "@tracyhill-rp/logging";
 
 const chatLogger = createLogger("chat-service");
@@ -14,9 +14,12 @@ import type { PipelineRunRepository } from "../pipeline/pipelineRunRepository";
 import { HttpError } from "../../lib/httpError";
 import { createId } from "../../lib/ids";
 import { recordSystemEvent } from "../system/systemEvents";
+import { extractInlineThinking } from "./inlineThinking";
+import { OPENING_SCENE_LEAD, OPENING_SCENE_ROLE, isNarrationRole } from "./openingScene";
 import { parseSceneBlock, serializeSceneData, serializeSceneForContext, computeNotPresent, updateCharacterRoster, buildSceneTrackingInstruction, buildKnowledgeEnforcementInstruction, checkStreamingBuffer, deserializeSceneData, extractFirmwareCharacterNames, stripSpotlightMarkers, type SceneState, normalizePresentNames } from "./sceneParser";
 import { runSceneValidator, type SceneValidatorTurn } from "./sceneValidator";
 import { runPresenceNormalizer } from "./presenceNormalizer";
+import { isTransportPlaceholder } from "./transportPlaceholder";
 import type { AttireRollbackChange, CharacterAttireRepository } from "./characterAttireRepository";
 import type { CharacterDrivesRepository } from "./characterDrivesRepository";
 import type { ScheduledBeatRepository } from "../world/scheduledBeatRepository";
@@ -36,10 +39,9 @@ import {
 import { renderDueBeatsDirective } from "../world/dueBeatRenderer";
 import { latestSceneDate as latestInWorldSceneDate } from "../world/worldClock";
 import { CampaignRepository } from "../campaigns/campaignRepository";
-import { GeneratedImageRepository } from "../images/generatedImageRepository";
-import { ImageStore } from "../images/imageStore";
 import { CustomEndpointRepository } from "../providerKeys/customEndpointRepository";
 import { resolveChatModelConfig } from "../providerKeys/chatModelConfig";
+import type { WizardDocumentService } from "../wizard/wizardDocumentService";
 import { buildWizardSessionPrompt } from "../wizard/wizardSession";
 import { WizardTemplateRepository } from "../wizard/wizardTemplateRepository";
 import { SessionRepository } from "../workspace/sessionRepository";
@@ -48,12 +50,15 @@ import { MessageAttachmentRepository } from "./messageAttachmentRepository";
 import { MessageRepository } from "./messageRepository";
 import { PendingAssistantMessageRepository } from "./pendingAssistantMessageRepository";
 import type { MessageContextSnapshotRepository } from "./messageContextSnapshotRepository";
+import { canonicalKnowerNames, matchingKnower } from "../context/knowers";
 import { estimateTokens } from "../context/lorebookTokenEstimator";
 import { retrievalRuns } from "../context/retrievalMode";
 import { stripOocBlocks } from "../context/stripOoc";
 import { antagonistRunsForPlan, contestRunsForPlan, orderTurnBlocks, turnBlockAllowed } from "./turnBlocks";
 
 const MAX_CONCURRENT_STREAMS_PER_USER = 10;
+/** What a client sends with a cut or an edit-and-regenerate (truncateChatMessagesRequestSchema). */
+export type TruncateGuard = { expectNextMessageId?: string; expectLastMessageId?: string; confirmDeleteCount?: number };
 /** The 409 a guarded truncate answers when the named row is not the first one after the cut; the clients show it. */
 export const TRUNCATE_CHAT_CHANGED = "The chat has changed since it was loaded. Reload it and try again.";
 export function truncateConfirmRequired(count: number): string {
@@ -93,8 +98,6 @@ export class ChatService {
     private readonly messages: MessageRepository,
     private readonly attachments: MessageAttachmentRepository,
     private readonly pending: PendingAssistantMessageRepository,
-    private readonly generatedImages: GeneratedImageRepository,
-    private readonly imageStore: ImageStore,
     private readonly wizardTemplates: WizardTemplateRepository,
     private readonly customEndpoints: CustomEndpointRepository,
     private readonly runtimeForUser: (userId: string) => ChatRuntime | null,
@@ -104,12 +107,14 @@ export class ChatService {
     private readonly attireRepo: CharacterAttireRepository | null = null,
     private readonly drivesRepo: CharacterDrivesRepository | null = null,
     private readonly beatsRepo: ScheduledBeatRepository | null = null,
-    // Adversarial World (phases 3-6). Every method is stance-gated internally, so
-    // holding the reference costs nothing at the shipped default.
+    // Adversarial World. Every method is stance-gated internally, so
+    // holding the reference costs nothing below stance 2.
     private readonly adversarialWorld: AdversarialWorldRepository | null = null,
     // Per-reply context snapshots: the turn's response.context,
     // stored against the reply it produced so the Preview survives a reload.
     private readonly contextSnapshots: MessageContextSnapshotRepository | null = null,
+    // The campaign wizard's document: a wizard session's prompt shows it, and a kept wizard reply's changes go into it.
+    private readonly wizardDocuments: WizardDocumentService | null = null,
   ) {}
 
   getSessionDetail(userId: string, sessionId: string, opts: { before?: number; after?: number; limit?: number; includeAll?: boolean } = {}): SessionDetailResponse {
@@ -122,7 +127,7 @@ export class ChatService {
     const session = this.requireSession(userId, sessionId);
     const campaign = session.campaignId ? this.campaigns.findById(userId, session.campaignId) : null;
     // Transcript windowing: default to the most-recent window instead
-    // of materializing the full 4,700+-message transcript on every load. Fetch
+    // of materializing a transcript of thousands of messages on every load. Fetch
     // limit+1 so hasOlder is exact without a second COUNT query. includeAll is
     // the internal full-transcript path (export). after-mode (scene jump) windows
     // FORWARD from a cursor and fills pagination in both directions.
@@ -148,10 +153,9 @@ export class ChatService {
       hasNewer = opts.before != null && windowRows.length > 0;
     }
     const windowIds = windowRows.map((m) => m.id);
-    // Attachments/images/variant counts scoped to the window — attachment content
+    // Attachments and variant counts scoped to the window — attachment content
     // (base64 images!) is the heaviest per-row payload after message content.
     const attachments = this.attachments.listForMessageIds(userId, sessionId, windowIds);
-    const generatedImages = this.generatedImages.listForMessageIds(userId, sessionId, windowIds);
     // Variant counts: ordered sibling-id lists per group, so each active message
     // can carry its ‹ n/m › chrome + the sibling ids for switching with no fetch.
     const windowGroupIds = [...new Set(windowRows.map((m) => m.variantGroupId).filter((g): g is string => g != null))];
@@ -160,9 +164,9 @@ export class ChatService {
     // session keeps at most its newest 50).
     const snapshotIds = this.contextSnapshots ? new Set(this.contextSnapshots.listMessageIdsForSession(userId, sessionId)) : null;
     const rollingDiffOverhead = this.pipelineRuns
-      ? this.pipelineRuns.listCompletedRollingDiffsForSession(userId, sessionId)
-          .map(r => { try { const d = JSON.parse(r.detailsJson ?? "{}"); return d.usage ? { source: "rolling_diff", ...d.usage } : null; } catch { return null; } })
-          .filter((u): u is { source: string; modelId: string; inputTokens: number; outputTokens: number } => u != null)
+      ? this.pipelineRuns.listRollingDiffUsageForSession(userId, sessionId)
+          .map(r => { try { const d = JSON.parse(r.detailsJson ?? "{}"); return d.usage ? { source: "rolling_diff", ...d.usage, at: r.completedAt ?? r.requestedAt } : null; } catch { return null; } })
+          .filter((u): u is { source: string; modelId: string; inputTokens: number; outputTokens: number; at: string } => u != null)
       : [];
     return {
       session: {
@@ -246,14 +250,6 @@ export class ChatService {
           content: attachment.content,
           createdAt: attachment.createdAt,
         })),
-        generatedImages: generatedImages.filter((image) => image.messageId === message.id).map((image) => ({
-          id: image.id,
-          messageId: image.messageId,
-          prompt: image.prompt,
-          mimeType: image.mimeType,
-          url: `/api/images/${image.id}`,
-          createdAt: image.createdAt,
-        })),
         ...(snapshotIds ? { hasContextSnapshot: snapshotIds.has(message.id) } : {}),
       })),
       rollingDiffOverhead,
@@ -294,6 +290,7 @@ export class ChatService {
     // each call's prompt size), the rule the web applies; this loop used to multiply base rates
     // and skip the tier.
     const overheadEntries: HelperOverheadUsage[] = [];
+    let unpricedTurnCount = 0;
     for (const row of usageRows) {
       totals.inputTokens += row.inputTokens ?? 0;
       totals.outputTokens += row.outputTokens ?? 0;
@@ -304,17 +301,27 @@ export class ChatService {
       // Single-source cost math: the write charge is
       // keyed on captured cacheWriteTokens, not the session TTL (OpenAI sessions
       // force cacheTtl "off" while the runtime still bills 1.25× writes).
-      const rowModel = row.modelId ? getChatModel(row.modelId) : null;
-      const cost = estimateUsageCostUsd(rowModel, row, { cacheTtl, fastMode: row.fastMode });
+      // Each reply and its helper calls are priced at the rates in force when the reply was saved.
+      // A retired model is priced at the rates it had (the catalog's retired-pricing list).
+      const rowModel = row.modelId ? getPricingModel(row.modelId) : null;
+      if (row.modelId && !rowModel && !isCustomModelId(row.modelId) && ((row.inputTokens ?? 0) > 0 || (row.outputTokens ?? 0) > 0)) unpricedTurnCount += 1;
+      const cost = estimateUsageCostUsd(rowModel, row, { cacheTtl, fastMode: row.fastMode, at: row.createdAt });
       if (cost != null) messageCost = (messageCost ?? 0) + cost;
-      const savings = estimateCacheSavingsUsd(rowModel, row, row.fastMode);
+      const savings = estimateCacheSavingsUsd(rowModel, row, row.fastMode, row.createdAt);
       if (savings != null) cacheSavings = (cacheSavings ?? 0) + savings;
-      if (row.overheadJson) overheadEntries.push(...safeParseJson<HelperOverheadUsage[]>(row.overheadJson, []));
+      if (row.overheadJson) overheadEntries.push(...safeParseJson<HelperOverheadUsage[]>(row.overheadJson, []).map((entry) => ({ ...entry, at: row.createdAt })));
     }
+    const unpricedHelperCallCount = [
+      ...overheadEntries,
+      ...rollingDiffOverhead,
+    ]
+      .filter((entry) => entry.modelId && !getPricingModel(entry.modelId) && !isCustomModelId(entry.modelId) && (entry.inputTokens > 0 || entry.outputTokens > 0)).length;
     return {
       activeMessageCount: contentAgg.activeMessageCount,
       ...totals,
       messageCost,
+      unpricedTurnCount,
+      unpricedHelperCallCount,
       overheadCost: estimateHelperOverheadUsd(overheadEntries),
       rollingDiffOverheadCost: estimateHelperOverheadUsd(rollingDiffOverhead),
       cacheSavings,
@@ -328,15 +335,15 @@ export class ChatService {
   /**
    * Scene/date outline: every ACTIVE scene-bearing message's
    * location + in-world date/time, in transcript order. Reads only the
-   * scene_data column — no message bodies — so it stays cheap on 4,700+
-   * message sessions. Malformed scene_data rows are skipped.
+   * scene_data column — no message bodies — so it stays cheap on sessions of
+   * thousands of messages. Malformed scene_data rows are skipped.
    */
   getSceneOutline(userId: string, sessionId: string): SceneOutlineResponse {
     this.requireUser(userId);
     this.requireSession(userId, sessionId);
     // Collapse consecutive same-scene messages into scene BREAKS. The scene
-    // persists across many turns (Mara: 2,945 scene messages but only ~470 real
-    // scene changes), and the model decorates the same place with micro-movement
+    // persists across many turns (a long session holds several scene messages
+    // for each real scene change), and the model decorates the same place with micro-movement
     // qualifiers ("Harbor Cemetery" → "Harbor Cemetery, path toward gate"),
     // so runs are keyed on the normalized BASE location (text before the first
     // comma/dash qualifier). Each outline entry is the FIRST message of its run,
@@ -454,9 +461,8 @@ export class ChatService {
       lastMessageAt: session.lastMessageAt ?? message.createdAt,
     });
     // An edited reply is the canon; the attire its OLD text produced is not
-    // (2026-09-26: an alarm the user edited out stayed in one
-    // character's row and the composer staged the boarding it described), and
-    // since 2026-09-29 neither is the presence its old text declared: the
+    // (left in a character's row, it has the composer stage what the user
+    // edited out), and neither is the presence its old text declared: the
     // re-audit of an edited newest reply applies the presence of the new text.
     if (contentChanged && message.role === "assistant" && session.campaignId) {
       this.withdrawAttireForEditedReply(userId, sessionId, session.campaignId, message);
@@ -472,11 +478,8 @@ export class ChatService {
     // session sync commit TOGETHER: a delete that committed while the
     // promote did not (process crash, SQLITE_BUSY under the worker's write
     // lock) left the slot with zero active siblings, the state the
-    // promote exists to prevent. Image FILES go after the commit, so a rolled-
-    // back delete keeps them.
-    const images = this.generatedImages.listForMessageIds(userId, sessionId, [messageId]);
+    // promote exists to prevent.
     this.messages.transact(() => {
-      this.generatedImages.deleteForMessageIds(userId, sessionId, [messageId]);
       this.attachments.deleteForMessageIds(userId, sessionId, [messageId]);
       this.messages.deleteMessage(userId, sessionId, messageId);
       // Deleting the ACTIVE sibling of a variant group used to leave the group
@@ -492,7 +495,6 @@ export class ChatService {
       }
       this.syncSessionAfterMutation(userId, sessionId, `${message.role} message ${messageId.slice(0, 8)} (turn ${message.sortOrder}) deleted`, [messageId]);
     });
-    for (const image of images) this.imageStore.delete(image.id, image.mimeType);
     return this.getSessionDetail(userId, sessionId);
   }
 
@@ -500,32 +502,12 @@ export class ChatService {
     userId: string,
     sessionId: string,
     messageId: string,
-    guard: { expectNextMessageId?: string; expectLastMessageId?: string; confirmDeleteCount?: number } = {},
+    guard: TruncateGuard = {},
   ) {
     this.requireUser(userId);
     this.requireSession(userId, sessionId);
     const message = this.requireMessage(userId, sessionId, messageId);
-    const trailing = this.messages.listAfterSortOrder(userId, sessionId, message.sortOrder);
-    // The trailing read includes inactive variant siblings, which share their slot; the client sees the active rows.
-    const visible = trailing.filter((entry) => entry.variantActive);
-    // A client replacing the row after the cut names it, and the cut goes ahead only when
-    // that row is the first visible one there. A transcript that held an unloaded gap cut after the row before the gap,
-    // and every row the client never saw went with it.
-    if (guard.expectNextMessageId !== undefined && visible[0]?.id !== guard.expectNextMessageId) {
-      throw new HttpError(409, TRUNCATE_CHAT_CHANGED);
-    }
-    // That check covers one row. A tab open since two days earlier resent the first message it had
-    // loaded, a path that names no next row, and the cut took the 199 newer messages it had never seen. The client now
-    // names the last message it has, and a cut of more than two messages needs that and the person's confirmed count;
-    // a caller naming neither (an older page, an older app) is refused, so it reloads instead of cutting.
-    const lastVisibleId = visible.length > 0 ? visible[visible.length - 1]!.id : message.id;
-    if (guard.expectLastMessageId !== undefined && guard.expectLastMessageId !== lastVisibleId) {
-      throw new HttpError(409, TRUNCATE_CHAT_CHANGED);
-    }
-    if (visible.length > TRUNCATE_UNCONFIRMED_LIMIT) {
-      if (guard.expectLastMessageId === undefined) throw new HttpError(409, TRUNCATE_CHAT_CHANGED);
-      if (guard.confirmDeleteCount !== visible.length) throw new HttpError(428, truncateConfirmRequired(visible.length));
-    }
+    const trailing = this.guardedTrailing(userId, sessionId, message, guard);
     const trailingIds = trailing.map((entry) => entry.id);
     if (trailing.length) {
       // The counters give back what the removed messages added, read before they are deleted, in the
@@ -540,14 +522,41 @@ export class ChatService {
     return this.getSessionDetail(userId, sessionId);
   }
 
+  /** The rows a cut after `message` removes, every variant sibling included. It refuses, before anything changes, a
+   *  client whose view of the transcript is stale (409) and a cut of more than TRUNCATE_UNCONFIRMED_LIMIT visible rows
+   *  without the person's confirmed count (428). A cut and an edit-and-regenerate both go through it. */
+  private guardedTrailing(userId: string, sessionId: string, message: { id: string; sortOrder: number }, guard: TruncateGuard) {
+    const trailing = this.messages.listAfterSortOrder(userId, sessionId, message.sortOrder);
+    // The trailing read includes inactive variant siblings, which share their slot; the client sees the active rows.
+    const visible = trailing.filter((entry) => entry.variantActive);
+    // A client replacing the row after the cut names it, and the cut goes ahead only when
+    // that row is the first visible one there. A transcript that held an unloaded gap cut after the row before the gap,
+    // and every row the client never saw went with it.
+    if (guard.expectNextMessageId !== undefined && visible[0]?.id !== guard.expectNextMessageId) {
+      throw new HttpError(409, TRUNCATE_CHAT_CHANGED);
+    }
+    // That check covers one row. A page loaded long before can resend the first message it holds, a path that
+    // names no next row, and the cut would take every newer message that page has never seen. So the client
+    // names the last message it has, and a cut of more than two messages needs that and the person's confirmed count;
+    // a caller naming neither (an older page, an older app) is refused, so it reloads instead of cutting.
+    const lastVisibleId = visible.length > 0 ? visible[visible.length - 1]!.id : message.id;
+    if (guard.expectLastMessageId !== undefined && guard.expectLastMessageId !== lastVisibleId) {
+      throw new HttpError(409, TRUNCATE_CHAT_CHANGED);
+    }
+    if (visible.length > TRUNCATE_UNCONFIRMED_LIMIT) {
+      if (guard.expectLastMessageId === undefined) throw new HttpError(409, TRUNCATE_CHAT_CHANGED);
+      if (guard.confirmDeleteCount !== visible.length) throw new HttpError(428, truncateConfirmRequired(visible.length));
+    }
+    return trailing;
+  }
+
   /** A truncation takes back what the removed messages added to the pipeline
-   *  counters: the characters of the settled replies among them
-   *  (2026-09-29). A reply is counted once the next user turn settles it, so
+   *  counters: the characters of the settled replies among them. A reply is
+   *  counted once the next user turn settles it, so
    *  removing the newest, unsettled reply (Edit & regenerate, the usual case)
-   *  changes nothing. The counters used to go to zero here (a guard against
-   *  content that no longer exists tripping the threshold),
-   *  which threw away every settled reply since the last diff on each truncation:
-   *  one campaign went 58 settled replies without a rolling diff. Call before the
+   *  changes nothing. Zeroing the counters here instead would throw away every
+   *  settled reply since the last diff on each truncation, and a campaign whose
+   *  player edits often would go without a rolling diff. Call before the
    *  messages are deleted, in their transaction. The length is today's content:
    *  a settled reply edited since, or one settled while automatic runs were off
    *  (its receipt is written, the counters are not), is taken back at that
@@ -560,12 +569,17 @@ export class ChatService {
     }
   }
 
-  async resolveSceneValidation(
+  /**
+   * The scene's resolution after the validator disagreed: its checks at once (the session, an assistant message with a
+   * verdict, a campaign: 400, 404, 500), then its work (an API job's): the person's own list read by the presence
+   * normalizer when they typed one (with the job's signal), the message's scene and the session's scene written.
+   */
+  prepareSceneResolution(
     userId: string,
     sessionId: string,
     messageId: string,
     input: { choice: "main" | "validator" | "user"; userPresent?: string; userPresentUnaware?: string },
-  ) {
+  ): (signal?: AbortSignal) => Promise<{ correctedScene: { location: string; present: string[]; presentUnaware: string[] } }> {
     this.requireUser(userId);
     const session = this.requireSession(userId, sessionId);
     const message = this.requireMessage(userId, sessionId, messageId);
@@ -578,7 +592,20 @@ export class ChatService {
     if (!existingScene) throw new HttpError(500, "scene data corrupted");
     const campaign = session.campaignId ? this.campaigns.findById(userId, session.campaignId) : null;
     if (!campaign) throw new HttpError(400, "scene resolution requires a campaign session");
+    const sceneDataAtStart = message.sceneData;
+    return (signal) => this.resolveScene({ userId, sessionId, messageId, input, session, campaign, validator, existingScene, sceneDataAtStart, signal });
+  }
 
+  private async resolveScene({ userId, sessionId, messageId, input, session, campaign, validator, existingScene, sceneDataAtStart, signal }: {
+    userId: string; sessionId: string; messageId: string;
+    input: { choice: "main" | "validator" | "user"; userPresent?: string; userPresentUnaware?: string };
+    session: NonNullable<ReturnType<SessionRepository["findActiveById"]>>;
+    campaign: NonNullable<ReturnType<CampaignRepository["findById"]>>;
+    validator: { main: { present: string[]; presentUnaware: string[] }; validator: { present: string[]; presentUnaware: string[] } };
+    existingScene: SceneState;
+    sceneDataAtStart: string;
+    signal?: AbortSignal;
+  }): Promise<{ correctedScene: { location: string; present: string[]; presentUnaware: string[] } }> {
     let finalPresent: string[];
     let finalUnaware: string[];
     let normalizerOverhead: { source: string; modelId: string; inputTokens: number; outputTokens: number } | null = null;
@@ -598,13 +625,17 @@ export class ChatService {
       const normalized = await runPresenceNormalizer({
         runtime,
         modelId: normalizerModel,
-        openaiFastMode: normalizerSettings?.openaiFastModeEnabled ?? false,
+        openaiFastMode: normalizerSettings?.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled,
         roster,
         rawPresent: input.userPresent ?? "",
         rawPresentUnaware: input.userPresentUnaware ?? "",
         userId,
         sessionId,
+        signal,
       });
+      if (signal?.aborted) throw new DOMException("The scene's resolution was stopped.", "AbortError");
+      // The message can go while the list is read (deleted, or its session): nothing is written then.
+      if (!this.messages.findById(userId, sessionId, messageId)) throw new HttpError(409, "The message was deleted while the scene was resolved.");
       finalPresent = normalized.present;
       finalUnaware = normalized.presentUnaware;
       if (normalized.usage) normalizerOverhead = { source: "presence_normalizer", ...normalized.usage };
@@ -623,8 +654,13 @@ export class ChatService {
       time: existingScene.time,
     };
 
-    // Refresh roster if user/validator added new characters
-    const currentRoster: string[] = safeParseJson<string[]>(campaign.characterRoster || "[]", []);
+    // An edit of the message's scene while the list was read wins over this resolution: nothing is written.
+    if (this.requireMessage(userId, sessionId, messageId).sceneData !== sceneDataAtStart) {
+      throw new HttpError(409, "The scene was edited while the list was read, so this choice was not applied. Choose again.");
+    }
+
+    // Refresh roster if user/validator added new characters (read now: a turn may have changed it meanwhile)
+    const currentRoster: string[] = safeParseJson<string[]>((this.campaigns.findById(userId, campaign.id) ?? campaign).characterRoster || "[]", []);
     const updatedRoster = updateCharacterRoster(currentRoster, correctedScene);
     if (updatedRoster) {
       this.campaigns.updateCampaign(userId, campaign.id, { characterRoster: JSON.stringify(updatedRoster), updatedAt: new Date().toISOString() });
@@ -633,6 +669,8 @@ export class ChatService {
     const sceneDataJson = serializeSceneData(correctedScene, notPresent);
 
     const now = new Date().toISOString();
+    // Read now: the message's own overhead may have grown while the list was read.
+    const message = this.requireMessage(userId, sessionId, messageId);
     const existingOverhead = message.overheadJson ? safeParseJson<Array<{ source: string; modelId: string; inputTokens: number; outputTokens: number }>>(message.overheadJson, []) : [];
     const updatedOverhead = normalizerOverhead ? [...(existingOverhead ?? []), normalizerOverhead] : existingOverhead;
     this.messages.updateMessage(userId, sessionId, messageId, {
@@ -655,7 +693,6 @@ export class ChatService {
     }
 
     return {
-      detail: this.getSessionDetail(userId, sessionId),
       correctedScene: { location: correctedScene.location, present: finalPresent, presentUnaware: finalUnaware },
     };
   }
@@ -676,7 +713,8 @@ export class ChatService {
     this.requireUser(userId);
     const session = this.requireSession(userId, sessionId);
     const message = this.requireMessage(userId, sessionId, messageId);
-    if (message.role !== "assistant") throw new HttpError(400, "scene metadata only applies to assistant messages");
+    // The narrator's messages carry scene metadata: the replies and the campaign's opening scene.
+    if (message.role !== "assistant" && message.role !== OPENING_SCENE_ROLE) throw new HttpError(400, "scene metadata only applies to assistant messages and the opening scene");
     if (!message.sceneData) throw new HttpError(400, "message has no scene data");
     const existing = deserializeSceneData(message.sceneData);
     if (!existing) throw new HttpError(500, "scene data corrupted");
@@ -708,9 +746,10 @@ export class ChatService {
       updatedAt: now,
     });
 
+    // The session's scene state follows the newest narration: a reply, or the opening scene while no reply follows it.
     const allMessages = this.messages.listForSession(userId, sessionId);
-    const lastAssistant = [...allMessages].reverse().find((m) => m.role === "assistant");
-    if (lastAssistant?.id === messageId && (edits.location !== undefined || edits.present !== undefined || edits.presentUnaware !== undefined)) {
+    const lastNarration = [...allMessages].reverse().find((m) => m.role === "assistant" || m.role === OPENING_SCENE_ROLE);
+    if (lastNarration?.id === messageId && (edits.location !== undefined || edits.present !== undefined || edits.presentUnaware !== undefined)) {
       this.sessions.updateSession(userId, sessionId, {
         sceneLocation: updatedScene.location,
         scenePresent: JSON.stringify(updatedScene.present),
@@ -731,8 +770,7 @@ export class ChatService {
     options?: { isClientConnected?: () => boolean },
   ) {
     this.requireUser(userId);
-    const userStreams = Array.from(this.activeRequests.values()).filter((r) => r.userId === userId).length;
-    if (userStreams >= MAX_CONCURRENT_STREAMS_PER_USER) throw new HttpError(429, "too many concurrent requests");
+    this.assertCanStartTurn(userId, requestId);
     const runtime = this.runtimeForUser(userId);
     if (!runtime) throw new HttpError(503, "chat provider runtime is not configured");
     const session = this.requireSession(userId, sessionId);
@@ -752,7 +790,7 @@ export class ChatService {
     const existing = this.messages.listForSession(userId, sessionId);
     const userMessageId = createId();
     // sortOrder allocated atomically at insert time — a pre-await snapshot let
-    // concurrent sends/image-gen/pending-merges collide on the same sortOrder.
+    // concurrent sends and pending-merges collide on the same sortOrder.
     const userSortOrder = this.messages.createMessageAtTail({
       id: userMessageId,
       sessionId,
@@ -848,6 +886,7 @@ export class ChatService {
     // composer call finally opened on the dead signal — after every helper had
     // run to completion.
     const stopSignal = abortController.signal;
+    this.assertCanStartTurn(userId, requestId);
     this.activeRequests.set(`${userId}:${requestId}`, {
       userId,
       sessionId,
@@ -871,14 +910,15 @@ export class ChatService {
     const currentRoster: string[] = campaign ? safeParseJson<string[]>(campaign.characterRoster || "[]", []) : [];
     if (isCampaignSession && campaign) {
       // Reset fires on the first turn of each session: when the user's message exists
-      // but no assistant response has been generated yet. The user message is already
-      // in the DB by the time streamResponse runs, so checking for zero non-cold-start
-      // messages never triggers. Checking for zero assistant messages is correct.
+      // but nothing has been narrated yet. The user message is already in the DB by
+      // the time streamResponse runs. An opening scene is narration: approval already
+      // set the roster from the firmware cast and the opening's people, so a session
+      // that has one never resets.
       // Fresh turns only: a regenerate of reply #1 sees a transcript
       // with no assistant turn too, and used to reset the roster back to firmware
       // — discarding the characters the first reply's [SCENE] block introduced,
       // which the swipe back to that reply then could not find.
-      const hasAssistantMessages = conversation.some((m) => m.role === "assistant");
+      const hasAssistantMessages = conversation.some((m) => isNarrationRole(m.role));
       if (!hasAssistantMessages && plan.kind === "append") {
         const firmwareNames = extractFirmwareCharacterNames(campaign.systemPrompt || "");
         if (firmwareNames.length > 0) {
@@ -888,8 +928,6 @@ export class ChatService {
         }
       }
     }
-    // Track last known scene state for carry-forward (ensures consistent context pattern)
-    let lastKnownSceneTag: string | null = null;
     // V3 Context Engine: assemble retrieved context for campaign sessions
     let retrievedContext: string | null = null;
     let overheadEntries: Array<{ source: string; modelId: string; inputTokens: number; outputTokens: number }> = [];
@@ -965,7 +1003,11 @@ export class ChatService {
           userId,
           session: { id: session.id, contextOverridesJson: (session as any).contextOverridesJson },
           campaign: { id: campaign.id },
-          history: conversation.filter(m => m.role !== "cold-start").map(m => ({ role: m.role, content: m.content })),
+          // The opening scene is turn 0: the engine's history, which sets its turn count, leaves it out
+          // (turnOrdinal.ts counts the same rows).
+          history: conversation.filter(m => m.role !== OPENING_SCENE_ROLE).map(m => ({ role: m.role, content: m.content })),
+          // Its names are still scanned while the scan window reaches it.
+          openingScene: conversation.find(m => m.role === OPENING_SCENE_ROLE)?.content ?? null,
           // The current user turn is the conversation's last user message (already
           // persisted by the caller); the engine dedupes it from the trailing history.
           userTurnText: [...conversation].reverse().find((m) => m.role === "user")?.content ?? "",
@@ -1000,17 +1042,17 @@ export class ChatService {
       // nothing.
       if (briefs.length === 0 || !antagonistRunsForPlan(plan.kind)) return { briefs, pending: null };
       // Ten turns, not four: the intent pass authors the antagonist's MOVES,
-      // and a four-turn window left it blind to anything established earlier
-      // in the scene — on 2026-08-02 it kept authoring "deceive" moves five
-      // turns after a player-character ability made deception impossible, and the
-      // render model reconciled the contradiction by narrating lies as
+      // and a four-turn window leaves it blind to anything established earlier
+      // in the scene: it goes on authoring "deceive" moves turns after a
+      // player-character ability made deception impossible, and the
+      // render model reconciles the contradiction by narrating lies as
       // technically-true dodges. ~14k chars ≈ 4k tokens on the antagonist
       // model per turn; trivial spend for move-legality.
       //
-      // TAIL-sliced, not head-sliced (2026-08-19). Scene-state changes — who
+      // TAIL-sliced, not head-sliced. Scene-state changes — who
       // sat down, who softened, who arrived or left — land at turn ENDINGS,
-      // and the old head slice cut exactly those off: the pass kept authoring
-      // moves against each turn's OPENING posture (an antagonist was
+      // and a head slice cuts exactly those off: the pass then authors
+      // moves against each turn's OPENING posture (an antagonist
       // ordered "stays on his feet" one beat after the transcript sat him
       // down and softened him). The final message gets a deeper tail — it is
       // the authoritative present the move must launch from.
@@ -1027,10 +1069,10 @@ export class ChatService {
         sceneSummary: recentForScene,
         requestId: `antagonist-intent-${session.id}`,
         signal: stopSignal,
-        // Phase 7: an antagonist that declares a contest gets it resolved in
+        // An antagonist that declares a contest gets it resolved in
         // CODE, inside the same block. The intent pass names the stake; the dice
         // are ours. Gated with the same stance rule as every other producer.
-        resolveContest: this.adversarialWorld && contextSettings.contestedOutcomesEnabled && (contextSettings.worldStance ?? 1) >= 2
+        resolveContest: this.adversarialWorld && contextSettings.contestedOutcomesEnabled && contextSettings.worldStance >= 2
           ? ({ actor, action, opposes, difficulty }) => {
               // NOTE the inversion: resolveContested's success window always
               // favours <user>, and stance weighting narrows it as stance rises.
@@ -1040,24 +1082,23 @@ export class ChatService {
               // instead of a second, quietly divergent one for NPCs.
               const outcome = this.adversarialWorld!.resolveContested({
                 baseTarget: NPC_CONTEST_TARGET[difficulty],
-                worldStance: contextSettings.worldStance ?? 1,
+                worldStance: contextSettings.worldStance,
                 // Seeded per (turn, actor) so a regenerate cannot re-roll the
                 // antagonist's attempt either.
                 seed: `${sourceUserMessageId}:npc:${actor}`,
                 // An ARMED 🎲 fails EVERY antagonist contest this turn — no
-                // opposition-target gate. The gate used to be
-                // opposesPlayer(opposes, playerCharacterKeys), a substring
+                // opposition-target gate. A gate on
+                // opposesPlayer(opposes, playerCharacterKeys) is a substring
                 // match against the intent model's FREE-TEXT opposition; when
-                // it phrased the target as "the intruder" / "the barrier" /
-                // an ally's name, the match missed, natural dice ran, and
-                // adversaries kept winning inside armed turns
-                // (2026-08-03). Armed means the turn goes the
+                // it phrases the target as "the intruder" / "the barrier" /
+                // an ally's name, the match misses, natural dice run, and
+                // adversaries win inside armed turns. Armed means the turn goes the
                 // owner's way, period — it is one-shot and deliberate, so the
                 // blast radius is a single turn.
                 forceSuccess: rollOverride,
               });
               const antagonistWon = !outcome.success;
-              // Nemesis promotion (phase 6's producer). An antagonist who beats
+              // Nemesis promotion. An antagonist who beats
               // <user> rises in rank, carries the scar, and grows familiar — so a
               // recurring villain is earned by what happened rather than re-rolled
               // at random. Only counts when <user> was the one opposed.
@@ -1065,7 +1106,7 @@ export class ChatService {
               // pressed Stop, and a rank earned for a move that never rendered is a
               // side effect the placeholder reply cannot justify.
               if (antagonistWon && !stopSignal.aborted && this.opposesPlayer(opposes, contextSettings.playerCharacterKeys ?? [])) {
-                this.adversarialWorld!.promoteNemesis(campaign.id, actor, action, contextSettings.worldStance ?? 1);
+                this.adversarialWorld!.promoteNemesis(campaign.id, actor, action, contextSettings.worldStance);
                 // Surfaced, not silent. An antagonist gaining rank off a win
                 // against <user> is exactly the kind of thing that should never
                 // happen where only the server log can see it.
@@ -1078,7 +1119,7 @@ export class ChatService {
       return { briefs, pending };
     };
 
-    // Contested action (phase 7 producer). The player's turn is
+    // Contested action. The player's turn is
     // classified BEFORE rendering, resolved by CSPRNG in code, and injected as a
     // settled result — so the render model never holds the dice. Seeded on the
     // user-message id so a regenerate re-renders the same outcome instead of
@@ -1217,14 +1258,14 @@ export class ChatService {
       }
     }
 
-    // Established consequences + offscreen clock pressure (phases 4 and 6).
+    // Established consequences + offscreen clock pressure.
     // The consequence constraint is what closes the regeneration hole: without it
     // a swipe silently resurrects whatever the ledger records, which makes every
     // other lethality mechanism decorative. The clock block is stance-gated
     // inside the repository (null below stance 2). The consequence block has no
     // stance or dial check: it renders whenever the ledger holds rows, and the
     // ledger fills only while Record world state is on at stance 2 or above, so
-    // it is null at the shipped default; rows recorded earlier keep rendering
+    // it is null in a campaign that has never been at stance 2; rows recorded earlier keep rendering
     // after the stance or the dial is lowered.
     let consequenceBlock: string | null = null;
     let clockPressureBlock: string | null = null;
@@ -1233,7 +1274,7 @@ export class ChatService {
       // The shared gate (turnBlocks.ts) is the same stance-2 threshold the
       // repository applies inside buildClockBlock; the viewer reads it too.
       clockPressureBlock = contextSettings && turnBlockAllowed("clock_pressure", contextSettings)
-        ? this.adversarialWorld.buildClockBlock(campaign.id, contextSettings.worldStance ?? 1)
+        ? this.adversarialWorld.buildClockBlock(campaign.id, contextSettings.worldStance)
         : null;
       // Threat fuses burn on the SOURCE character's opportunities, so this runs
       // against who is actually on stage rather than on elapsed turns — and
@@ -1251,9 +1292,9 @@ export class ChatService {
           contextNotes.push(`${expired.length} threat fuse(s) ran out without a concrete attempt: ${expired.map((t) => `${t.sourceCharacter} → ${t.target}`).join("; ")}.`);
         }
       }
-      // Visibility for the producers (phase 7): the owner has no other window onto
-      // what the extraction pass wrote, and a ledger that grows silently is how
-      // phases 3-6 sat inert for two days without anyone noticing.
+      // Visibility for the producers: the owner has no other window onto
+      // what the extraction pass wrote, and without one a producer that has
+      // stopped writing goes unnoticed.
       const ledgerCount = this.adversarialWorld.listConsequences(campaign.id, 100).length;
       const armedCount = this.adversarialWorld.listArmedThreats(campaign.id).length;
       if (ledgerCount > 0 || armedCount > 0) {
@@ -1273,6 +1314,11 @@ export class ChatService {
       if (classification.usage) overheadEntries.push({ source: "contest", ...classification.usage });
       if (classification.failure) {
         contextNotes.push(`Contested-action classification failed (${classification.failure}) — this turn's outcome was not resolved in code.`);
+        recordSystemEvent({
+          userId, source: "contest", severity: "warn",
+          campaignId: campaign.id, sessionId: session.id,
+          message: `contested-action classifier failed on ${contextSettings.worldStateModel?.trim() || contextSettings.driveModel}: ${classification.failure} — the outcome was not resolved in code this turn`,
+        });
       }
       // A contest classified before a Stop that landed later in the overlap is
       // not resolved: the stopped turn renders nothing (serial never classified it).
@@ -1281,7 +1327,7 @@ export class ChatService {
         const opposing = this.findStandingForOpposition(campaign.id, contest.opposition);
         const outcome = this.adversarialWorld.resolveContested({
           baseTarget: baseTargetFor(contest),
-          worldStance: contextSettings.worldStance ?? 1,
+          worldStance: contextSettings.worldStance,
           modifiers: opposing
             ? standingModifiers({ kind: contest.kind, trust: opposing.trust, grudge: opposing.grudge, characterName: opposing.name })
             : [],
@@ -1293,7 +1339,7 @@ export class ChatService {
           outcome,
           playerName: contextSettings.playerCharacterKeys?.[0] ?? "<user>",
         });
-        contextInfoNotes.push(`Contested ${contest.kind} action resolved in code: ${outcome.success ? "success" : "failure"} (rolled ${outcome.roll} vs ${outcome.target})${rollOverride ? " — owner override" : ""}.`);
+        contextInfoNotes.push(`Contested ${contest.kind} action resolved in code: ${outcome.success ? "success" : "failure"} (rolled ${outcome.roll} vs ${outcome.target}${rollOverride ? ", owner override" : ""}).`);
       }
     }
 
@@ -1304,7 +1350,7 @@ export class ChatService {
     let commsContactNames: string[] = [];
     if (isCampaignSession && campaign && this.drivesRepo) {
       const recentUser = [...conversation].reverse().find((m) => m.role === "user")?.content ?? "";
-      const recentAssistant = [...conversation].reverse().find((m) => m.role === "assistant")?.content ?? "";
+      const recentAssistant = [...conversation].reverse().find((m) => isNarrationRole(m.role))?.content ?? "";
       if (hasCommsReference(`${recentAssistant}\n${recentUser}`)) {
         const built = this.buildAbsentContactsBlock(
           campaign.id,
@@ -1336,7 +1382,7 @@ export class ChatService {
       const relevant = [...new Set([...presentNames, ...commsContactNames])];
       if (relevant.length > 0) {
         const ledger = this.contextEngine.listActiveOffscreen(userId, campaign.id);
-        const built = renderOffscreenMemoryBlock(ledger, relevant);
+        const built = renderOffscreenMemoryBlock(ledger, relevant, undefined, undefined, safeParseJson<string[]>(campaign.characterRoster || "[]", []));
         offscreenMemoryBlock = built.block;
         if (built.facts > 0) {
           contextInfoNotes.push(`Offscreen memory: ${built.facts} behind-the-scenes event${built.facts === 1 ? "" : "s"} carried by ${built.characters} character${built.characters === 1 ? "" : "s"} in this scene.`);
@@ -1357,7 +1403,7 @@ export class ChatService {
       dueBeatsBlock = renderDueBeatsDirective(due);
     }
 
-    // Scene tempo gear (Character Engine, 2026-08-30). Rolled from the
+    // Scene tempo gear (Character Engine). Rolled from the
     // triggering user message id with the contested-outcome seed discipline —
     // a regenerate re-renders the same gear — and hysteresis folded over the
     // session's recomputed gear history (stateless; nothing stored). Settled
@@ -1408,69 +1454,14 @@ export class ChatService {
         contextSnapshotPayload = { preview: [...contextPreview], debug: { ...contextDebug }, budgetTokens: retrievalBudgetTokens, notes: [...contextNotes], infoNotes: [...contextInfoNotes], createdAt: new Date().toISOString() };
       }
     }
-    const systemPromptEstimate = isCampaignSession
-      ? estimateTokens(buildSessionSystemPrompt({
-          systemPrompt: campaign?.systemPrompt ?? null,
-          isCampaignSession,
-          antiRepetitionJson: (campaign as any)?.antiRepetitionJson ?? null,
-          npcInitiative: contextSettings?.npcInitiative,
-          playerCharacterKeys: contextSettings?.playerCharacterKeys,
-          gritBlocks: contextSettings ? buildGritBlocks(contextSettings) : null,
-          characterIntegrity: contextSettings?.characterIntegrityEnabled ? buildCharacterIntegrityBlock() : null,
-          contentHonesty: contextSettings?.contentHonestyEnabled && contentHonestyApplies(model) ? buildContentHonestyBlock() : null,
-        }) ?? "")
-      : estimateTokens(campaign?.systemPrompt ?? "");
-    const windowedConversation = contextSettings
-      ? windowConversation(conversation, {
-          modelCtx: model.ctx,
-          modelMaxOut: model.maxOut,
-          contextBudgetTokens: contextSettings.contextBudgetTokens,
-          guaranteedMessageCount: contextSettings.guaranteedMessageCount,
-          systemPromptTokens: systemPromptEstimate,
-          // The retrieval dial is a reservation for the retrieved section, so it
-          // is reserved only when the engine runs for this session. With
-          // retrieval Off nothing is retrieved, and the
-          // reservation used to shrink the transcript backfill by the whole dial.
-          // The dial, not the measured section, stays the reservation: a
-          // per-turn measurement would move the window start and cost
-          // prompt-cache hits.
-          retrievedContextTokens: retrievalRuns(contextSettings) ? contextSettings.retrievalBudgetTokens : 0,
-        })
-      : conversation;
+    const windowedConversation = composerTranscript(conversation, { isCampaignSession, campaign, contextSettings, model });
     // Attachment bodies (base64 images up to 6.5M chars each) only for the
-    // messages that actually go to the provider — the whole-session load ran
-    // before windowing and read every attachment of a 4,700-turn session on
+    // messages that actually go to the provider: a load of the whole session
+    // before windowing would read every attachment of a long session on
     // every send.
     const attachmentMap = this.getAttachmentMap(userId, sessionId, windowedConversation.map((m) => m.id));
 
-    let prevSceneLocation: string | null = null;
-    const runtimeMessages = normalizeRuntimeMessages(windowedConversation
-      .filter((message): message is typeof message & { role: "user" | "assistant" } => message.role !== "cold-start")
-      .map((message) => {
-        let content = message.content;
-        if (message.role === "assistant" && isCampaignSession) {
-          const sceneDataRaw = "sceneData" in message ? (message as { sceneData?: string | null }).sceneData : null;
-          if (sceneDataRaw) {
-            const scene = deserializeSceneData(sceneDataRaw);
-            if (scene) {
-              let prefix = "";
-              if (prevSceneLocation && scene.location && scene.location !== prevSceneLocation) {
-                prefix = `[SCENE BREAK — Location: ${scene.location}]\n`;
-              }
-              prevSceneLocation = scene.location ?? prevSceneLocation;
-              lastKnownSceneTag = serializeSceneForContext(scene, scene.notPresent);
-              content = `${prefix}${lastKnownSceneTag}\n${content}`;
-            }
-          } else if (lastKnownSceneTag) {
-            content = `${lastKnownSceneTag}\n${content}`;
-          }
-        }
-        return {
-          role: message.role,
-          content,
-          attachments: attachmentMap.get(message.id) ?? [],
-        };
-      }));
+    const runtimeMessages = composerRuntimeMessages(windowedConversation, { isCampaignSession, attachments: attachmentMap });
 
     let attireContextBlock: string | null = null;
     if (isCampaignSession && campaign && this.attireRepo && contextSettings && turnBlockAllowed("character_attire", contextSettings)) {
@@ -1503,12 +1494,7 @@ export class ChatService {
               : `${name}: (no attire recorded yet; establish plausible attire as you write)`);
             continue;
           }
-          const turnsAgo = Math.max(0, currentTurnEstimate - row.lastUpdatedTurn);
-          const stale = turnsAgo >= contextSettings.attireStaleTurnThreshold;
-          const freshness = stale
-            ? `last updated ${turnsAgo} turns ago [stale; consider plausible changes since this character was last seen]`
-            : `last updated ${turnsAgo} turn${turnsAgo === 1 ? "" : "s"} ago`;
-          lines.push(`${name} (${freshness}): ${row.attireDescription}`);
+          lines.push(formatAttireLine(name, row, currentTurnEstimate, contextSettings.attireStaleTurnThreshold));
         }
         if (lines.length > 0) {
           attireContextBlock = lines.join("\n");
@@ -1533,8 +1519,8 @@ export class ChatService {
     // norms live in the system prompt ~150k tokens from the pen; with tens of
     // thousands of injected tokens between, compliance decays exactly like the
     // scene-instruction case (whose fix was the same shape: rule FIRST in the
-    // prompt + a reminder at the end). By 2026-08-24 the composer
-    // had begun authoring the PC's dialogue lines, interjections, and device
+    // prompt + a reminder at the end). Without the reminder the composer
+    // begins authoring the PC's dialogue lines, interjections, and device
     // operation in long scenes.
     const playerAuthorityReminder = isCampaignSession && contextSettings && turnBlockAllowed("player_authority", contextSettings)
       ? buildPlayerAuthorityReminder(contextSettings.playerCharacterKeys)
@@ -1546,13 +1532,12 @@ export class ChatService {
     // highest-value checks where <player_authority> proved compliance lives.
     const styleGateBlock = isCampaignSession && contextSettings && turnBlockAllowed("style_gate", contextSettings) ? buildStyleGateBlock() : null;
 
-    // Content Honesty (2026-08-30)
-    // — the refusal-prevention stack for the composers that need it (Google +
+    // Content Honesty: the refusal-prevention stack for the composers that need it (Google +
     // Kimi K3; structurally inert everywhere else). The icebreaker's mechanism
     // is the assistant ROLE: prepended to the first assistant reply so the
-    // model reads its own prior agreement — byte-identical to the validated
-    // battery wire (the merged model turn). A session's first turn has no
-    // assistant message; the system section alone covers it. Deterministic:
+    // model reads its own prior agreement (one merged model turn), and on a window that starts at the
+    // opening scene that turn is the opening. With no assistant turn yet (a first
+    // turn with no opening scene) the system section alone covers it. Deterministic:
     // same text at the same position on every turn, so regenerates re-render
     // the identical wire and the prefix stays cache-stable.
     const contentHonestyOn = isCampaignSession && Boolean(contextSettings) && turnBlockAllowed("content_honesty_escalation", contextSettings, model);
@@ -1620,12 +1605,14 @@ export class ChatService {
     //    dial `openaiFastModeEnabled`, the same switch the helpers and workers read.
     // The provider's echo decides what gets persisted (usage.speed → message.fastMode);
     // a requested-but-unapplied fast turn is recorded standard and raises a warning.
-    const anthropicFastOn = Boolean(contextSettings?.fastModeEnabled
-      && model.supportsFastMode
-      && model.provider === "anthropic");
-    const requestedSpeed: "fast" | undefined = openaiFastModeFor(model.id, contextSettings?.openaiFastModeEnabled)
-      ?? (anthropicFastOn ? "fast" : undefined);
+    const requestedSpeed = composerSpeedFor(model, contextSettings);
     let sceneBufferFlushed = !isCampaignSession; // non-campaign sessions flush immediately
+    // A wizard session's reply carries the campaign document's changes in blocks after its text. The person sees the
+    // text stream and never the blocks, which go into the document once the reply is kept.
+    const wizardTurn = session.sessionType === "wizard";
+    const wizardView = wizardTurn && this.wizardDocuments ? this.wizardDocuments.promptView(userId, sessionId) : null;
+    const wizardShownLookupIds = wizardView ? wizardView.document.lookups.filter((lookup) => lookup.ranAt && !lookup.seen).map((lookup) => lookup.id) : [];
+    let wizardEmitted = 0;
     // One-shot scene constraint: only used for this single streaming call.
     // Never persisted to DB, never carried to subsequent turns.
     const oneShotSceneConstraint = input.sceneConstraintOverride && isCampaignSession
@@ -1659,13 +1646,12 @@ export class ChatService {
         systemPrompt: session.sessionType === "wizard"
           ? buildWizardSessionPrompt({
               exampleSystemPrompt: wizardTemplates?.exampleSystemPrompt ?? "",
-            })
+            }, wizardView ?? undefined)
           : appendOneShotConstraint(
               buildSessionSystemPrompt({
-                // Campaign prompt first; otherwise the session's own prompt — 15 live
-                // standalone V1-era sessions still carry one (measured 2026-09-02 evening;
-                // this fallback was once removed on the premise that every row was
-                // empty). The column stays for as long as those sessions do.
+                // Campaign prompt first; otherwise the session's own prompt, which a
+                // standalone session from an older version can still carry. The column
+                // stays for as long as such sessions do.
                 systemPrompt: campaign?.systemPrompt ?? (session.systemPrompt || null),
                 isCampaignSession,
                 antiRepetitionJson: (campaign as any)?.antiRepetitionJson ?? null,
@@ -1695,6 +1681,14 @@ export class ChatService {
         onDelta: (delta) => {
           assistantText += delta;
           if (options?.isClientConnected?.() === false) return;
+          if (wizardTurn) {
+            const visible = wizardVisiblePrefix(assistantText);
+            if (visible.length > wizardEmitted) {
+              emit({ type: "response.delta", delta: visible.slice(wizardEmitted) });
+              wizardEmitted = visible.length;
+            }
+            return;
+          }
           // Buffer scene block: withhold deltas until we know if a [SCENE] block is present
           if (!sceneBufferFlushed) {
             const check = checkStreamingBuffer(assistantText);
@@ -1710,6 +1704,16 @@ export class ChatService {
             return;
           }
           emit({ type: "response.delta", delta });
+        },
+        onReset: () => {
+          // The model answered again after a dropped stream: the reply starts over, its thinking and [SCENE] block
+          // buffering included.
+          assistantText = "";
+          assistantThinking = "";
+          sceneBufferFlushed = !isCampaignSession;
+          wizardEmitted = 0;
+          if (options?.isClientConnected?.() === false) return;
+          emit({ type: "response.reset" });
         },
         onThinkingDelta: (delta) => {
           assistantThinking += delta;
@@ -1732,6 +1736,12 @@ export class ChatService {
               message: `fast mode was requested on ${model.id} but the provider ran ${usage.speed === "standard" ? "at standard speed" : "without reporting a speed"} — the turn is recorded as standard${model.provider === "codex-bridge" ? " (the Codex sidecar must advertise the fast tier for this model)" : ""}`,
             });
           }
+          // A wizard reply's text held back as a possible block start, now that the reply is complete.
+          if (wizardTurn && options?.isClientConnected?.() !== false) {
+            const visible = wizardVisiblePrefix(assistantText, true);
+            if (visible.length > wizardEmitted) emit({ type: "response.delta", delta: visible.slice(wizardEmitted) });
+            wizardEmitted = Math.max(wizardEmitted, visible.length);
+          }
           // Flush any remaining buffered content
           if (!sceneBufferFlushed && options?.isClientConnected?.() !== false) {
             sceneBufferFlushed = true;
@@ -1747,7 +1757,7 @@ export class ChatService {
         const stoppedStripped = extractInlineThinking(assistantText);
         if (stoppedStripped.thinking) assistantThinking = assistantThinking ? assistantThinking + "\n" + stoppedStripped.thinking : stoppedStripped.thinking;
         const stoppedSanitized = stripSpotlightMarkers(stoppedStripped.content);
-        const stoppedParsed = isCampaignSession ? parseSceneBlock(stoppedSanitized) : { cleanContent: stoppedSanitized, sceneState: null };
+        const stoppedParsed = isCampaignSession ? parseSceneBlock(stoppedSanitized) : { cleanContent: wizardTurn ? parseWizardReply(stoppedSanitized).visible : stoppedSanitized, sceneState: null };
         // A user-stopped turn can still carry a fully-formed [SCENE] block that
         // streamed before the stop — persist it so scene state advances and the
         // next turn's carry-forward/retrieval don't run against a stale scene.
@@ -1799,7 +1809,7 @@ export class ChatService {
       const errStripped = extractInlineThinking(assistantText);
       if (errStripped.thinking) assistantThinking = assistantThinking ? assistantThinking + "\n" + errStripped.thinking : errStripped.thinking;
       const errSanitized = stripSpotlightMarkers(errStripped.content);
-      const errParsed = isCampaignSession ? parseSceneBlock(errSanitized) : { cleanContent: errSanitized, sceneState: null };
+      const errParsed = isCampaignSession ? parseSceneBlock(errSanitized) : { cleanContent: wizardTurn ? parseWizardReply(errSanitized).visible : errSanitized, sceneState: null };
       const errFragment = errParsed.cleanContent.trim();
       // Continue merges onto the target row, so an empty fragment
       // leaves it untouched; append/variant still persist a thinking-only
@@ -1845,7 +1855,10 @@ export class ChatService {
     // Parse scene block from assistant response (campaign sessions only). Strip
     // any spotlight markers the model mimicked from history first (Living World).
     const sanitizedText = stripSpotlightMarkers(strippedText);
-    const { cleanContent, sceneState } = isCampaignSession ? parseSceneBlock(sanitizedText) : { cleanContent: sanitizedText, sceneState: null };
+    // A wizard reply's blocks: its text is what is kept; its document changes apply once the reply is persisted.
+    const wizardReply = wizardTurn ? parseWizardReply(sanitizedText) : null;
+    const { cleanContent, sceneState } = isCampaignSession ? parseSceneBlock(sanitizedText) : { cleanContent: wizardReply ? wizardReply.visible : sanitizedText, sceneState: null };
+    const applyWizardReply = () => { if (wizardReply) this.applyWizardReply(userId, sessionId, wizardReply, wizardShownLookupIds); };
     const sceneDataJson = this.persistSceneStateFromTurn(userId, sessionId, campaign, sceneState, plan.kind !== "append");
 
     // Continue (max_tokens) MERGES the continuation onto the existing message in
@@ -1869,6 +1882,8 @@ export class ChatService {
       fastMode: usage.speed === "fast",
       servedModel,
     });
+    // A reply that is only a placeholder (thinking with no prose), or one the provider cut short, is never canon input.
+    const storyEligible = !isTransportPlaceholder(assistantMessage.content) && !outputTruncated;
     // Continue updates the original row in place — its persisted id is the target,
     // not the freshly-minted buildAssistantMessage id.
     const persistedMessageId = plan.kind === "continue" ? plan.targetMessageId : assistantMessage.id;
@@ -1909,15 +1924,14 @@ export class ChatService {
           });
         }
       }
-
-
     };
 
     if (options?.isClientConnected?.() === false) {
       // Continue merges in place, so a disconnect just persists the merged row
       // directly (there is no fresh-message pending shape for an in-place update).
       if (plan.kind === "continue") {
-        this.persistTurnForPlan(userId, sessionId, plan, assistantMessage, usage, true);
+        this.persistTurnForPlan(userId, sessionId, plan, assistantMessage, usage, storyEligible);
+        applyWizardReply();
         this.saveContextSnapshot(userId, sessionId, campaign?.id ?? null, plan.targetMessageId, contextSnapshotPayload, model.id);
       } else {
         // A fresh or regenerated reply recovered through pending_assistant_messages
@@ -1970,6 +1984,7 @@ export class ChatService {
           createdAt: assistantMessage.createdAt,
           updatedAt: assistantMessage.updatedAt,
         });
+        applyWizardReply();
         // persistSceneStateFromTurn already advanced sessions.scene* to THIS
         // reply's scene — but a recovered regenerate merges as an INACTIVE
         // sibling, so the visible transcript keeps the old active reply while
@@ -1984,7 +1999,9 @@ export class ChatService {
       return;
     }
 
-    this.persistTurnForPlan(userId, sessionId, plan, assistantMessage, usage, true);
+    this.persistTurnForPlan(userId, sessionId, plan, assistantMessage, usage, storyEligible);
+    // Before the completed event, so the document the client reads on it holds the reply's changes.
+    applyWizardReply();
     // The reply's context snapshot; a continue overwrites its target's.
     const snapshotStored = this.saveContextSnapshot(userId, sessionId, campaign?.id ?? null, persistedMessageId, contextSnapshotPayload, model.id);
     emit({ type: "response.completed", message: withSnapshotFlag(this.decorateVariantMessage(userId, sessionId, assistantMessage, plan), snapshotStored), usage });
@@ -1994,7 +2011,8 @@ export class ChatService {
       // Any exception, empty response, or immediate stop releases the beat so a
       // later turn can still fire it. Played/replayed beats are unaffected.
       if (campaign && this.beatsRepo) this.beatsRepo.releaseMessageClaims(campaign.id, sourceUserMessageId);
-      this.activeRequests.delete(`${userId}:${requestId}`);
+      // Only this turn's own entry: a refused duplicate id never reaches here, and an entry is never another turn's.
+      if (this.activeRequests.get(`${userId}:${requestId}`)?.abortController === abortController) this.activeRequests.delete(`${userId}:${requestId}`);
       // Nothing of this turn outlives it: a turn that threw while an
       // overlapped phase was still in flight cancels that call. Every await of
       // the turn has settled here, so a normal turn aborts nothing live.
@@ -2026,6 +2044,14 @@ export class ChatService {
     }
   }
 
+  /** Refuses a new turn when the user already runs the most allowed (429), or runs one under the same request id
+   *  (409, which a stop by that id could no longer tell apart). Every turn path checks it before anything is written. */
+  private assertCanStartTurn(userId: string, requestId: string) {
+    if (this.activeRequests.has(`${userId}:${requestId}`)) throw new HttpError(409, "a request with this id is already running");
+    const userStreams = Array.from(this.activeRequests.values()).filter((r) => r.userId === userId).length;
+    if (userStreams >= MAX_CONCURRENT_STREAMS_PER_USER) throw new HttpError(429, "too many concurrent requests");
+  }
+
   stopResponse(userId: string, sessionId: string, requestId: string) {
     this.requireUser(userId);
     // Look for the running turn BEFORE requiring an active session: a
@@ -2041,7 +2067,7 @@ export class ChatService {
       return true;
     }
     // A stale or unknown id. The
-    // fallback exists for a proxy that rewrites x-request-id (efdfda82); it used
+    // fallback exists for a proxy that rewrites x-request-id; it used
     // to abort whichever of the session's requests came first, so with two
     // streams in one session (the limit is per user) a stale Stop could end the
     // wrong one. It now acts only when the choice is unambiguous: exactly one
@@ -2081,11 +2107,9 @@ export class ChatService {
     return message;
   }
 
+  /** Deletes the messages' attachment rows. */
   private deleteMessageArtifacts(userId: string, sessionId: string, messageIds: string[]) {
     if (!messageIds.length) return;
-    const images = this.generatedImages.listForMessageIds(userId, sessionId, messageIds);
-    for (const image of images) this.imageStore.delete(image.id, image.mimeType);
-    this.generatedImages.deleteForMessageIds(userId, sessionId, messageIds);
     this.attachments.deleteForMessageIds(userId, sessionId, messageIds);
   }
 
@@ -2100,8 +2124,7 @@ export class ChatService {
    *     time by the source's `updatedAt` being newer than the row's `createdAt`;
    *   - for a fresh reply (append plan), the conversation moved on: another
    *     reply already answers the source turn, or a newer user turn follows it.
-   *     A generated-image row in between is not "moving on" (a connected turn
-   *     would have landed after it too). A recovered REGENERATE is an inactive
+   *     A recovered REGENERATE is an inactive
    *     sibling of its group and keeps the merge's group guard instead.
    * Before this the only test was "does the source user id still exist", so an
    * SSE drop followed by edit-and-regenerate showed `U(edited) → A(new) →
@@ -2159,7 +2182,7 @@ export class ChatService {
           const common = {
             id: message.id,
             sourceUserMessageId: message.sourceUserMessageId,
-            ingestionEligible: true,
+            ingestionEligible: !isTransportPlaceholder(message.content) && stripTruncationWarning(message.content) === message.content.trimEnd(),
             sessionId,
             userId,
             role: "assistant" as const,
@@ -2423,9 +2446,8 @@ export class ChatService {
   // Continue (max_tokens) MERGES a streamed fragment onto the target message:
   // the prior prose is the head, the fragment is appended, thinking concatenates,
   // and scene data is preserved from the original unless the fragment re-emitted
-  // one. Shared by the success, stopped and provider-error paths — the two
-  // failure paths used to persist the bare fragment OVER the original row
-  // (Continue + Stop on Android destroyed the reply).
+  // one. Shared by the success, stopped and provider-error paths, so a stopped
+  // or failed Continue never persists the bare fragment OVER the original row.
   private mergeContinuationFragment(
     plan: Extract<AssistantTurnPlan, { kind: "continue" }>,
     fragment: { content: string; thinking: string; sceneDataJson: string | null },
@@ -2455,7 +2477,7 @@ export class ChatService {
       try {
         const writeWorld = await this.prepareWorldStateWrites({
           userId, campaign, sessionId, session, assistantTurn: candidate.assistant.content,
-          userTurn: candidate.userTurn, messageId: candidate.assistant.id,
+          userTurns: candidate.userTurns, messageId: candidate.assistant.id,
           roster: safeParseJson<string[]>(campaign.characterRoster ?? "[]", []), signal,
         });
         if (signal.aborted) return;
@@ -2484,7 +2506,7 @@ export class ChatService {
   }
 
   /**
-   * Stage phase-7 state from the kept reply. All model work finishes before
+   * Stage the world-state writes from the kept reply. All model work finishes before
    * the caller checks the exact source and commits these writes with its receipt.
    *
    * Ordering matters. Consequences go first, because they are the expensive class
@@ -2503,16 +2525,16 @@ export class ChatService {
     sessionId: string;
     session: { contextOverridesJson?: string | null; scenePresent?: string | null };
     assistantTurn: string;
-    userTurn: string;
+    /** The player messages the reply answered, oldest first. */
+    userTurns: readonly string[];
     messageId: string | null;
     roster: string[];
     signal?: AbortSignal;
   }): Promise<(() => void) | null> {
     if (!this.adversarialWorld || !this.contextEngine) return () => {};
     const settings = this.contextEngine.resolveSettings({ contextOverridesJson: input.session.contextOverridesJson });
-    const stance = settings.worldStance ?? 1;
-    // Same gate as every consumer: a campaign at the shipped default writes
-    // nothing, so the inert promise holds for the six campaigns that never dialled.
+    const stance = settings.worldStance;
+    // Same gate as every consumer: a campaign below stance 2 writes nothing.
     if (!settings.worldStateExtractionEnabled || stance < 2) return () => {};
 
     const modelId = settings.worldStateModel?.trim() || settings.driveModel;
@@ -2530,16 +2552,16 @@ export class ChatService {
       runtime,
       modelId,
       // Canon writer: OOC planning text never enters the threat/consequence/
-      // grudge tables as events (see stripOoc.ts).
-      userTurn: stripOocBlocks(input.userTurn),
+      // grudge tables as events (see stripOoc.ts). Each player message is stripped on its own, so a block left open
+      // in one ends with that message; what is left of them is joined in order, as the composer joins them.
+      userTurn: input.userTurns.map((turn) => stripOocBlocks(turn)).filter(Boolean).join("\n\n"),
       assistantTurn: input.assistantTurn,
       cast,
       // Given the open fuses so it can CLOSE them. Without this an honoured threat
       // still counts down to "expired" and the world nags about follow-through that
       // already happened.
       armedThreats: armedBefore.map((t) => ({ id: t.id, sourceCharacter: t.sourceCharacter, target: t.target, statedAct: t.statedAct })),
-      // Honours the visible Engine → Pipeline dial rather than hardcoding a tier —
-      // the no-silent-reasoning-tiers rule.
+      // Honours the visible Engine → Pipeline dial rather than hardcoding a tier.
       workerEffort: settings.workerEffort,
       openaiFastMode: settings.openaiFastModeEnabled,
       requestId: `world-extract-${input.sessionId}`,
@@ -2548,7 +2570,7 @@ export class ChatService {
     if (input.signal?.aborted) return null;
 
     if (extraction.failure) {
-      // No-silent-failures: without this the producers could stop working and the
+      // Reported as an event: without this the producers could stop working and the
       // only symptom would be a world that quietly stopped having consequences.
       recordSystemEvent({
         userId: input.userId, source: "world_state", severity: "warn",
@@ -2672,10 +2694,10 @@ export class ChatService {
   private opposesPlayer(opposes: string, playerKeys: string[]): boolean {
     const needle = opposes.trim().toLocaleLowerCase();
     if (!needle) return false;
-    if (needle.includes("<user>") || needle.includes("user")) return true;
+    if (needle.includes("<user>") || containsWholeWord(needle, "user")) return true;
     return playerKeys.some((key) => {
       const k = key.trim().toLocaleLowerCase();
-      return Boolean(k) && needle.includes(k);
+      return Boolean(k) && containsWholeWord(needle, k);
     });
   }
 
@@ -2730,21 +2752,14 @@ export class ChatService {
       }
       return { block: null, note: null, count: 0 };
     }
-    // By name, then by name key (2026-09-27): a scene's "Doran Vale" finds the sheet even if it is keyed
-    // "Sheriff Doran Vale", as long as exactly one sheet carries that key.
     const allSheets = this.drivesRepo.listForCampaign(campaignId);
-    const exact = new Map(allSheets.map((r) => [r.characterName, r]));
-    const findSheet = (name: string) => exact.get(name) ?? (() => {
-      const matches = allSheets.filter((r) => characterNameKey(r.characterName) === characterNameKey(name));
-      return matches.length === 1 ? matches[0] : undefined;
-    })();
     const CAP = 8;
     const lines: string[] = [];
     const rendered: Array<{ name: string; sheet: DriveSheet }> = [];
     for (const name of allNow) {
       if (lines.length >= CAP) break;
-      const rec = findSheet(name);
-      if (!rec || (rec as typeof rec & { sealed?: boolean }).sealed) continue; // no/hidden sheet → nothing to inject
+      const rec = resolveComposerSheet(allSheets, name);
+      if (!rec) continue; // no/hidden sheet → nothing to inject
       const line = renderAgendaLine(name, rec.sheet, unawareClean.includes(name), presentClean);
       if (line) { lines.push(line); rendered.push({ name, sheet: rec.sheet }); }
     }
@@ -2819,9 +2834,10 @@ export class ChatService {
   // Living World — build the spotlight turn wrapper from a GM-directive marker.
   // Returns null when the last user turn isn't a spotlight marker (the common case).
   private buildSpotlightWrapper(campaignId: string, markerContent: string, playerCharacterKeys: string[]): string | null {
-    const parsed = parseSpotlightMarker(markerContent);
-    if (!parsed || !this.drivesRepo) return null;
-    const rec = this.drivesRepo.findByCharacter(campaignId, parsed.name);
+    const marker = parseSpotlightMarker(markerContent);
+    if (!marker || !this.drivesRepo) return null;
+    const parsed = { ...marker, name: normalizePresentNames([marker.name])[0] ?? marker.name };
+    const rec = resolveComposerSheet(this.drivesRepo.listForCampaign(campaignId), parsed.name);
     const sheet = rec?.sheet;
     const pc = playerCharacterKeys[0]?.trim();
     const sheetBlock = sheet ? [
@@ -2885,6 +2901,19 @@ export class ChatService {
     };
   }
 
+  /** A kept wizard reply's changes to the campaign document; a failure is a warning, and the reply stays kept. */
+  private applyWizardReply(userId: string, sessionId: string, reply: ParsedWizardReply, shownLookupIds: readonly string[]) {
+    if (!this.wizardDocuments) return;
+    try {
+      this.wizardDocuments.applyReply(userId, sessionId, reply, shownLookupIds);
+    } catch (error) {
+      recordSystemEvent({
+        userId, sessionId, source: "wizard", severity: "warn",
+        message: `the campaign wizard's reply was kept, but its changes to the campaign document were not: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
   // A persisted assistant row in the response.completed message shape — the
   // same projection getSessionDetail applies, for the one path (continue) whose
   // persisted message is an existing row rather than the in-memory build.
@@ -2924,14 +2953,6 @@ export class ChatService {
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       attachments: [],
-      generatedImages: this.generatedImages.listForMessageIds(userId, sessionId, [row.id]).map((image) => ({
-        id: image.id,
-        messageId: image.messageId,
-        prompt: image.prompt,
-        mimeType: image.mimeType,
-        url: `/api/images/${image.id}`,
-        createdAt: image.createdAt,
-      })),
     };
   }
 
@@ -2981,6 +3002,7 @@ export class ChatService {
     options?: { isClientConnected?: () => boolean; modelId?: string; rollOverride?: boolean },
   ) {
     this.requireUser(userId);
+    this.assertCanStartTurn(userId, requestId);
     const runtime = this.runtimeForUser(userId);
     if (!runtime) throw new HttpError(503, "chat provider runtime is not configured");
     const session = this.requireSession(userId, sessionId);
@@ -3053,6 +3075,7 @@ export class ChatService {
     options?: { isClientConnected?: () => boolean; modelId?: string },
   ) {
     this.requireUser(userId);
+    this.assertCanStartTurn(userId, requestId);
     const runtime = this.runtimeForUser(userId);
     if (!runtime) throw new HttpError(503, "chat provider runtime is not configured");
     const session = this.requireSession(userId, sessionId);
@@ -3071,9 +3094,10 @@ export class ChatService {
     // a stop- or error-persisted row — so the continuation resumes from prose
     // and the marker never sits mid-message, where the end-anchored runtime and
     // export sanitizers cannot strip it and every later turn replayed it to the
-    // model. A stopped-before-stream placeholder yields an empty prior: the
-    // continuation becomes the reply.
-    const priorContent = sanitizeRuntimeMessageContent(target.content).replace(/^\*\[Stopped before response began\]\*$/, "").trimEnd();
+    // model. A placeholder (stopped before the stream, or thinking only) yields
+    // an empty prior: the continuation becomes the reply.
+    const strippedPrior = sanitizeRuntimeMessageContent(target.content).trimEnd();
+    const priorContent = isTransportPlaceholder(strippedPrior) ? "" : strippedPrior;
     // Transcript = all active messages up to AND INCLUDING the target, with the
     // target carrying the de-warned prior prose so the model continues it.
     const upToTarget = this.messages.listForSession(userId, sessionId).filter((m) => m.sortOrder <= target.sortOrder);
@@ -3098,9 +3122,10 @@ export class ChatService {
     content: string,
     requestId: string,
     emit: (event: ChatStreamEvent) => void,
-    options?: { isClientConnected?: () => boolean; modelId?: string; rollOverride?: boolean },
+    options?: { isClientConnected?: () => boolean; modelId?: string; rollOverride?: boolean; guard?: TruncateGuard },
   ) {
     this.requireUser(userId);
+    this.assertCanStartTurn(userId, requestId);
     const runtime = this.runtimeForUser(userId);
     if (!runtime) throw new HttpError(503, "chat provider runtime is not configured");
     const session = this.requireSession(userId, sessionId);
@@ -3112,6 +3137,9 @@ export class ChatService {
       : null;
     const model = resolveChatModelConfig(this.customEndpoints, userId, options?.modelId || session.modelId);
     if (!model) throw new HttpError(400, "unsupported model");
+    // The edit cuts every later message, so it passes the truncate guard before the edited text is written: a stale
+    // client, or a deep cut the person has not confirmed, changes nothing.
+    const trailing = this.guardedTrailing(userId, sessionId, userMessage, options?.guard ?? {});
 
     const now = new Date().toISOString();
     // Edit the user turn, then drop everything after it (artifacts included). This
@@ -3122,7 +3150,6 @@ export class ChatService {
       updatedAt: now,
       ...(options?.rollOverride === true ? { rollOverride: true } : {}),
     });
-    const trailing = this.messages.listAfterSortOrder(userId, sessionId, userMessage.sortOrder);
     if (trailing.length) {
       this.messages.transact(() => {
         this.releasePipelineCounters(userId, sessionId, trailing.map((m) => m.id));
@@ -3205,11 +3232,11 @@ export class ChatService {
     // the very narrative it was auditing.
     const recent = [...allMessages.filter(message => message.sortOrder < target.sortOrder), target].slice(-10);
     const history: SceneValidatorTurn[] = recent
-      .filter((m) => m.role === "user" || m.role === "assistant")
+      .filter((m) => m.role === "user" || isNarrationRole(m.role))
       .map((m) => {
-        const scene = m.role === "assistant" && m.sceneData ? deserializeSceneData(m.sceneData) : null;
+        const scene = isNarrationRole(m.role) && m.sceneData ? deserializeSceneData(m.sceneData) : null;
         return {
-          role: m.role as "user" | "assistant",
+          role: m.role === "user" ? "user" as const : "assistant" as const,
           content: m.content || "",
           scene: scene ? { location: scene.location, present: scene.present, presentUnaware: scene.presentUnaware } : null,
         };
@@ -3360,11 +3387,8 @@ export class ChatService {
     session: ReturnType<ChatService["requireSession"]>,
     transcript: Array<{ id: string; sceneData?: unknown }>,
   ): ReturnType<ChatService["requireSession"]> {
-    const scene = [...transcript].reverse().flatMap(message => {
-      const parsed = typeof message.sceneData === "string" ? deserializeSceneData(message.sceneData) : null;
-      return parsed ? [parsed] : [];
-    })[0];
-    return { ...session, sceneLocation: scene?.location ?? null, scenePresent: JSON.stringify(scene?.present ?? []), scenePresentUnaware: JSON.stringify(scene?.presentUnaware ?? []) };
+    const scene = sceneStateAt(transcript);
+    return { ...session, sceneLocation: scene.location, scenePresent: JSON.stringify(scene.present), scenePresentUnaware: JSON.stringify(scene.presentUnaware) };
   }
 
   private syncSessionAfterMutation(userId: string, sessionId: string, cause = "messages removed", removedMessageIds: readonly string[] = []) {
@@ -3415,12 +3439,11 @@ export class ChatService {
   // ---- Attire provenance -----------------------------------------------------
   //
   // The scene validator writes character_attire the moment a reply completes.
-  // Deleting, editing, truncating or regenerating that reply used to leave the
-  // row in place, and <character_attire> injected it at the recency end of every
-  // later turn: a hallucinated "the sword seals are gone" (a deleted reply) and
-  // an alarm the user had edited out (the composer then staged the whole
-  // boarding the row described) both defeated explicit OOC corrections. Every
-  // mutation path now withdraws the writes of replies that no longer stand,
+  // Were the row left in place when that reply is deleted, edited, truncated or
+  // regenerated, <character_attire> would inject it at the recency end of every
+  // later turn, where what a withdrawn reply said outweighs an explicit OOC
+  // correction. So every
+  // mutation path withdraws the writes of replies that no longer stand,
   // restoring the value recorded before them, and an edited LATEST reply is
   // re-audited from its new text.
 
@@ -3459,9 +3482,8 @@ export class ChatService {
         all.push(...this.attireRepo.rollbackForMessages({ campaignId, messageIds: withdrawnMessageIds, reason: cause, turn }));
       }
       // The sweep behind it takes only rows never re-confirmed since their write
-      // (never seen present in a later audited turn): a row written before this
-      // rule existed and carried through many later turns is de facto canon and
-      // is left to the maintenance tool (`--max-carry`), not churned here. Each
+      // (never seen present in a later audited turn): a row carried through
+      // many later turns is de facto canon and is left alone here. Each
       // pass withdraws one layer; a restored provenance can itself be dead (two
       // regenerated replies in a row), so loop until nothing fresh remains.
       for (let pass = 0; pass < 5; pass++) {
@@ -3709,6 +3731,7 @@ export class ChatService {
           input.assistantText || (input.assistantThinking ? "*[Response contained only thinking]*" : ""),
           input.outputTruncated ?? false,
           input.maxOutputTokens,
+          input.stopReason ?? null,
         );
     return {
       id: createId(),
@@ -3734,7 +3757,6 @@ export class ChatService {
       createdAt: assistantNow,
       updatedAt: assistantNow,
       attachments: [],
-      generatedImages: [],
     };
   }
 }
@@ -3854,16 +3876,97 @@ export function renderAntiRepetitionRules(antiRepetitionJson: string | null): st
   } catch { return null; }
 }
 
-const RUNTIME_META_PREFIXES = [
-  "**Credit Balance Error:**",
-  "**API Error:**",
-  "**Network Error:**",
-  "**Authentication Error:**",
-  "*[Stopped before response began]*",
-  "*[Response contained only thinking]",
-];
+/**
+ * The composer's runtime messages for a windowed transcript. The opening scene (a cold-start row) is the story's first
+ * scene, narrated, so it is read as an assistant turn. In a campaign session each assistant row is headed by its scene
+ * state, with a scene break when the place changed since the last one, and a row without scene data carries the last
+ * known scene state forward. Each message takes its attachments from `attachments` by id. `decorate` rewrites a
+ * message's text after its scene state is added and its transport markers are off (a reader marks the message it
+ * reads with it); the live turn passes none. The list then goes through normalizeRuntimeMessages, and a window that
+ * starts at the opening scene is led by a one-line user turn, since the provider APIs expect a transcript to open with
+ * one.
+ */
+export function composerRuntimeMessages(
+  windowed: ReadonlyArray<{ id: string; role: string; content: string }>,
+  input: {
+    isCampaignSession: boolean;
+    attachments: ReadonlyMap<string, ChatPromptAttachment[]>;
+    decorate?: (messageId: string, text: string) => string;
+  },
+): Array<{ role: "user" | "assistant"; content: string; attachments: ChatPromptAttachment[] }> {
+  let prevSceneLocation: string | null = null;
+  let lastKnownSceneTag: string | null = null;
+  const runtimeMessages = normalizeRuntimeMessages(windowed.filter((message) => !isTransportPlaceholder(message.content)).map((message) => {
+    const role = message.role === OPENING_SCENE_ROLE ? "assistant" : message.role as "user" | "assistant";
+    let content = message.content;
+    if (role === "assistant" && input.isCampaignSession) {
+      const sceneDataRaw = "sceneData" in message ? (message as { sceneData?: string | null }).sceneData : null;
+      if (sceneDataRaw) {
+        const scene = deserializeSceneData(sceneDataRaw);
+        if (scene) {
+          let prefix = "";
+          if (prevSceneLocation && scene.location && scene.location !== prevSceneLocation) {
+            prefix = `[SCENE BREAK — Location: ${scene.location}]\n`;
+          }
+          prevSceneLocation = scene.location ?? prevSceneLocation;
+          lastKnownSceneTag = serializeSceneForContext(scene, scene.notPresent);
+          content = `${prefix}${lastKnownSceneTag}\n${content}`;
+        }
+      } else if (lastKnownSceneTag) {
+        content = `${lastKnownSceneTag}\n${content}`;
+      }
+    }
+    return {
+      role,
+      content: input.decorate ? input.decorate(message.id, sanitizeRuntimeMessageContent(content)) : content,
+      attachments: input.attachments.get(message.id) ?? [],
+    };
+  }));
+  if (windowed[0]?.role === OPENING_SCENE_ROLE && runtimeMessages[0]?.role === "assistant") {
+    runtimeMessages.unshift({ role: "user", content: OPENING_SCENE_LEAD, attachments: [] });
+  }
+  return runtimeMessages;
+}
 
-function normalizeRuntimeMessages(messages: Array<{ role: "user" | "assistant"; content: string; attachments: ChatPromptAttachment[] }>) {
+/** A character's line in the attire block: the attire, with the turns since it last changed, marked stale from the
+ *  session's threshold. */
+export function formatAttireLine(
+  name: string,
+  row: { attireDescription: string; lastUpdatedTurn: number },
+  currentTurn: number,
+  staleThreshold: number,
+): string {
+  const turnsAgo = Math.max(0, currentTurn - row.lastUpdatedTurn);
+  const stale = turnsAgo >= staleThreshold;
+  const freshness = stale
+    ? `last updated ${turnsAgo} turns ago [stale; consider plausible changes since this character was last seen]`
+    : `last updated ${turnsAgo} turn${turnsAgo === 1 ? "" : "s"} ago`;
+  return `${name} (${freshness}): ${row.attireDescription}`;
+}
+
+/** The speed a composer call asks for: "fast" for a direct Anthropic model with fast pricing under the session's fast
+ *  switch, or for an OpenAI model that supports it under the OpenAI fast dial; otherwise none (standard). */
+export function composerSpeedFor(
+  model: { id: string; provider: string; supportsFastMode: boolean },
+  contextSettings: Pick<ContextSettings, "fastModeEnabled" | "openaiFastModeEnabled"> | null | undefined,
+): "fast" | undefined {
+  const anthropicFastOn = Boolean(contextSettings?.fastModeEnabled
+    && model.supportsFastMode
+    && model.provider === "anthropic");
+  return openaiFastModeFor(model.id, contextSettings?.openaiFastModeEnabled) ?? (anthropicFastOn ? "fast" : undefined);
+}
+
+/** The scene a transcript ends in: the scene data of its last message that carries one, or no place and nobody. */
+export function sceneStateAt(transcript: ReadonlyArray<{ sceneData?: unknown }>): { location: string | null; present: string[]; presentUnaware: string[] } {
+  for (let index = transcript.length - 1; index >= 0; index -= 1) {
+    const sceneData = transcript[index]!.sceneData;
+    const scene = typeof sceneData === "string" ? deserializeSceneData(sceneData) : null;
+    if (scene) return { location: scene.location ?? null, present: scene.present ?? [], presentUnaware: scene.presentUnaware ?? [] };
+  }
+  return { location: null, present: [], presentUnaware: [] };
+}
+
+export function normalizeRuntimeMessages(messages: Array<{ role: "user" | "assistant"; content: string; attachments: ChatPromptAttachment[] }>) {
   const normalized: Array<{ role: "user" | "assistant"; content: string; attachments: ChatPromptAttachment[] }> = [];
   for (const message of messages) {
     if (shouldSkipRuntimeMessage(message.content)) continue;
@@ -3890,7 +3993,7 @@ function joinMessageContent(left: string, right: string) {
 }
 
 function shouldSkipRuntimeMessage(content: string) {
-  return RUNTIME_META_PREFIXES.some((prefix) => content.startsWith(prefix));
+  return isTransportPlaceholder(content);
 }
 
 // Strip the transport markers this service appends to persisted assistant
@@ -3904,20 +4007,25 @@ function shouldSkipRuntimeMessage(content: string) {
 function sanitizeRuntimeMessageContent(content: string) {
   return stripTruncationWarning(content
     .replace(/\n\n\*\[Stopped\]\*$/, "")
-    .replace(/\n\n---\n\n\*\[Stream interrupted:[\s\S]*?\]\*$/, ""));
+    .replace(/\n\n---\n\n\*\[Stream interrupted:[\s\S]*?\]\*$/, "")
+    .replace(/\n\n\*\[(?:stream )?error: [\s\S]*?\]\*\n?$/, ""));
 }
 
-function appendTruncationWarning(content: string, outputTruncated: boolean, maxOutputTokens: number | null | undefined) {
+/** Stop reasons that mean the reply reached the output token limit; any other stop on a cut reply is named. */
+const OUTPUT_LIMIT_STOP_REASONS = new Set(["length", "max_tokens", "MAX_TOKENS", "incomplete:max_output_tokens"]);
+
+function appendTruncationWarning(content: string, outputTruncated: boolean, maxOutputTokens: number | null | undefined, stopReason: string | null = null) {
   if (!outputTruncated) return content;
+  if (stopReason && !OUTPUT_LIMIT_STOP_REASONS.has(stopReason)) {
+    return `${content}\n\n---\n\n**⚠ Output truncated** — the provider stopped the reply early (${stopReason.replace(/[()\n]/g, " ").trim()}). The response was cut off.`;
+  }
   const limit = (maxOutputTokens ?? 32768).toLocaleString();
   return `${content}\n\n---\n\n**⚠ Output truncated** — hit the model's max output token limit (${limit}). The response was cut off.`;
 }
 
-// Strip the truncation warning banner appendTruncationWarning adds, so a
-// "continue" resumes from the actual prose rather than the banner text.
-/** Session-detail campaign fields that used to be placeholders: PC keys
- *  and embedding model from this session's dials, anti-repetition state from its
- *  own column — the same readings the campaign list serves. */
+/** Session-detail campaign fields: PC keys and embedding model from this
+ *  session's dials, anti-repetition state from its own column — the same
+ *  readings the campaign list serves. */
 function resolveSessionCampaignFields(contextOverridesJson: string | null | undefined, antiRepetitionJson: string | null | undefined) {
   const dials = safeParseJson<{ playerCharacterKeys?: unknown; embeddingModel?: unknown }>(contextOverridesJson ?? null, {}) ?? {};
   const rules = safeParseJson<{ antiRepetitionRules?: unknown; archivedAntiRepetitionRules?: unknown }>(antiRepetitionJson ?? null, {}) ?? {};
@@ -3929,8 +4037,10 @@ function resolveSessionCampaignFields(contextOverridesJson: string | null | unde
   };
 }
 
+// Strip the truncation warning banner appendTruncationWarning adds, so a
+// "continue" resumes from the actual prose rather than the banner text.
 function stripTruncationWarning(content: string): string {
-  return content.replace(/\n\n---\n\n\*\*⚠ Output truncated\*\* — hit the model's max output token limit \([^)]*\)\. The response was cut off\.$/, "").trimEnd();
+  return content.replace(/\n\n---\n\n\*\*⚠ Output truncated\*\* — (?:hit the model's max output token limit|the provider stopped the reply early) \([^)]*\)\. The response was cut off\.$/, "").trimEnd();
 }
 
 function isAbortError(error: unknown) {
@@ -3973,13 +4083,6 @@ function appendOneShotConstraint(systemPrompt: string | null, constraint: string
 function formatSessionExport(detail: SessionDetailResponse) {
   const lines = [`# ${detail.session.name}`, ""];
   for (const message of detail.messages) {
-    if (message.role === "cold-start") {
-      lines.push("## Cold Start");
-      lines.push("");
-      lines.push(message.content);
-      lines.push("");
-      continue;
-    }
     if (message.sceneData) {
       const scene = deserializeSceneData(message.sceneData);
       if (scene) {
@@ -3989,7 +4092,7 @@ function formatSessionExport(detail: SessionDetailResponse) {
         lines.push("");
       }
     }
-    lines.push(`## ${message.role === "user" ? "You" : "Assistant"}`);
+    lines.push(`## ${message.role === "user" ? "You" : message.role === OPENING_SCENE_ROLE ? "Opening scene" : "Assistant"}`);
     lines.push("");
     lines.push(cleanExportContent(message.content) || "_(empty)_");
     if (message.attachments.length) {
@@ -3997,12 +4100,6 @@ function formatSessionExport(detail: SessionDetailResponse) {
       lines.push("### Attachments");
       lines.push("");
       for (const attachment of message.attachments) lines.push(...formatExportAttachment(attachment));
-    }
-    if (message.generatedImages.length) {
-      lines.push("");
-      lines.push("### Generated Images");
-      lines.push("");
-      for (const image of message.generatedImages) lines.push(`- ${image.prompt} (${image.mimeType})`);
     }
     lines.push("");
   }
@@ -4033,6 +4130,7 @@ function cleanExportContent(content: string) {
   return content
     .replace(/\n*\*\[Stopped\]\*$/, "")
     .replace(/\n*(?:---\n\n)?\*\[Stream interrupted:[\s\S]*?\]\*$/, "")
+    .replace(/\n*\*\[(?:stream )?error: [\s\S]*?\]\*\n?$/, "")
     .trim();
 }
 
@@ -4049,9 +4147,6 @@ function buildMarkdownFence(content: string) {
   return "`".repeat(Math.max(3, longestRun + 1));
 }
 
-// Living World — NPC initiative norms, injected after the scene-instruction block.
-// Runtime-injected (never stored in campaign.system_prompt) so the sysprompt-audit
-// worker cannot clobber them.
 // Living World — parse a GM-spotlight marker: `[GM SPOTLIGHT — Name]` or
 // `[GM SPOTLIGHT — Name: steer]`. Tolerant of the ASCII hyphen too.
 export function parseSpotlightMarker(content: string): { name: string; steer: string | null } | null {
@@ -4060,6 +4155,9 @@ export function parseSpotlightMarker(content: string): { name: string; steer: st
   return { name: m[1]!.trim(), steer: m[2]?.trim() || null };
 }
 
+// Living World — NPC initiative norms, injected after the scene-instruction block.
+// Runtime-injected (never stored in campaign.system_prompt) so the sysprompt-audit
+// worker cannot clobber them.
 export function buildInitiativeNorms(initiative: "subtle" | "normal" | "assertive"): string {
   const core = "Named characters (NPCs) have interior lives, their own wants and goals (see <character_agendas> when present), and the standing right to disagree, refuse, deflect, bargain, lie, withhold, leave, or initiate actions consistent with their agendas. They are not extensions of the player and should not simply follow the player's lead. They do not volunteer information their sheet says they guard.";
   const tail = initiative === "subtle"
@@ -4077,14 +4175,26 @@ export function buildPlayerAuthorityReminder(playerCharacterKeys: string[]): str
 }
 
 export function buildWorldAuthorityNorms(playerCharacterKeys?: string[] | string): string {
-  // Accepts the full alias list (2026-08-24): the old single-name form left
-  // every alias after [0] unprotected — "Ryn" was never named in the norms,
-  // so the PC's alternate identity read as a normal NPC to the render model.
+  // Accepts the full alias list: with one name only, every alias after [0]
+  // goes unnamed in the norms, and the PC's alternate identity reads as a
+  // normal NPC to the render model.
   const keys = (typeof playerCharacterKeys === "string" ? [playerCharacterKeys] : playerCharacterKeys ?? [])
     .map((k) => k.trim()).filter(Boolean);
   const pc = keys[0] || "the player character";
   const aliases = keys.length > 1 ? ` — and every one of these names is the SAME player character: ${keys.join(", ")}` : "";
   return `## World Authority and Player Will\n\nWorld time belongs to the narrator. Yielding the floor governs conversation, and reality keeps moving: interruptions, arrivals, messages, weather, and events elsewhere move at any moment, including mid-scene. When a <due_beats> event is supplied, it HAPPENS in that reply as an event in motion, never as an offer, a question, or something deferred.\n\n${pc}'s will is inviolate${aliases}: never write their choices, words, thoughts, feelings, or voluntary actions. That includes one-word interjections, summaries or echoes of what they "would" say, and operating their powers, tools, or devices on their behalf. The world reaches their body and senses: blows land, blasts throw them, and sensations register. Write the world's impact up to their skin, never past their will. When the scene reaches a point where only ${pc} can speak, choose, or act, END THE REPLY at that moment of decision and return the floor. A reply that stops at their decision is complete. A reply that answers for them is wrong.`;
+}
+
+/** The drive sheet the composer may read for a name: the name as `normalizePresentNames` reads it, then the sheet with
+ *  that exact name, else the one sheet sharing its `characterNameKey` (two sharing it is ambiguous: none). A sealed
+ *  sheet is never returned, so a hidden antagonist reads exactly like a character with no sheet. */
+export function resolveComposerSheet<T extends { characterName: string; sealed?: boolean }>(sheets: readonly T[], rawName: string): T | undefined {
+  const name = normalizePresentNames([rawName])[0] ?? rawName.trim();
+  const exact = sheets.find((sheet) => sheet.characterName === name);
+  const key = characterNameKey(name);
+  const byKey = sheets.filter((sheet) => characterNameKey(sheet.characterName) === key);
+  const found = exact ?? (byKey.length === 1 ? byKey[0] : undefined);
+  return found && !found.sealed ? found : undefined;
 }
 
 export function isPlayerCharacter(name: string, keys: string[]): boolean {
@@ -4118,19 +4228,22 @@ export function renderOffscreenMemoryBlock(
   relevantCharacters: string[],
   maxFacts = 12,
   maxChars = 2200,
+  roster: readonly string[] = [],
 ): { block: string | null; facts: number; characters: number } {
   const relevant = relevantCharacters.map((n) => n.trim()).filter(Boolean);
   if (relevant.length === 0 || ledger.length === 0) return { block: null, facts: 0, characters: 0 };
-  const relevantLower = new Set(relevant.map((n) => n.toLocaleLowerCase()));
   const lines: string[] = [];
   const touched = new Set<string>();
   let used = 0;
   for (const event of ledger) { // ledger arrives newest-first
     if (lines.length >= maxFacts) break;
-    const knowers = event.knownBy.filter((k) => relevantLower.has(k.toLocaleLowerCase()));
+    // A knower the world tick wrote as a first name or surname ("Wilkins") is the roster person it names
+    // (knowers.ts); a relevant character answers to a knower as written or by name key.
+    const knownBy = roster.length > 0 ? canonicalKnowerNames(event.knownBy, roster).names : event.knownBy;
+    const knowers = relevant.filter((name) => matchingKnower(knownBy, name) !== null);
     if (knowers.length === 0) continue;
     const summary = event.name.replace(/^Offscreen — /, "");
-    const line = `- (known to: ${event.knownBy.join(", ")})${event.window ? ` [${event.window}]` : ""} ${summary}`;
+    const line = `- (known to: ${knownBy.join(", ")})${event.window ? ` [${event.window}]` : ""} ${summary}`;
     if (used + line.length > maxChars) break;
     lines.push(line);
     used += line.length + 1;
@@ -4143,8 +4256,8 @@ export function renderOffscreenMemoryBlock(
 
 // A present character's want carried unengaged to STALE_WANT_PRESSURE is what the
 // agenda line renders as "wants URGENTLY (will act on this now)". When canon has
-// quietly settled its premise the composer keeps acting on a dead want (a lost
-// bag, 2026-09-26) — surface it as a context note so the player sees
+// quietly settled its premise the composer keeps acting on a dead want, so
+// surface it as a context note: the player sees
 // it in the turn's context dropdown instead of in a week of the same question.
 export function staleWantNote(entries: Array<{ name: string; sheet: DriveSheet }>): string | null {
   const items: string[] = [];
@@ -4202,6 +4315,17 @@ export function renderAgendaLine(name: string, sheet: DriveSheet, isUnaware: boo
   return line;
 }
 
+/** True when `word` occurs in `text` with no letter or digit directly before or after it. */
+function containsWholeWord(text: string, word: string): boolean {
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, "u").test(text);
+}
+
+/** A custom endpoint's model id (`custom:<endpoint>:<model>`): unpriced by design. */
+function isCustomModelId(modelId: string): boolean {
+  return modelId.startsWith("custom:");
+}
+
 function safeParseJson<T>(value: string | null | undefined, fallback: T): T {
   if (!value) return fallback;
   try { return JSON.parse(value); } catch { return fallback; }
@@ -4254,6 +4378,59 @@ function sceneBaseLocation(location: string): string {
   return (cut >= 0 ? normalized.slice(0, cut) : normalized).trim();
 }
 
+/**
+ * The transcript the composer receives on a turn: `conversation` windowed by the session's dials, or whole when the
+ * session has no context settings. The live turn builds its request from it, and the Injected-text viewer asks it
+ * whether the next turn's transcript starts at the opening scene, so the two give the same answer.
+ */
+export function composerTranscript<T extends { role: string; content: string }>(conversation: T[], input: {
+  isCampaignSession: boolean;
+  campaign: { systemPrompt?: string | null; antiRepetitionJson?: string | null } | null | undefined;
+  contextSettings: ContextSettings | null | undefined;
+  model: { id: string; provider: string; ctx: number; maxOut: number };
+}): T[] {
+  const { isCampaignSession, campaign, contextSettings, model } = input;
+  // A session with no context settings (standalone, wizard) is windowed only to what the model can take: its own
+  // window as the budget, the default guaranteed count, no retrieval reservation.
+  if (!contextSettings) {
+    return windowConversation(conversation, {
+      modelCtx: model.ctx,
+      modelMaxOut: model.maxOut,
+      contextBudgetTokens: Math.max(0, model.ctx - model.maxOut),
+      guaranteedMessageCount: contextSettingsSchema.parse({}).guaranteedMessageCount,
+      systemPromptTokens: estimateTokens(campaign?.systemPrompt ?? ""),
+      retrievedContextTokens: 0,
+    });
+  }
+  const systemPromptTokens = isCampaignSession
+    ? estimateTokens(buildSessionSystemPrompt({
+        systemPrompt: campaign?.systemPrompt ?? null,
+        isCampaignSession,
+        antiRepetitionJson: campaign?.antiRepetitionJson ?? null,
+        npcInitiative: contextSettings.npcInitiative,
+        playerCharacterKeys: contextSettings.playerCharacterKeys,
+        gritBlocks: buildGritBlocks(contextSettings),
+        characterIntegrity: contextSettings.characterIntegrityEnabled ? buildCharacterIntegrityBlock() : null,
+        contentHonesty: contextSettings.contentHonestyEnabled && contentHonestyApplies(model) ? buildContentHonestyBlock() : null,
+      }) ?? "")
+    : estimateTokens(campaign?.systemPrompt ?? "");
+  return windowConversation(conversation, {
+    modelCtx: model.ctx,
+    modelMaxOut: model.maxOut,
+    contextBudgetTokens: contextSettings.contextBudgetTokens,
+    guaranteedMessageCount: contextSettings.guaranteedMessageCount,
+    systemPromptTokens,
+    // The retrieval dial is a reservation for the retrieved section, so it
+    // is reserved only when the engine runs for this session. With
+    // retrieval Off nothing is retrieved, and the
+    // reservation used to shrink the transcript backfill by the whole dial.
+    // The dial, not the measured section, stays the reservation: a
+    // per-turn measurement would move the window start and cost
+    // prompt-cache hits.
+    retrievedContextTokens: retrievalRuns(contextSettings) ? contextSettings.retrievalBudgetTokens : 0,
+  });
+}
+
 export function windowConversation<T extends { role: string; content: string }>(
   conversation: T[],
   budget: {
@@ -4265,8 +4442,13 @@ export function windowConversation<T extends { role: string; content: string }>(
     retrievedContextTokens: number;
   },
 ): T[] {
-  const nonColdStart = conversation.filter(m => m.role !== "cold-start");
-  if (nonColdStart.length <= budget.guaranteedMessageCount) return conversation;
+  // A leading cold-start row is the campaign's opening scene, the story's first message. It is windowed like any other
+  // message and never pinned: it stays while the window reaches back to it and it fits, and leaves once the story
+  // outgrows the window. The stride grid below is laid over the messages after it, so it moves no window start (in a
+  // session that alternates, an aligned start still lands on a player's message).
+  const opening = conversation[0]?.role === OPENING_SCENE_ROLE ? conversation[0] : null;
+  const story = opening ? conversation.slice(1) : conversation;
+  if (story.length <= budget.guaranteedMessageCount) return conversation;
 
   const modelInputBudget = budget.modelCtx - budget.modelMaxOut;
   const effectiveBudget = Math.floor(
@@ -4274,16 +4456,15 @@ export function windowConversation<T extends { role: string; content: string }>(
   );
   const fixedCost = budget.systemPromptTokens + budget.retrievedContextTokens;
   let remaining = effectiveBudget - fixedCost;
-  const coldStart = conversation.filter(m => m.role === "cold-start");
-  const guaranteed = nonColdStart.slice(-budget.guaranteedMessageCount);
+  const guaranteed = story.slice(-budget.guaranteedMessageCount);
   // When the system prompt + retrieval budget already consume (almost) the whole
   // window, there is no room to backfill older turns. Returning the FULL
   // unwindowed conversation here sent every message (thousands of turns) to the
   // provider → ctx-overflow 400 / huge bill. Degrade to the minimal guaranteed
   // window instead — the same shape the backfillCount===0 path returns.
-  if (remaining <= 0) return [...coldStart, ...guaranteed];
+  if (remaining <= 0) return guaranteed;
 
-  const older = nonColdStart.slice(0, -budget.guaranteedMessageCount);
+  const older = story.slice(0, -budget.guaranteedMessageCount);
   // Estimate guaranteed cost from the stable older-message average so the backfill
   // budget doesn't oscillate per turn and flip rawStart across stride boundaries.
   const avgTokens = older.length > 0
@@ -4300,10 +4481,10 @@ export function windowConversation<T extends { role: string; content: string }>(
     backfillCount++;
   }
 
-  if (backfillCount === 0) return [...coldStart, ...guaranteed];
+  if (backfillCount === 0) return guaranteed;
   // Pin the window start to a stride boundary so the message prefix stays
   // byte-identical across consecutive turns (Anthropic prompt-cache hits on the
-  // message breakpoint, bafc0ee). The pin may never
+  // message breakpoint). The pin may never
   // push the transcript past the effective budget. It used to re-include up to
   // CACHE_STRIDE − 1 older messages AFTER the backfill had stopped exactly at
   // the budget, so a long session's prompt ran tens of thousands of tokens over
@@ -4331,11 +4512,11 @@ export function windowConversation<T extends { role: string; content: string }>(
     const kept = older.length - ceilStart;
     if (ceilStart < older.length && kept >= Math.ceil(backfillCount * MIN_KEPT_FRACTION)) start = ceilStart;
   }
-  return [...coldStart, ...older.slice(start), ...guaranteed];
-}
-
-function extractInlineThinking(text: string): { thinking: string | null; content: string } {
-  const blocks: string[] = [];
-  const cleaned = text.replace(/<(?:thinking|think)>([\s\S]*?)<\/(?:thinking|think)>\s*/g, (_, block) => { blocks.push(block); return ""; });
-  return { thinking: blocks.length ? blocks.join("\n") : null, content: cleaned };
+  const backfill = older.slice(start);
+  // The opening comes along when the window reaches the story's first message and it fits in what is left.
+  if (opening && start === 0) {
+    const backfillWindowTokens = backfill.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+    if (backfillWindowTokens + estimateTokens(opening.content) <= remaining) return [opening, ...backfill, ...guaranteed];
+  }
+  return [...backfill, ...guaranteed];
 }

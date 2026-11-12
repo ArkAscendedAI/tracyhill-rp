@@ -14,18 +14,17 @@ import type { AvailableChatModel } from "../auth/providerKeyApi";
  * Google effort models (Gemini 3.x) cannot
  * disable thinking on the wire — "off" selects the lowest legal level and
  * forwards the temperature, every other mode pins `temperature: 1`.
- * The old clause hid the dial for them in every
- * mode; dropping it outright would have shown a dead knob while thinking is
- * on. The mode gate is what makes the dial honest, matching Android's
+ * The mode gate therefore covers them too: hidden in every mode, the dial
+ * would be missing where it works; shown in every mode, it would be a dead
+ * knob while thinking is on. It matches Android's
  * `!thinkingActive && supportsTemperature`.
  *
- * The z.ai and custom-Responses
- * clauses are gone. The z.ai runtime sends the caller's `temperature` (default
+ * z.ai and custom Responses endpoints need no clause of their own.
+ * The z.ai runtime sends the caller's `temperature` (default
  * 1) with thinking off and on, for every entry that has the dial; an entry
  * flagged `supportsTemperature: false` gets none (GLM-5.3 and GLM-5.3 Flash
  * since 2026-10-01: z.ai ignores it while they reason, which they always
- * do), and the flag check below hides its dial. The runtime hard-coded 1.0
- * only at the V2 launch, fixed 2026-06-10. The Responses runtime forwards the
+ * do), and the flag check below hides its dial. The Responses runtime forwards the
  * temperature for a custom endpoint unless the endpoint's model id resolves to
  * a catalog reasoning model, which gets `reasoning` instead.
  * The provider-runtime tests pin these facts ("temperature

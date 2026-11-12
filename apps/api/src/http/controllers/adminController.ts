@@ -2,6 +2,7 @@ import type { RequestHandler } from "express";
 
 import {
   adminResetUserPasswordRequestSchema,
+  adminUpdateUserDefaultModelRequestSchema,
   adminUpdateUserRoleRequestSchema,
   createAdminUserRequestSchema,
 } from "@tracyhill-rp/contracts";
@@ -19,23 +20,8 @@ export function createAdminController(admin: AdminService, audit: AuditService) 
         ...getAuditContext(req, res),
         action: "admin.storage.viewed",
         metadata: {
-          imageCount: response.dataDir.imageCount,
           totalBytes: response.dataDir.total,
         },
-      });
-      res.json(response);
-    } catch (error) {
-      next(error);
-    }
-  };
-
-  const purgeImages: RequestHandler = (req, res, next) => {
-    try {
-      const response = admin.purgeImages();
-      audit.record({
-        ...getAuditContext(req, res, { targetType: "images", targetId: "generated-images" }),
-        action: "admin.images.purged",
-        metadata: { deleted: response.deleted },
       });
       res.json(response);
     } catch (error) {
@@ -61,8 +47,9 @@ export function createAdminController(admin: AdminService, audit: AuditService) 
     try {
       const parsed = createAdminUserRequestSchema.safeParse(req.body);
       if (!parsed.success) {
-        // Every refusal in this controller names the field and the reason after the old prefix. Zod's messages never
-        // quote a string's value, so no password is echoed.
+        // Every refusal in this controller names the field and the reason after the old prefix. Zod's type, presence
+        // and length messages carry no value; its enum messages quote the received value (a role, for example), so no
+        // field that can hold a password may be an enum.
         res.status(400).json({ error: `invalid admin user request: ${describeIssues(parsed.error)}` });
         return;
       }
@@ -134,6 +121,26 @@ export function createAdminController(admin: AdminService, audit: AuditService) 
     }
   };
 
+  const updateUserDefaultModel: RequestHandler = (req, res, next) => {
+    try {
+      const parsed = adminUpdateUserDefaultModelRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: `invalid admin default model request: ${describeIssues(parsed.error)}` });
+        return;
+      }
+      const targetUserId = String(req.params.userId);
+      const response = admin.updateUserDefaultModel(targetUserId, parsed.data);
+      audit.record({
+        ...getAuditContext(req, res, { targetType: "user", targetId: targetUserId }),
+        action: "admin.user.default_model_updated",
+        metadata: { modelId: response.user.defaultModelId },
+      });
+      res.json(response);
+    } catch (error) {
+      next(error);
+    }
+  };
+
   const listUserSessions: RequestHandler = (req, res, next) => {
     try {
       const targetUserId = String(req.params.userId);
@@ -181,5 +188,16 @@ export function createAdminController(admin: AdminService, audit: AuditService) 
     }
   };
 
-  return { storage, purgeImages, listUsers, createUser, deleteUser, resetUserPassword, updateUserRole, listUserSessions, getUserSessionDetail, listAuditEvents };
+  return {
+    storage,
+    listUsers,
+    createUser,
+    deleteUser,
+    resetUserPassword,
+    updateUserRole,
+    updateUserDefaultModel,
+    listUserSessions,
+    getUserSessionDetail,
+    listAuditEvents,
+  };
 }

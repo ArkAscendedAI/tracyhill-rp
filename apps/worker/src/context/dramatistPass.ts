@@ -112,7 +112,7 @@ export interface DramatistPassInput {
   storyNow: string;
   // Epoch of `storyNow` when the caller has it: year-less labels a
   // beat's `afterInworld` inherits are re-anchored to the campaign's year. It
-  // is also the clock the scheme steps' not-before dates are read against
+  // is also the clock the scheme steps' not-before dates are read against:
   // without it a dated step stays out of the inventory.
   storyNowEpoch?: number | null;
   sceneSnapshot: string;
@@ -335,7 +335,7 @@ async function callModel(
     temperature: 0, thinkingMode: workerThinkingModeFor(input.modelId, input.effort ?? null), thinkingBudget: null, effort: input.effort ?? null, cacheTtl: "off",
     speed: input.speed,
     requestId: `dramatist-${input.run.id}-${stage}`, signal: deadlineSignal,
-  }, { onStart: () => {}, onDelta: (delta) => { output += delta; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { output = ""; }, input.signal), input.signal);
+  }, { onStart: () => {}, onDelta: (delta) => { output += delta; }, onReset: () => { output = ""; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { output = ""; }, input.signal), input.signal);
   return output;
 }
 

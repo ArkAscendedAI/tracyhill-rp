@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { CreateInviteResponse, Invite, Role } from "@tracyhill-rp/contracts";
 
 import { ADMIN_INVITES_QUERY_KEY, createInvite, getInvites, revokeInvite } from "./adminApi";
+import { Icon } from "../../shared/ui/Icon";
 
 // Invite links in Admin: Users. One link makes one account, with
 // sign-up off and without email; the person picks a username (unless the link fixes one) and a password.
@@ -37,6 +38,7 @@ export function InviteLinks({ onBack }: { onBack: () => void }) {
   const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
   const invites = useQuery({ queryKey: ADMIN_INVITES_QUERY_KEY, queryFn: getInvites });
   const create = useMutation({
+    meta: { inlineError: true },
     mutationFn: createInvite,
     onSuccess: (response) => {
       setMade(response);
@@ -46,6 +48,7 @@ export function InviteLinks({ onBack }: { onBack: () => void }) {
     },
   });
   const revoke = useMutation({
+    meta: { inlineError: true },
     mutationFn: revokeInvite,
     onSuccess: () => {
       setConfirmingRevoke(null);
@@ -59,8 +62,10 @@ export function InviteLinks({ onBack }: { onBack: () => void }) {
 
   return (
     <div className="stack stack-tight">
-      <div className="row gap-sm">
-        <button type="button" className="secondary-button" disabled={busy} onClick={onBack}>Back</button>
+      <div className="admin-nav">
+        <button type="button" className="ghost-button admin-back" disabled={busy} onClick={onBack}>
+          <Icon name="chevron-left" size={14} /> Back
+        </button>
       </div>
       <p className="muted small-copy">
         An invite link lets one person create their own account, even with sign-up off and without email. Send it any way you like. It works once, until it expires.
@@ -114,27 +119,30 @@ export function InviteLinks({ onBack }: { onBack: () => void }) {
           </button>
         </div>
       </div>
-      <div className="stack stack-tight" style={{ maxHeight: 260, overflowY: "auto" }}>
+      <section className="admin-section" aria-label="Invite links">
+        <h3 className="admin-section-title">Links <span className="admin-section-count">{list.length}</span></h3>
         {invites.isLoading ? <p className="muted small-copy">Loading invites...</p> : null}
         {invites.isSuccess && list.length === 0 ? <p className="muted small-copy">No invite links yet.</p> : null}
-        {list.map((invite) => (
-          <article key={invite.id} className="card stack stack-tight">
-            <div className="section-head">
-              <span className="small-copy">{describeInvite(invite)}</span>
-              {invite.status === "open" ? (
-                confirmingRevoke === invite.id ? (
-                  <span className="row gap-sm">
-                    <button type="button" className="danger-button" disabled={busy} onClick={() => revoke.mutate(invite.id)}>Withdraw link?</button>
-                    <button type="button" className="ghost-button" disabled={busy} onClick={() => setConfirmingRevoke(null)}>Cancel</button>
-                  </span>
-                ) : (
-                  <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingRevoke(invite.id)}>Withdraw</button>
-                )
-              ) : null}
-            </div>
-          </article>
-        ))}
-      </div>
+        {list.length ? (
+          <ul className="admin-list">
+            {list.map((invite) => (
+              <li key={invite.id} className={`admin-invite-row${invite.status === "open" ? " is-open" : ""}`}>
+                <span>{describeInvite(invite)}</span>
+                {invite.status === "open" ? (
+                  confirmingRevoke === invite.id ? (
+                    <span className="row gap-sm">
+                      <button type="button" className="danger-button" disabled={busy} onClick={() => revoke.mutate(invite.id)}>Withdraw link?</button>
+                      <button type="button" className="ghost-button" disabled={busy} onClick={() => setConfirmingRevoke(null)}>Cancel</button>
+                    </span>
+                  ) : (
+                    <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingRevoke(invite.id)}>Withdraw</button>
+                  )
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
     </div>
   );
 }

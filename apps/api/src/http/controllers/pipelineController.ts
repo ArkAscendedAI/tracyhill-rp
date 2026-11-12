@@ -128,9 +128,9 @@ export function createPipelineController(pipeline: PipelineService, audit: Audit
 }
 
 /**
- * The 400 for a rulings submit the contract refuses, naming the cap or the ruling that broke it. It used to
- * be the bare "invalid rulings request", which clients show verbatim (Android 1.2.0 among them), so an owner with 51
- * ready rulings or one pasted past 4,000 characters had nothing to go on. The prefix stays for anything that greps it.
+ * The 400 for a rulings submit the contract refuses, naming the cap or the ruling that broke it. Clients show the
+ * message verbatim, and from a bare "invalid rulings request" an owner with 51 ready rulings or one pasted past 4,000
+ * characters has nothing to go on. The prefix stays for anything that greps it.
  */
 function describeRulingsRequestProblem(issues: ReadonlyArray<{ code: string; path: ReadonlyArray<string | number> }>, body: unknown): string {
   const issue = issues[0];

@@ -3,22 +3,17 @@ import { DEFAULT_EMBEDDING_MODEL } from "@tracyhill-rp/model-catalog";
 /**
  * The ONE campaign-scoped embedding-model resolver.
  *
- * The embedding model is a per-SESSION Engine dial (migration 0077 retired
- * campaign-scoped settings; `831e273`). Four surfaces kept reading it from the
- * campaign's `context_defaults_json` FOSSIL — a column nothing has written since
- * 0077, NULL for every campaign created after it — so every manual lorebook
- * create/update/revert/import, the coverage monitor and the reembed tool
- * resolved `google:gemini-embedding-2` for campaigns whose sessions ran
- * `openai:text-embedding-3-large`. Hand-authored entries got a gemini vector
- * only and were invisible to the session's semantic pool (one campaign: 124
- * openai vs 113 google rows on 2026-09-02).
+ * The embedding model is a per-SESSION Engine dial; a campaign holds no settings
+ * of its own. A campaign-scoped caller (a manual lorebook create, update, revert
+ * or import, the coverage monitor) must still embed with the model the campaign's
+ * sessions search with: an entry embedded under another model is invisible to
+ * the session's semantic pool.
  *
- * Authority now = the campaign's NEWEST non-deleted session's
+ * Authority = the campaign's NEWEST non-deleted session's
  * `contextOverrides.embeddingModel` — the same "most recently touched session"
- * rule workspaceService uses to clone dials onto a new session — falling back
+ * rule workspaceService uses to find the campaign's session — falling back
  * to DEFAULT_EMBEDDING_MODEL (which is also what contextEngine.resolveSettings
- * yields for a session with no override). `campaigns.context_defaults_json` is
- * no longer read anywhere; the column stays in place.
+ * yields for a session with no override).
  */
 export interface EmbedModelSessionSource {
   findNewestForCampaign(userId: string, campaignId: string): { contextOverridesJson: string | null; updatedAt?: string | null } | undefined;

@@ -19,6 +19,7 @@ export function DeleteAccountDialog({ open, onClose, onDeleted, currentUsername 
   const [deleteCode, setDeleteCode] = useState("");
   const [deleteFlow, setDeleteFlow] = useState<(Pick<RequestAccountDeletionResponse, "deleteToken" | "emailMasked" | "devVerificationCode"> & { verified: boolean }) | null>(null);
   const requestDeleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: requestAccountDeletion,
     onSuccess: (data) => {
       setDeleteCode("");
@@ -27,6 +28,7 @@ export function DeleteAccountDialog({ open, onClose, onDeleted, currentUsername 
     },
   });
   const resendDeleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: resendAccountDeletion,
     onSuccess: (data) => {
       setDeleteCode("");
@@ -39,6 +41,7 @@ export function DeleteAccountDialog({ open, onClose, onDeleted, currentUsername 
     },
   });
   const confirmDeleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: confirmAccountDeletion,
     onSuccess: () => {
       setDeleteCode("");
@@ -47,6 +50,7 @@ export function DeleteAccountDialog({ open, onClose, onDeleted, currentUsername 
     },
   });
   const executeDeleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: executeAccountDeletion,
     onSuccess: () => {
       resetDialog();
@@ -78,7 +82,7 @@ export function DeleteAccountDialog({ open, onClose, onDeleted, currentUsername 
         <div className="stack stack-tight">
           {deleteStep === "confirm" ? (
             <div className="stack stack-tight">
-              <p className="muted small-copy">This permanently deletes your account, sessions, attachments, generated images, campaigns, runs, templates, and remembered devices.</p>
+              <p className="muted small-copy">This permanently deletes your account, sessions, attachments, campaigns, runs, templates, and remembered devices.</p>
               <p className="muted small-copy">Type <strong>{currentUsername}</strong> to continue.</p>
               <label className="stack stack-tight">
                 <span className="muted small-copy">Username Confirmation</span>
@@ -147,10 +151,10 @@ export function DeleteAccountDialog({ open, onClose, onDeleted, currentUsername 
           ) : deleteFlow ? (
             <div className="stack stack-tight">
               <p className="muted small-copy">Delete verification complete for {deleteFlow.emailMasked}. This action cannot be undone.</p>
-              {/* Theme tokens, not literals (the code style rule). color-mix keeps the tint derived from --danger. */}
+              {/* Theme tokens, not literals: color-mix keeps the tint derived from --danger. */}
               <div style={{ background: "color-mix(in srgb, var(--danger) 12%, transparent)", border: "1px solid color-mix(in srgb, var(--danger) 30%, transparent)", borderRadius: 12, padding: 16 }}>
                 <p style={{ margin: 0, color: "var(--danger)", fontWeight: 700 }}>THIS WILL PERMANENTLY DELETE ALL YOUR DATA</p>
-                <p style={{ margin: "8px 0 0", color: "var(--danger)" }}>All conversations, campaigns, keys, generated images, and account information will be erased. This action cannot be undone.</p>
+                <p style={{ margin: "8px 0 0", color: "var(--danger)" }}>All conversations, campaigns, keys, and account information will be erased. This action cannot be undone.</p>
               </div>
               <div className="row gap-sm end">
                 <button

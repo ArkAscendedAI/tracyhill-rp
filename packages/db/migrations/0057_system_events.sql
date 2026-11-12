@@ -1,6 +1,6 @@
 -- System events: persistent record of passive-subsystem failures (embeddings,
--- HyDE, researcher, scene validator, workers). Added after a DNS outage
--- silently killed context assembly for 14 turns.
+-- HyDE, researcher, scene validator, workers), so that none of them fails
+-- silently.
 CREATE TABLE system_events (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,

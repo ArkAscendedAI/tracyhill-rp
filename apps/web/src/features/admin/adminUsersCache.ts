@@ -1,9 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import type { AdminUsersResponse } from "@tracyhill-rp/contracts";
+import type { AdminUser, AdminUsersResponse } from "@tracyhill-rp/contracts";
 
-// The admin Users dialog's cached list (AdminUsersDialog.tsx). Pure cache
-// writes, unit-tested without React.
+// The admin Users dialog's cached list (AdminUsersDialog.tsx). Pure cache writes, unit-tested without React.
 
 export const ADMIN_USERS_QUERY_KEY = ["admin-users"] as const;
 
@@ -16,5 +15,12 @@ export const ADMIN_USERS_QUERY_KEY = ["admin-users"] as const;
 export function removeDeletedUser(queryClient: QueryClient, userId: string): void {
   queryClient.setQueryData<AdminUsersResponse>(ADMIN_USERS_QUERY_KEY, (current) =>
     current ? { ...current, users: current.users.filter((user) => user.id !== userId) } : current,
+  );
+}
+
+/** A saved account replaces its row in the cached list at once, so its page shows what the server stored. */
+export function replaceSavedUser(queryClient: QueryClient, saved: AdminUser): void {
+  queryClient.setQueryData<AdminUsersResponse>(ADMIN_USERS_QUERY_KEY, (current) =>
+    current ? { ...current, users: current.users.map((user) => (user.id === saved.id ? saved : user)) } : current,
   );
 }

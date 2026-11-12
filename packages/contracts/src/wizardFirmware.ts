@@ -1,3 +1,4 @@
+import { characterBaseName, isNowEntry } from "./characterNow";
 import { createLorebookEntryRequestSchema, lorebookPositionSchema, type LorebookPosition } from "./lorebook";
 
 // The marker line the generation prompt asks for is `PLAYER_CHARACTER: <name>`.
@@ -9,6 +10,10 @@ import { createLorebookEntryRequestSchema, lorebookPositionSchema, type Lorebook
 // emphasis and a colon on either side of the closing emphasis.
 const PLAYER_CHARACTER_MARKER_LINE = /^[\s*_`>#-]*PLAYER_CHARACTER[\s*_`]*:[\s*_`]*(.*?)[\s*_`]*$/i;
 export const WIZARD_PLAYER_CHARACTER_FALLBACK = "the player character";
+
+// The second marker line the generation prompt asks for, `PERSPECTIVE_SWITCHING: on` or `off`, read through the same
+// decoration as the player character's.
+const PERSPECTIVE_SWITCHING_MARKER_LINE = /^[\s*_`>#-]*PERSPECTIVE_SWITCHING[\s*_`]*:[\s*_`]*(.*?)[\s*_`]*$/i;
 
 /** The name text of a `PLAYER_CHARACTER:` marker line (possibly empty), or null for any other line. */
 function readPlayerCharacterMarker(line: string): string | null {
@@ -54,6 +59,48 @@ export function splitBroadRetrievalKeys(keys: string[] | undefined): { kept: str
     (BROAD_RETRIEVAL_KEYS.has(normalized.toLocaleLowerCase()) ? dropped : kept).push(normalized);
   }
   return { kept, dropped };
+}
+
+/** Whether `key` occurs in `text` as keyword activation matches a key by default: in any case, as a whole word or
+ *  phrase, a letter, digit or underscore on either side ending the match. A regex key ("/…/") is not read here. */
+function keyOccursIn(key: string, text: string): boolean {
+  const literal = key.trim();
+  if (!literal || (literal.length > 2 && literal.startsWith("/") && literal.lastIndexOf("/") > 0)) return false;
+  const escaped = literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu").test(text);
+}
+
+/** Whether `text` loads the entry as keyword activation does: one of its keys occurs, and when it has secondary keys,
+ *  they pass by its selective logic (`and_any`, the default: one of them occurs too, so a secondary key is a second
+ *  required match, never an alternative; `and_all`: all occur; `not_any`: none occurs; `not_all`: not all occur). */
+export function corpusEntryFiresOn(entry: { keys: readonly string[]; keysSecondary?: readonly string[] | null; selectiveLogic?: string | null }, text: string): boolean {
+  if (!entry.keys.some((key) => keyOccursIn(key, text))) return false;
+  const secondary = (entry.keysSecondary ?? []).filter((key) => key.trim());
+  if (secondary.length === 0) return true;
+  const hits = secondary.map((key) => keyOccursIn(key, text));
+  switch (entry.selectiveLogic) {
+    case "and_all": return hits.every(Boolean);
+    case "not_any": return !hits.some(Boolean);
+    case "not_all": return !hits.every(Boolean);
+    default: return hits.some(Boolean);
+  }
+}
+
+/** An entry that its own name does not load: written out in a scene, the name of a person, place or subject should
+ *  bring its entry into context. A constant loads every turn and is not checked. */
+export function lintWizardCorpusActivation(entry: { name: string; isConstant?: boolean; keys: readonly string[]; keysSecondary?: readonly string[] | null; activation?: { selectiveLogic?: string | null } | null }): WizardFirmwareLintFinding[] {
+  if (entry.isConstant || corpusEntryFiresOn({ ...entry, selectiveLogic: entry.activation?.selectiveLogic ?? null }, entry.name)) return [];
+  const gated = (entry.keysSecondary ?? []).some((key) => key.trim()) && entry.keys.some((key) => keyOccursIn(key, entry.name));
+  return [{
+    code: "entry_not_loaded_by_its_name",
+    scope: "corpus",
+    location: entry.name,
+    message: gated
+      ? "The entry's name does not load it: a key matches the name, and every secondary key is a second match the text must also make."
+      : "The entry's name does not load it: none of its keys occurs in its name.",
+    excerpt: entry.name,
+    line: null,
+  }];
 }
 
 /** One spelling per corpus entry name: approval keys attire/drive seeds and
@@ -171,6 +218,24 @@ export function extractWizardPlayerCharacter(output: string): { playerCharacterN
   return { playerCharacterName, body: lines.join("\n").trim() };
 }
 
+/**
+ * The `PERSPECTIVE_SWITCHING:` marker of a generated system prompt: on when its value reads on (or yes, true), and the
+ * body with every such line removed. A prompt without the marker reads as off.
+ */
+export function extractWizardPerspectiveSwitching(output: string): { perspectiveSwitching: boolean; body: string } {
+  const lines = output.replace(/\r\n/g, "\n").split("\n");
+  let perspectiveSwitching = false;
+  let found = false;
+  const kept = lines.filter((line) => {
+    const match = PERSPECTIVE_SWITCHING_MARKER_LINE.exec(line);
+    if (!match) return true;
+    if (!found) perspectiveSwitching = /^(?:on|yes|true)\b/i.test(match[1]!.trim());
+    found = true;
+    return false;
+  });
+  return { perspectiveSwitching, body: found ? kept.join("\n").trim() : output.trim() };
+}
+
 export function inferCanonicalPlayerCharacterName(prompt: string): string {
   const headingIndex = prompt.indexOf(CANONICAL_PC_PROTECTION_HEADING);
   if (headingIndex < 0) return WIZARD_PLAYER_CHARACTER_FALLBACK;
@@ -185,57 +250,154 @@ export function inferCanonicalPlayerCharacterName(prompt: string): string {
 }
 
 const SECTION_A_HEADING = /^##\s+Section\s+A\s*:/i;
+const SECTION_END_HEADING = /^#{1,2}\s/;
+
+/** Whether a line is a firmware marker line (`PLAYER_CHARACTER:` or `PERSPECTIVE_SWITCHING:`, in any decoration). */
+function isFirmwareMarkerLine(line: string): boolean {
+  return readPlayerCharacterMarker(line) !== null || PERSPECTIVE_SWITCHING_MARKER_LINE.test(line);
+}
 
 /**
- * Remove every generated/edited `## Section A:` block and the PLAYER_CHARACTER
- * marker line so the canonical block can be re-stamped. Skipping runs from a
- * Section A heading to the NEXT `## ` heading of ANY shape. It used to stop
- * only at a heading literally shaped `## Section <B-Z>:`, so an owner who
- * renamed `## Section B: Tone` to `## Tone` in the review textarea — or a
- * model emitting `## B. Tone` — lost the ENTIRE body after Section A and the
- * campaign was created with nothing but the canonical block. Approval
- * additionally refuses to drop text that is not the
- * canonical block — see `findNonCanonicalStrippedLines`.
+ * The firmware header of a generated system prompt: the player character's name from the first `PLAYER_CHARACTER:`
+ * line (the fallback name when there is none or it is empty), perspective switching from the first
+ * `PERSPECTIVE_SWITCHING:` line (on when it reads on, yes or true; off when absent), and the body with every line of
+ * either kind removed, wherever it sits.
+ */
+export function readWizardFirmwareHeader(output: string): { playerCharacterName: string; perspectiveSwitching: boolean; body: string } {
+  const lines = output.replace(/\r\n/g, "\n").split("\n");
+  let playerCharacterName: string | null = null;
+  let perspectiveSwitching: boolean | null = null;
+  const kept: string[] = [];
+  for (const line of lines) {
+    const name = readPlayerCharacterMarker(line);
+    if (name !== null) {
+      playerCharacterName ??= normalizeWizardPlayerCharacterName(name);
+      continue;
+    }
+    const perspective = PERSPECTIVE_SWITCHING_MARKER_LINE.exec(line);
+    if (perspective) {
+      perspectiveSwitching ??= /^(?:on|yes|true)\b/i.test(perspective[1]!.trim());
+      continue;
+    }
+    kept.push(line);
+  }
+  return {
+    playerCharacterName: playerCharacterName ?? WIZARD_PLAYER_CHARACTER_FALLBACK,
+    perspectiveSwitching: perspectiveSwitching ?? false,
+    body: kept.join("\n").trim(),
+  };
+}
+
+type SectionASpan = { start: number; end: number; canonical: boolean };
+
+/**
+ * Every `## Section A:` block of the prompt's lines, in order, as line spans (`end` exclusive). When the lines from the
+ * heading on are exactly the canonical block for the name that block itself states, Section A ends at the block's last
+ * line, so whatever follows it is body even with no heading in between. Any other Section A runs to the next heading
+ * of level 1 or 2 (or the next Section A, or the end of the prompt).
+ */
+function locateSectionASpans(lines: readonly string[]): SectionASpan[] {
+  const spans: SectionASpan[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    if (!SECTION_A_HEADING.test(lines[index]!.trim())) {
+      index += 1;
+      continue;
+    }
+    const canonicalLines = buildCanonicalPcProtectionBlock(inferCanonicalPlayerCharacterName(lines.slice(index).join("\n"))).split("\n");
+    if (canonicalLines.every((line, offset) => lines[index + offset] === line)) {
+      spans.push({ start: index, end: index + canonicalLines.length, canonical: true });
+      index += canonicalLines.length;
+      continue;
+    }
+    let end = index + 1;
+    while (end < lines.length && !SECTION_END_HEADING.test(lines[end]!.trim())) end += 1;
+    spans.push({ start: index, end, canonical: false });
+    index = end;
+  }
+  return spans;
+}
+
+/**
+ * Remove every generated/edited `## Section A:` block and every firmware marker line (`PLAYER_CHARACTER:`,
+ * `PERSPECTIVE_SWITCHING:`) so the canonical block can be re-stamped. A canonical block ends at its own last line; any
+ * other Section A runs to the next heading of level 1 or 2 of any shape, so an owner who renamed
+ * `## Section B: Tone` to `## Tone` in the review textarea, or a model emitting `## B. Tone`, keeps the body after it.
+ * Approval additionally refuses to drop text that is not the canonical block; see `findNonCanonicalStrippedLines`.
  */
 export function stripWizardPcProtectionSections(prompt: string): string {
   return splitWizardPcProtectionSections(prompt).body;
 }
 
-function splitWizardPcProtectionSections(prompt: string): { body: string; removed: string[] } {
+function splitWizardPcProtectionSections(prompt: string): { body: string; removed: string[]; blocks: string[] } {
   const lines = prompt.replace(/\r\n/g, "\n").split("\n");
   const kept: string[] = [];
   const removed: string[] = [];
-  let skipping = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (SECTION_A_HEADING.test(trimmed)) {
-      skipping = true;
-      removed.push(line);
-      continue;
+  const blocks: string[] = [];
+  let cursor = 0;
+  const keepUpTo = (end: number) => {
+    for (; cursor < end; cursor += 1) {
+      const line = lines[cursor]!;
+      if (isFirmwareMarkerLine(line.trim())) removed.push(line);
+      else kept.push(line);
     }
-    if (skipping && /^##\s/.test(trimmed)) skipping = false;
-    if (skipping || readPlayerCharacterMarker(trimmed) !== null) {
-      removed.push(line);
-      continue;
-    }
-    kept.push(line);
+  };
+  for (const span of locateSectionASpans(lines)) {
+    keepUpTo(span.start);
+    const block = lines.slice(span.start, span.end);
+    blocks.push(block.join("\n").trim());
+    // A canonical block is the stamp's own text: nothing in it is the owner's.
+    if (!span.canonical) removed.push(...block);
+    cursor = span.end;
   }
-  return { body: kept.join("\n").replace(/^\s+|\s+$/g, ""), removed };
+  keepUpTo(lines.length);
+  return { body: kept.join("\n").replace(/^\s+|\s+$/g, ""), removed, blocks };
 }
 
 /**
  * The lines `stripWizardPcProtectionSections` would drop that are NOT part of
- * the canonical block for this player character (nor a Section A heading or
- * the PLAYER_CHARACTER marker). Non-empty means re-stamping would silently
- * discard owner-authored text; the approval path refuses with a 400 instead.
- * The worker's generation path deliberately does not consult this — a model's
- * own Section A prose is exactly what the strip exists to replace.
+ * the canonical block (for this player character, or for the name a stamped
+ * block itself states), nor a Section A heading or a firmware marker line.
+ * Non-empty means re-stamping would silently discard owner-authored text; the
+ * approval path refuses with a 400 instead. The worker's generation path
+ * deliberately does not consult this: a model's own Section A prose is exactly
+ * what the strip exists to replace.
  */
 export function findNonCanonicalStrippedLines(prompt: string, playerCharacterName: string | null | undefined): string[] {
   const canonical = new Set(buildCanonicalPcProtectionBlock(playerCharacterName).split("\n").map((line) => line.trim()).filter(Boolean));
   return splitWizardPcProtectionSections(prompt).removed
     .map((line) => line.trim())
-    .filter((line) => line && !SECTION_A_HEADING.test(line) && readPlayerCharacterMarker(line) === null && !canonical.has(line));
+    .filter((line) => line && !SECTION_A_HEADING.test(line) && !isFirmwareMarkerLine(line) && !canonical.has(line));
+}
+
+/**
+ * The prompt's Section A: each `## Section A:` block, trimmed and in order. A canonical block ends at its own last
+ * line; any other runs to the next heading of level 1 or 2.
+ */
+export function sectionABlock(prompt: string): string {
+  return splitWizardPcProtectionSections(prompt).blocks.join("\n\n");
+}
+
+/** The player character the prompt's canonical Section A names, or null when it has none or names only the fallback. */
+export function sectionAPlayerCharacterName(prompt: string): string | null {
+  if (!prompt.includes(CANONICAL_PC_PROTECTION_HEADING)) return null;
+  const name = inferCanonicalPlayerCharacterName(prompt);
+  return name === WIZARD_PLAYER_CHARACTER_FALLBACK ? null : name;
+}
+
+/**
+ * A rewrite of a campaign prompt with the campaign's own Section A, which only approval and a perspective switch write.
+ * A rewrite that left Section A as it was comes back unchanged. Otherwise every Section A block and firmware marker
+ * line in the rewrite is taken out and the current prompt's Section A goes first, where the stamp puts it; a current
+ * prompt with no Section A gives the rewrite with none. Every writer of a campaign prompt other than approval and the
+ * switch (the editor's save, a version restore, the prompt audit) passes its text through this.
+ */
+export function keepSectionA(current: string, rewrite: string): string {
+  const kept = sectionABlock(current);
+  if (sectionABlock(rewrite) === kept) return rewrite;
+  const body = stripWizardPcProtectionSections(rewrite);
+  if (!kept) return body;
+  return `${kept}${body ? `\n\n${body}` : ""}`;
 }
 
 export function stampCanonicalPcProtectionBlock(prompt: string, playerCharacterName: string | null | undefined): string {
@@ -311,9 +473,13 @@ export function lintWizardCharacterCapability(entry: {
 }, playerCharacterName?: string | null): WizardFirmwareLintFinding[] {
   const findings: WizardFirmwareLintFinding[] = [];
   if (entry.tag?.trim().toLowerCase() !== "characters") return findings;
+  // A Now entry holds a character's present tense beside their core; it is not another character, and the core
+  // carries the drives and the scheme.
+  if (isNowEntry({ name: entry.name, tag: "characters" })) return findings;
   // The player's character is driven by the player and is excluded from NPC
   // automation everywhere else; holding it to NPC capability would be noise.
-  if (playerCharacterName && entry.name.trim().toLowerCase() === playerCharacterName.trim().toLowerCase()) return findings;
+  // Every entry filed under their name is theirs ("Corin Vale — Origin" too).
+  if (playerCharacterName && normalizeWizardCorpusName(characterBaseName(entry.name)) === normalizeWizardCorpusName(characterBaseName(playerCharacterName))) return findings;
 
   const drives = entry.startingDrives;
   const redLines = (drives?.redLines ?? []).filter((r) => r?.trim());

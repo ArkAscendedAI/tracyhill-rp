@@ -2,6 +2,15 @@ import { z } from "zod";
 
 import { roleSchema } from "./common";
 
+// Upper bounds on what a person types into the sign-in forms. They only stop oversized input before any work is
+// done on it; the rules a new username, password or address must meet are enforced by the server after parsing.
+// The password bound is far above the longest password an existing account can hold.
+export const USERNAME_INPUT_MAX = 64;
+export const PASSWORD_INPUT_MAX = 1024;
+export const EMAIL_INPUT_MAX = 254;
+export const CODE_INPUT_MAX = 64;
+export const TOKEN_INPUT_MAX = 128;
+
 export const currentUserSchema = z.object({
   id: z.string(),
   username: z.string(),
@@ -11,8 +20,8 @@ export const currentUserSchema = z.object({
 export type CurrentUser = z.infer<typeof currentUserSchema>;
 
 export const loginRequestSchema = z.object({
-  username: z.string().min(1),
-  password: z.string().min(1),
+  username: z.string().min(1).max(USERNAME_INPUT_MAX),
+  password: z.string().min(1).max(PASSWORD_INPUT_MAX),
 });
 
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
@@ -29,7 +38,7 @@ export type SecondFactorMethod = z.infer<typeof secondFactorMethodSchema>;
 
 export const loginChallengeResponseSchema = z.object({
   mfaRequired: z.literal(true),
-  mfaSessionToken: z.string().min(1),
+  mfaSessionToken: z.string().min(1).max(TOKEN_INPUT_MAX),
   // The masked address an email code went to; blank when none was sent (an account with an authenticator asks for its
   // code first and sends an email code only on request).
   emailMasked: z.string(),
@@ -42,7 +51,7 @@ export const loginChallengeResponseSchema = z.object({
 // Two-factor is Required on the server and this account has none yet: it sets up an authenticator before it is signed in.
 export const loginSetupRequiredResponseSchema = z.object({
   twoFactorSetupRequired: z.literal(true),
-  setupToken: z.string().min(1),
+  setupToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 
 export const loginResultSchema = z.union([loginResponseSchema, loginChallengeResponseSchema, loginSetupRequiredResponseSchema]);
@@ -50,7 +59,7 @@ export const loginResultSchema = z.union([loginResponseSchema, loginChallengeRes
 export type LoginResponse = z.infer<typeof loginResultSchema>;
 
 export const resendMfaCodeRequestSchema = z.object({
-  mfaSessionToken: z.string().min(1),
+  mfaSessionToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 
 export type ResendMfaCodeRequest = z.infer<typeof resendMfaCodeRequestSchema>;
@@ -65,8 +74,8 @@ export const resendMfaCodeResponseSchema = z.object({
 export type ResendMfaCodeResponse = z.infer<typeof resendMfaCodeResponseSchema>;
 
 export const verifyMfaCodeRequestSchema = z.object({
-  mfaSessionToken: z.string().min(1),
-  code: z.string().min(1),
+  mfaSessionToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  code: z.string().min(1).max(CODE_INPUT_MAX),
   trustDevice: z.boolean().optional(),
 });
 
@@ -118,9 +127,9 @@ export const revokeAllTrustedDevicesResponseSchema = z.object({
 export type RevokeAllTrustedDevicesResponse = z.infer<typeof revokeAllTrustedDevicesResponseSchema>;
 
 export const registerRequestSchema = z.object({
-  username: z.string().min(1),
-  email: z.string().min(1),
-  password: z.string().min(1),
+  username: z.string().min(1).max(USERNAME_INPUT_MAX),
+  email: z.string().min(1).max(EMAIL_INPUT_MAX),
+  password: z.string().min(1).max(PASSWORD_INPUT_MAX),
   // Required (true) only while the server asks people to accept the terms; the server checks it.
   agreedToTerms: z.boolean().optional(),
 });
@@ -130,7 +139,7 @@ export type RegisterRequest = z.infer<typeof registerRequestSchema>;
 export const registerResponseSchema = z.object({
   ok: z.literal(true),
   verificationRequired: z.literal(true),
-  registrationToken: z.string().min(1),
+  registrationToken: z.string().min(1).max(TOKEN_INPUT_MAX),
   emailMasked: z.string().min(1),
   devVerificationCode: z.string().min(1).optional(),
 });
@@ -138,8 +147,8 @@ export const registerResponseSchema = z.object({
 export type RegisterResponse = z.infer<typeof registerResponseSchema>;
 
 export const verifyRegistrationRequestSchema = z.object({
-  registrationToken: z.string().min(1),
-  code: z.string().min(1),
+  registrationToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  code: z.string().min(1).max(CODE_INPUT_MAX),
 });
 
 export type VerifyRegistrationRequest = z.infer<typeof verifyRegistrationRequestSchema>;
@@ -152,7 +161,7 @@ export const verifyRegistrationResponseSchema = z.object({
 export type VerifyRegistrationResponse = z.infer<typeof verifyRegistrationResponseSchema>;
 
 export const resendRegistrationRequestSchema = z.object({
-  registrationToken: z.string().min(1),
+  registrationToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 
 export type ResendRegistrationRequest = z.infer<typeof resendRegistrationRequestSchema>;
@@ -166,7 +175,7 @@ export const resendRegistrationResponseSchema = z.object({
 export type ResendRegistrationResponse = z.infer<typeof resendRegistrationResponseSchema>;
 
 export const forgotPasswordRequestSchema = z.object({
-  username: z.string().min(1),
+  username: z.string().min(1).max(USERNAME_INPUT_MAX),
 });
 
 export type ForgotPasswordRequest = z.infer<typeof forgotPasswordRequestSchema>;
@@ -177,7 +186,7 @@ export const forgotPasswordResponseSchema = z.object({
   // Constant-shape: server always returns a resetToken + emailMasked, even for
   // non-existent users (dummy entry server-side). Prevents user enumeration via
   // response-shape diffing.
-  resetToken: z.string().min(1),
+  resetToken: z.string().min(1).max(TOKEN_INPUT_MAX),
   emailMasked: z.string().min(1),
   devVerificationCode: z.string().min(1).optional(),
 });
@@ -185,7 +194,7 @@ export const forgotPasswordResponseSchema = z.object({
 export type ForgotPasswordResponse = z.infer<typeof forgotPasswordResponseSchema>;
 
 export const resendPasswordResetRequestSchema = z.object({
-  resetToken: z.string().min(1),
+  resetToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 
 export type ResendPasswordResetRequest = z.infer<typeof resendPasswordResetRequestSchema>;
@@ -199,8 +208,8 @@ export const resendPasswordResetResponseSchema = z.object({
 export type ResendPasswordResetResponse = z.infer<typeof resendPasswordResetResponseSchema>;
 
 export const verifyPasswordResetRequestSchema = z.object({
-  resetToken: z.string().min(1),
-  code: z.string().min(1),
+  resetToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  code: z.string().min(1).max(CODE_INPUT_MAX),
 });
 
 export type VerifyPasswordResetRequest = z.infer<typeof verifyPasswordResetRequestSchema>;
@@ -212,8 +221,8 @@ export const verifyPasswordResetResponseSchema = z.object({
 export type VerifyPasswordResetResponse = z.infer<typeof verifyPasswordResetResponseSchema>;
 
 export const resetPasswordRequestSchema = z.object({
-  resetToken: z.string().min(1),
-  newPassword: z.string().min(1),
+  resetToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  newPassword: z.string().min(1).max(PASSWORD_INPUT_MAX),
 });
 
 export type ResetPasswordRequest = z.infer<typeof resetPasswordRequestSchema>;
@@ -231,8 +240,8 @@ export const logoutResponseSchema = z.object({
 export type LogoutResponse = z.infer<typeof logoutResponseSchema>;
 
 export const changePasswordRequestSchema = z.object({
-  currentPassword: z.string().min(1),
-  newPassword: z.string().min(1),
+  currentPassword: z.string().min(1).max(PASSWORD_INPUT_MAX),
+  newPassword: z.string().min(1).max(PASSWORD_INPUT_MAX),
 });
 
 export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
@@ -247,15 +256,15 @@ export type ChangePasswordResponse = z.infer<typeof changePasswordResponseSchema
 // accounts start with no email and previously had no way to add one, which
 // permanently disabled MFA and the staged self-delete for them.
 export const requestEmailChangeRequestSchema = z.object({
-  email: z.string().min(1),
-  currentPassword: z.string().min(1),
+  email: z.string().min(1).max(EMAIL_INPUT_MAX),
+  currentPassword: z.string().min(1).max(PASSWORD_INPUT_MAX),
 });
 
 export type RequestEmailChangeRequest = z.infer<typeof requestEmailChangeRequestSchema>;
 
 export const requestEmailChangeResponseSchema = z.object({
   ok: z.literal(true),
-  emailToken: z.string().min(1),
+  emailToken: z.string().min(1).max(TOKEN_INPUT_MAX),
   emailMasked: z.string().min(1),
   devVerificationCode: z.string().min(1).optional(),
 });
@@ -263,8 +272,8 @@ export const requestEmailChangeResponseSchema = z.object({
 export type RequestEmailChangeResponse = z.infer<typeof requestEmailChangeResponseSchema>;
 
 export const verifyEmailChangeRequestSchema = z.object({
-  emailToken: z.string().min(1),
-  code: z.string().min(1),
+  emailToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  code: z.string().min(1).max(CODE_INPUT_MAX),
 });
 
 export type VerifyEmailChangeRequest = z.infer<typeof verifyEmailChangeRequestSchema>;
@@ -278,7 +287,7 @@ export type VerifyEmailChangeResponse = z.infer<typeof verifyEmailChangeResponse
 
 export const requestAccountDeletionResponseSchema = z.object({
   ok: z.literal(true),
-  deleteToken: z.string().min(1),
+  deleteToken: z.string().min(1).max(TOKEN_INPUT_MAX),
   emailMasked: z.string().min(1),
   devVerificationCode: z.string().min(1).optional(),
 });
@@ -286,7 +295,7 @@ export const requestAccountDeletionResponseSchema = z.object({
 export type RequestAccountDeletionResponse = z.infer<typeof requestAccountDeletionResponseSchema>;
 
 export const resendAccountDeletionRequestSchema = z.object({
-  deleteToken: z.string().min(1),
+  deleteToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 
 export type ResendAccountDeletionRequest = z.infer<typeof resendAccountDeletionRequestSchema>;
@@ -300,8 +309,8 @@ export const resendAccountDeletionResponseSchema = z.object({
 export type ResendAccountDeletionResponse = z.infer<typeof resendAccountDeletionResponseSchema>;
 
 export const confirmAccountDeletionRequestSchema = z.object({
-  deleteToken: z.string().min(1),
-  code: z.string().min(1),
+  deleteToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  code: z.string().min(1).max(CODE_INPUT_MAX),
 });
 
 export type ConfirmAccountDeletionRequest = z.infer<typeof confirmAccountDeletionRequestSchema>;
@@ -314,7 +323,7 @@ export const confirmAccountDeletionResponseSchema = z.object({
 export type ConfirmAccountDeletionResponse = z.infer<typeof confirmAccountDeletionResponseSchema>;
 
 export const executeAccountDeletionRequestSchema = z.object({
-  deleteToken: z.string().min(1),
+  deleteToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 
 export type ExecuteAccountDeletionRequest = z.infer<typeof executeAccountDeletionRequestSchema>;
@@ -351,13 +360,13 @@ export type TotpSetup = z.infer<typeof totpSetupSchema>;
 
 /** Forced setup at sign-in (Required): the token from the sign-in response stands in for the session. */
 export const startForcedTwoFactorSetupRequestSchema = z.object({
-  setupToken: z.string().min(1),
+  setupToken: z.string().min(1).max(TOKEN_INPUT_MAX),
 });
 export type StartForcedTwoFactorSetupRequest = z.infer<typeof startForcedTwoFactorSetupRequestSchema>;
 
 export const confirmForcedTwoFactorSetupRequestSchema = z.object({
-  setupToken: z.string().min(1),
-  code: z.string().min(1),
+  setupToken: z.string().min(1).max(TOKEN_INPUT_MAX),
+  code: z.string().min(1).max(CODE_INPUT_MAX),
   trustDevice: z.boolean().optional(),
 });
 export type ConfirmForcedTwoFactorSetupRequest = z.infer<typeof confirmForcedTwoFactorSetupRequestSchema>;
@@ -380,16 +389,16 @@ export const twoFactorStatusResponseSchema = z.object({
 });
 export type TwoFactorStatusResponse = z.infer<typeof twoFactorStatusResponseSchema>;
 
-export const startTotpRequestSchema = z.object({ password: z.string().min(1) });
+export const startTotpRequestSchema = z.object({ password: z.string().min(1).max(PASSWORD_INPUT_MAX) });
 export type StartTotpRequest = z.infer<typeof startTotpRequestSchema>;
 
-export const confirmTotpRequestSchema = z.object({ code: z.string().min(1) });
+export const confirmTotpRequestSchema = z.object({ code: z.string().min(1).max(CODE_INPUT_MAX) });
 export type ConfirmTotpRequest = z.infer<typeof confirmTotpRequestSchema>;
 
-export const disableTotpRequestSchema = z.object({ password: z.string().min(1), code: z.string().min(1) });
+export const disableTotpRequestSchema = z.object({ password: z.string().min(1).max(PASSWORD_INPUT_MAX), code: z.string().min(1).max(CODE_INPUT_MAX) });
 export type DisableTotpRequest = z.infer<typeof disableTotpRequestSchema>;
 
-export const regenerateRecoveryCodesRequestSchema = z.object({ password: z.string().min(1) });
+export const regenerateRecoveryCodesRequestSchema = z.object({ password: z.string().min(1).max(PASSWORD_INPUT_MAX) });
 export type RegenerateRecoveryCodesRequest = z.infer<typeof regenerateRecoveryCodesRequestSchema>;
 
 export const recoveryCodesResponseSchema = z.object({

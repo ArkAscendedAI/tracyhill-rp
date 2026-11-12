@@ -55,6 +55,7 @@ export function LorebookHistory({ entry, campaignId, readOnly = false }: { entry
   });
 
   const revertMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (revisionId: string) => revertEntry(entry.id, revisionId),
     onSuccess: () => {
       setConfirmRevertId(null);

@@ -9,7 +9,7 @@ import { createMockChatRuntime, resolveRunnerConnection } from "@tracyhill-rp/pr
 import { createDatabaseSharedKeyReader, withSharedKeys } from "../../api/src/domain/settings/sharedKeys";
 import { initSystemEvents, recordSystemEvent } from "../../api/src/domain/system/systemEvents";
 import { initWorkerEncryption, parsePollIntervalMs } from "./lib/bootstrap";
-import { findWedgedQueuedRuns } from "./lib/liveness";
+import { findLongRunningRuns, findWedgedQueuedRuns } from "./lib/liveness";
 import { PipelineWorker } from "./pipeline/pipelineWorker";
 import { WizardWorker } from "./wizard/wizardWorker";
 
@@ -78,6 +78,7 @@ const HEARTBEAT_FILE = process.env.WORKER_HEARTBEAT_FILE?.trim() || "/tmp/worker
 const BEAT_EVERY = Math.max(1, Math.round(15_000 / intervalMs));
 const WEDGE_EVERY = Math.max(1, Math.round(5 * 60_000 / intervalMs));
 const reportedWedges = new Set<string>();
+const reportedLongRuns = new Set<string>();
 
 function beat() {
   try { beatHeartbeat(db, WORKER_SERVICE, { pid: process.pid, intervalMs }); } catch (err) { logger.warn({ err }, "heartbeat write failed"); }
@@ -99,6 +100,17 @@ function scanForWedges() {
         details: wedge,
       });
       logger.error({ wedge }, "wedged queued run detected");
+    }
+    for (const run of findLongRunningRuns(db)) {
+      if (reportedLongRuns.has(run.id)) continue;
+      reportedLongRuns.add(run.id);
+      recordSystemEvent({
+        userId: run.userId, source: "pipeline", severity: "warn",
+        campaignId: run.campaignId || null,
+        message: `pipeline run running long: ${run.kind} started ${run.startedAt} has run ${run.minutes} minutes; its campaign's other jobs in the same lane wait until it ends`,
+        details: run,
+      });
+      logger.warn({ run }, "long-running pipeline run detected");
     }
   } catch (err) { logger.warn({ err }, "wedge scan failed"); }
 }

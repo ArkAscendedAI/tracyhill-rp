@@ -5,6 +5,13 @@
  * content, and produces structured scene state for storage and context injection.
  */
 
+import { THREAD_INDEX_ENTRY_NAME, normalizePresentNames, sanitizeCharacterName, splitNameList } from "@tracyhill-rp/contracts";
+
+import { characterNameKey } from "./characterNames";
+
+// The name rules live in the contracts so the clients share them; every existing import from here keeps working.
+export { normalizePresentNames, sanitizeCharacterName, splitNameList, splitOutsideParentheses } from "@tracyhill-rp/contracts";
+
 export type SceneState = {
   location: string;
   present: string[];
@@ -66,42 +73,6 @@ const SCENE_XML_PATTERN = /^<scene_state>[^<]*<\/scene_state>\s*\n*/i;
 // "Earth: Harbor Town" used to become key EARTH and null the location).
 const INLINE_SCENE_KEYS = new Set(["SCENE", "LOCATION", "PRESENT", "PRESENT_UNAWARE", "NOT PRESENT", "REASON", "DATE", "TIME", "ATTIRE"]);
 
-// Model-emitted "nothing here" tokens for list fields. Only the exact
-// lowercase "none" was recognised, so `present_unaware: None` became a roster
-// character called None that every later scene_state carried as NOT PRESENT.
-const NULL_LIST_TOKENS = new Set(["none", "nobody", "no one", "no-one", "n/a", "na", "nil", "null", "empty", "\u2014", "-", "--"]);
-function splitNameList(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  const trimmed = raw.trim();
-  if (!trimmed || NULL_LIST_TOKENS.has(trimmed.toLowerCase())) return [];
-  // Deduplicated: "present: Mara, Mara" used to reach the roster twice.
-  return [...new Set(splitOutsideParentheses(trimmed).map((s) => s.trim()).filter((s) => s && !NULL_LIST_TOKENS.has(s.toLowerCase())))];
-}
-
-// Commas inside a parenthetical note belong to the note (2026-09-29): "Vale (Cell 6, behind glass), Mara" is two
-// people, not "Vale (Cell 6" and "behind glass)". A list whose parentheses do not balance, or nest (the name
-// cleaners strip one level), splits on every comma, as before, so an odd note never swallows the names after it.
-function splitOutsideParentheses(text: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "(") {
-      if (++depth > 1) return text.split(",");
-    } else if (ch === ")") {
-      if (depth === 0) return text.split(",");
-      depth--;
-    } else if (ch === "," && depth === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  if (depth !== 0) return text.split(",");
-  parts.push(text.slice(start));
-  return parts;
-}
-
 function parseInlineScene(raw: string): SceneState | null {
   // Strip only the wrapper that belongs to THIS form: the `]` strip applied to
   // the XML form used to cut the tag at the first "]" inside a location.
@@ -142,11 +113,6 @@ function extractListField(block: string, field: string): string[] {
   return splitNameList(extractField(block, field));
 }
 
-/**
- * Parse and strip ALL scene metadata from an assistant response, regardless of position.
- * Handles mid-message scene transitions (e.g. character walks from one location to another).
- * Returns clean narrative content with all metadata stripped and the last valid scene state.
- */
 // Living World — strip any GM-spotlight markers the model MIMICS in its own
 // output (it imitates scaffolding it sees in history). Without this, a fake
 // `[GM SPOTLIGHT — …]` line would render as story prose. Applied to assistant
@@ -155,6 +121,11 @@ export function stripSpotlightMarkers(content: string): string {
   return content.replace(/^[ \t]*\[GM SPOTLIGHT [—-][^\]]*\]\s*$/gim, "").replace(/\n{3,}/g, "\n\n");
 }
 
+/**
+ * Parse and strip ALL scene metadata from an assistant response, regardless of position.
+ * Handles mid-message scene transitions (e.g. character walks from one location to another).
+ * Returns clean narrative content with all metadata stripped and the last valid scene state.
+ */
 export function parseSceneBlock(content: string): {
   cleanContent: string;
   sceneState: SceneState | null;
@@ -257,82 +228,6 @@ export function deserializeSceneData(raw: string): (SceneState & { notPresent: s
 }
 
 /**
- * Sanitize a character name from a [SCENE] block before adding to the roster.
- * Strips parenthetical annotations like (dead), (unconscious), (offscreen).
- * Returns null if the name is not a valid character name (group descriptions, etc.).
- */
-// Date/time vocabulary that is implausible as a character name and is rejected
-// even bare ("Monday"). Month names and "dawn" are deliberately NOT here — May
-// Ryder, Dawn Hale, a character called June are plausible cast names. Their
-// compound date forms ("June 11", "May, 2024") die anyway: digits are rejected
-// outright and a comma is not legal name punctuation, so no month list is
-// needed (an earlier version carried one behind a lookahead that could only
-// fire on a digit or a comma — both already rejected — i.e. dead code).
-const NEVER_NAME_WORDS = new Set([
-  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-  "today", "tomorrow", "yesterday", "morning", "afternoon", "evening", "night", "midnight", "noon", "dusk",
-]);
-
-/** Shared source-of-truth for scene-derived character names. The scene block is
- * model-authored, so date/time fragments and null tokens must never become
- * roster rows or drive sheets. Apostrophes and hyphens remain legal name
- * punctuation; a typographic apostrophe (U+2019, the one most models emit in
- * prose) folds to ASCII so "T’Vara" and "T'Vara" are one character, an
- * internal period is an abbreviation ("Dr. Ash") and a trailing one is
- * list punctuation ("present: Mara, Ryn."). Before this rule,
- * "T’Vara", "O’Brien" and "Dr. Ash" were silently dropped from the roster
- * and never got a drive sheet while still appearing raw in PRESENT.
- *
- * Rejection rules, biased to never break a real character name: any digits,
- * a date:/time: prefix, a bare never-name word ("Monday"), a null-list token
- * ("None", "Nobody"), or punctuation outside letters/marks/'/-/space (which is
- * what kills "May, 2024"). Date-word-LED names always pass — "May Ryder",
- * "Dawn Hale", and a bare "May"/"Dawn"/"June" are plausible cast names (an
- * earlier prefix-based version of this check silently broke their automation,
- * which is a worse failure than a rare cosmetic "Tuesday" roster row would be). */
-export function sanitizeCharacterName(raw: string): string | null {
-  // Strip parenthetical modifiers: "Ryn (dead)" → "Ryn"; fold typographic
-  // apostrophes; drop trailing periods.
-  const cleaned = raw.replace(/\s*\([^)]*\)\s*/g, "").replace(/[\u2018\u2019]/g, "'").trim().replace(/\.+$/, "").trim();
-  if (!cleaned || cleaned.length > 100) return null;
-  const lower = cleaned.toLocaleLowerCase();
-  if (/^(?:date|time)\s*:/i.test(cleaned)) return null;
-  if (/\d/.test(cleaned)) return null;
-  if (NEVER_NAME_WORDS.has(lower)) return null;
-  if (NULL_LIST_TOKENS.has(lower)) return null;
-  if (!/^[\p{L}][\p{L}\p{M}'.\- ]*$/u.test(cleaned)) return null;
-  // Reject group descriptions: must start with a capital letter (proper noun)
-  if (!/^\p{Lu}/u.test(cleaned)) return null;
-  return cleaned;
-}
-
-/**
- * The present lists as CHARACTER NAMES, for every comparison and lookup:
- * parenthetical annotations stripped the way the roster
- * strips them, blanks dropped, duplicates dropped. An entry that is not a name
- * ("two guards") is kept verbatim so a lookup never silently loses an entry.
- * `sessions.scene_present` and `scene_data.present` keep the model's raw
- * strings (the scene chip and the PRESENT line show what it wrote) while the
- * roster stores the sanitized name; comparing raw against sanitized put "Ryn
- * (unconscious)" in PRESENT and "Ryn" in NOT PRESENT at once and made the
- * attire, agenda, brief, absent-contact, offscreen-memory and fuse lookups
- * miss the character for the turn.
- */
-export function normalizePresentNames(names: readonly (string | null | undefined)[]): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of names) {
-    const text = String(raw ?? "").trim();
-    if (!text) continue;
-    const name = sanitizeCharacterName(text) ?? text;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    out.push(name);
-  }
-  return out;
-}
-
-/**
  * Update a campaign's character roster by adding any new characters from a scene state.
  * Names are sanitized: parenthetical annotations stripped, group descriptions rejected.
  * Returns the updated roster (or null if no changes). Deduplicated on both sides:
@@ -362,11 +257,18 @@ export function computeNotPresent(roster: string[], sceneState: SceneState): str
   const presentKeys = new Set(normalizePresentNames([...sceneState.present, ...sceneState.presentUnaware]).map((n) => n.toLocaleLowerCase()));
   const seen = new Set<string>();
   return roster.filter((c) => {
-    const key = c.toLocaleLowerCase();
+    const key = (sanitizeCharacterName(c) ?? nameBeforeRole(c) ?? c).toLocaleLowerCase();
     if (presentKeys.has(key) || seen.has(key)) return false;
     seen.add(key);
     return true;
   });
+}
+
+/** A heading's character name: the text before its role separator (an em or en dash, a spaced hyphen, a colon), read
+ *  by the scene-name rule; null when that is no name. */
+function nameBeforeRole(heading: string): string | null {
+  const head = heading.split(/\s*[—–]\s*|\s+-\s+|\s*:\s*/)[0] ?? "";
+  return sanitizeCharacterName(head.trim());
 }
 
 /**
@@ -382,10 +284,14 @@ export function extractFirmwareCharacterNames(systemPrompt: string): string[] {
   // Find the next ## section that isn't a ### subsection
   const nextSectionMatch = afterFw.match(/\n## (?!#)/);
   const fwSection = nextSectionMatch ? afterFw.slice(0, nextSectionMatch.index!) : afterFw;
+  // One entry per name key.
   const names: string[] = [];
-  for (const match of fwSection.matchAll(/^###\s+(.+?)(?:\s*—\s*.+)?$/gm)) {
-    const name = match[1]!.trim();
-    if (name) names.push(name);
+  const keys = new Set<string>();
+  for (const match of fwSection.matchAll(/^###\s+(.+)$/gm)) {
+    const name = nameBeforeRole(match[1]!);
+    if (!name || keys.has(characterNameKey(name))) continue;
+    keys.add(characterNameKey(name));
+    names.push(name);
   }
   return names;
 }
@@ -406,7 +312,9 @@ export function buildKnowledgeEnforcementInstruction(): string {
 
 Before writing dialogue, reactions, or inner thoughts for ANY character:
 
-1. **Check the Retrieved Context sections.** Entries under "Scene Knowledge" are available to all present characters. Entries under "Narrator-Only Knowledge" are tagged with KNOWN BY and NOT KNOWN BY PRESENT. If the character you are writing is in the NOT KNOWN BY list, they CANNOT reference, react to, imply awareness of, or act on that information.
+1. **Check the Retrieved Context sections.** Entries under "Scene Knowledge" are available to all present characters. Entries under "Narrator-Only Knowledge" are tagged with KNOWN BY and NOT KNOWN BY PRESENT. If the character you are writing is in the NOT KNOWN BY list, they CANNOT reference, react to, imply awareness of, or act on that information, beyond what the transcript shows them learning (below).
+   Inside any entry, Scene Knowledge included, a sentence that ends with "(KNOWN ONLY TO …)" is known only to the characters named there. So is a whole paragraph whose opening carries the marker, first or right after the paragraph's bold heading: "**KNOWN ONLY TO …:**", "(KNOWN ONLY TO …)" before its text, or a label that ends with "(KNOWN ONLY TO …)" and a colon. In the ${THREAD_INDEX_ENTRY_NAME}, the marker covers its whole line. Every other character treats that sentence, paragraph or line as Narrator-Only Knowledge.
+   These lists and markers are brought up to date from the story every several turns. A character the transcript shows seeing or hearing something, or being told it, knows that much from then on, even when a list leaves them out or names them under NOT KNOWN BY PRESENT, unless the story has since taken it from them. They know only what the transcript shows them learning, not the rest of the entry.
 2. **Was this character physically present** when the information was revealed? Check the [SCENE] and scene_state tags for the scene where it happened.
 3. **Was this character directly told** this information on-screen in a prior scene where both parties were present?
 4. **If neither, the character DOES NOT KNOW IT.** No exceptions.

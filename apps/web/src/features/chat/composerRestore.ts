@@ -14,15 +14,57 @@ export type FailedSendRestore = {
   spotlight?: SpotlightHandOff;
 };
 
-// Composer text a failed send could not hand back to its own instance. Stream
-// state lives in AppShell (keyed by session id) and survives a session switch,
-// but draft/attachments are instance state of a component the shell REMOUNTS
-// per session — a send that fails after the user switched away used to call
-// setDraft on the unmounted instance and the text was gone.
-// The finally block stashes it here instead; the next mount of that
-// session consumes it. Module scope: survives remounts, not page reloads
-// (nothing in-memory does). A spotlight hand-off rides the same entry.
-export const composerRestoreStash = new Map<string, FailedSendRestore>();
+/** What the composer holds for a session while nothing is sent: the text, the files and the spotlight popover's fields. */
+export type ChatDraft = {
+  draft: string;
+  attachments: ComposerAttachmentInput[];
+  spotlight: { characterName: string; steer: string };
+};
+
+const EMPTY_DRAFT: ChatDraft = { draft: "", attachments: [], spotlight: { characterName: "", steer: "" } };
+
+/**
+ * The chat composer's drafts, one per session, for the life of the signed-in shell (App keys the shell by user id, so
+ * an explicit sign-out or another account drops them, and the re-login overlay keeps them). The shell remounts the
+ * conversation on every session change, so the composer reads its draft from here when it mounts and writes every
+ * change back; a session switch and back finds the text, files and hand-off as they were. A failed send's restore goes
+ * to the session's mounted composer when there is one, and into its stored draft otherwise, never over text typed
+ * since. In memory only: a page reload starts empty.
+ */
+export class ChatDraftStore {
+  private drafts = new Map<string, ChatDraft>();
+  private mounted = new Map<string, (restore: FailedSendRestore) => void>();
+
+  get(sessionId: string): ChatDraft {
+    return this.drafts.get(sessionId) ?? EMPTY_DRAFT;
+  }
+
+  /** Stores the composer's current state; an empty composer leaves no entry, which is how a send clears it. */
+  save(sessionId: string, draft: ChatDraft) {
+    if (!draft.draft && !draft.attachments.length && !draft.spotlight.characterName && !draft.spotlight.steer) this.drafts.delete(sessionId);
+    else this.drafts.set(sessionId, draft);
+  }
+
+  /** The composer showing this session takes failed-send restores while it is mounted; the returned function ends that. */
+  mount(sessionId: string, applyRestore: (restore: FailedSendRestore) => void) {
+    this.mounted.set(sessionId, applyRestore);
+    return () => { if (this.mounted.get(sessionId) === applyRestore) this.mounted.delete(sessionId); };
+  }
+
+  /** Gives a failed, never-saved send back to its session, never over text, files or a steer typed since. */
+  restoreFailedSend(sessionId: string, sent: FailedSendRestore) {
+    const restore = failedSendRestore(sent);
+    if (!restore) return;
+    const apply = this.mounted.get(sessionId);
+    if (apply) { apply(restore); return; }
+    const current = this.get(sessionId);
+    this.save(sessionId, {
+      draft: current.draft || restore.draft,
+      attachments: current.attachments.length > 0 ? current.attachments : restore.attachments,
+      spotlight: restore.spotlight ? spotlightFieldsAfterRestore(current.spotlight, restore.spotlight) : current.spotlight,
+    });
+  }
+}
 
 /**
  * What a failed, never-saved send hands back, or null when there is nothing to give back. "Hand the scene" clears

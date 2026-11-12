@@ -1,24 +1,24 @@
 {
   "name": "tracyhill-rp",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "workspaces": [
     "apps/api",
     "apps/web",
     "apps/worker",
-    "packages/*",
-    "tools/codex-agent-service"
+    "packages/*"
   ],
   "scripts": {
     "start:api": "node --import tsx apps/api/src/index.ts",
     "start:worker": "node --import tsx apps/worker/src/index.ts",
     "build": "npm --workspaces --if-present --include-workspace-root=false run build",
-    "typecheck": "npm --workspaces --if-present --include-workspace-root=false run typecheck && npm run typecheck:runner",
+    "typecheck": "npm --workspaces --if-present --include-workspace-root=false run typecheck && npm run typecheck:runner && npm run typecheck:coding-agent",
     "dev:web": "npm --prefix ./apps/web run dev",
     "dev:api": "npm --prefix ./apps/api run dev",
     "dev:worker": "npm --prefix ./apps/worker run dev",
     "typecheck:runner": "npm --prefix apps/runner run typecheck",
+    "typecheck:coding-agent": "npm --prefix tools/coding-agent-service run typecheck",
     "start:runner": "node apps/runner/server.js"
   },
   "dependencies": {

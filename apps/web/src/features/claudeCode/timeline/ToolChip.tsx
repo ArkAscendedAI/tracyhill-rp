@@ -166,7 +166,7 @@ export function ToolChip({
   const n = tool.toLowerCase();
   const isTask = n === "task" || n === "agent";
   // Subagent (Task) chips: small ones default open so the work is visible; large
-  // ones (e.g. many parallel Mara-audit agents) stay collapsed so the transcript
+  // ones (e.g. many parallel agents) stay collapsed so the transcript
   // stays readable — the header still shows the step count + status.
   const childCount = childBlocks?.length ?? 0;
   const [open, setOpen] = useState(isTask && childCount > 0 && childCount <= 6);

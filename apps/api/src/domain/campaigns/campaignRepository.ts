@@ -41,6 +41,14 @@ export class CampaignRepository {
     this.db.update(campaigns).set(input).where(and(eq(campaigns.userId, userId), eq(campaigns.id, campaignId))).run();
   }
 
+  /** `updateCampaign` guarded on the stored prompt: writes only while the row still holds `expectedPrompt`, and says
+   *  whether it did. */
+  updateCampaignIfPrompt(userId: string, campaignId: string, input: Partial<typeof campaigns.$inferInsert>, expectedPrompt: string): boolean {
+    const result = this.db.update(campaigns).set(input)
+      .where(and(eq(campaigns.userId, userId), eq(campaigns.id, campaignId), eq(campaigns.systemPrompt, expectedPrompt))).run();
+    return result.changes > 0;
+  }
+
   /** Living World — advance the in-world simulation watermark (any-owner write:
    * callers have already scoped the campaign). */
   updateWorldClock(campaignId: string, worldClockJson: string) {
@@ -98,17 +106,11 @@ export class CampaignRepository {
   }
 
   /**
-   * Delete EVERY row the campaign owns, in one transaction. The schema declares
-   * no foreign keys for these tables, so `foreign_keys=ON` cascades nothing —
-   * this list IS the cascade. It used to stop at runs/versions/entries and left
-   * `audit_findings`, `lorebook_entry_revisions` (full content snapshots) and the
-   * 0078 adversarial-world tables orphaned forever (the runs' artifacts table
-   * itself was dropped by 0083), while attire/drives/beats were swept by separate
-   * statements OUTSIDE the transaction. Logs
-   * (`audit_events`, `system_events`) deliberately keep their campaign_id.
-   * `alsoInside` runs first, inside the same transaction, for the caller's own
-   * related writes (session unlinking) — it shares this connection, so its
-   * statements commit or roll back with the rest.
+   * Deletes every row the campaign owns, in one transaction. The schema declares no foreign keys for most of these
+   * tables, so `foreign_keys=ON` cascades nothing for them: this list is the cascade. The logs (`audit_events`,
+   * `system_events`) keep their campaign_id on purpose. `alsoInside` runs first, inside the same transaction, for the
+   * caller's own related writes (session unlinking); it shares this connection, so its statements commit or roll back
+   * with the rest.
    */
   deleteCampaign(userId: string, campaignId: string, alsoInside?: () => void) {
     this.db.transaction((tx) => {

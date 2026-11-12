@@ -1,4 +1,6 @@
-export type ProviderId = "anthropic" | "claude-code" | "codex-bridge" | "deepseek" | "fireworks" | "gmicloud" | "google" | "moonshot" | "openai" | "xai" | "xiaomi" | "zai";
+export type ProviderId =
+  | "anthropic" | "claude-code" | "codex-bridge" | "deepseek" | "fireworks" | "gmicloud" | "google" | "moonshot" | "openai" | "xai" | "xiaomi" | "zai"
+  ;
 // "none" = OpenAI 5.1+ non-reasoning value (older gpt-5 uses "minimal" for the same idea).
 export type EffortLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -41,7 +43,7 @@ export type ChatModel = {
   // (measured 2026-10-01; thinkingOffMaxEffort carries the cap).
   thinkingOffType?: "disabled" | "between_tools";
   // The API's own default effort when a request omits output_config
-  // (2026-09-22): "high" everywhere except Claude Opus 5.5 ("medium"). The
+  // (2026-09-22): "high" everywhere except Claude Opus 5.5 and Haiku 5.5, direct and bridge ("medium"). The
   // Anthropic runtime omits the effort field only when the resolved effort
   // EQUALS this value (explicit-default == omitted per the docs, cache-safe),
   // so a session dialed "high" on a medium-default model goes out explicitly
@@ -83,15 +85,15 @@ export type ChatModel = {
   // CodexBridge entries carry fastServiceTier instead of pricing.
   fastModeInputCostPerMillionTokens?: number;
   fastModeOutputCostPerMillionTokens?: number;
-  // CodexBridge only: the App Server service-tier id the sidecar requests when
-  // the session's `openaiFastModeEnabled` dial is on. Measured on the production
-  // sidecar 2026-09-09: `priority` = "Fast — 2x speed, increased usage" on
-  // gpt-6-astra and "1.5x speed" on the 5.6 trio + 5.5; Spark advertises none.
+  // CodexBridge only: the App Server service-tier id the subscription runner
+  // requests when the session's `openaiFastModeEnabled` dial is on. Measured
+  // 2026-09-09: `priority` = "Fast — 2x speed, increased usage" on
+  // gpt-6-astra and "1.5x speed" on the 5.6 trio.
   // No pricing fields: subscription cost stays modeled at $0 — the tier's own
   // description is "increased usage" of the weekly limit, not dollars.
   fastServiceTier?: string;
-  // Long-context tiered pricing (the OpenAI gpt-6-astra and gpt-5.6 trio past
-  // 272K; Gemini 3.1 Pro / 2.5 Pro and grok-4.3 / 4.5 / 4.6 past 200K): when the
+  // Long-context tiered pricing (the GPT-6.x and GPT-5.6 entries past 272K; Gemini
+  // 3.1 Pro / 2.5 Pro and Grok 4.3 to 4.7 past 200K; Claude Haiku 5.5 past 100K): when the
   // prompt-side tokens (input + cache read/write) of a single request exceed
   // the threshold, the whole request bills at these rates instead of the base
   // rates, and cache writes scale by the tier's input ratio
@@ -100,28 +102,59 @@ export type ChatModel = {
   longContextInputCostPerMillionTokens?: number;
   longContextOutputCostPerMillionTokens?: number;
   longContextCacheReadCostPerMillionTokens?: number;
+  // Price changes the provider has published, oldest first. The entry's own rates are the ones in force
+  // before the first change; from the start of each change's day (UTC) its listed rates replace them and
+  // the rates it does not list carry on. Usage is priced at the rates in force when it was recorded
+  // (`chatModelRatesAt`), so a scheduled step never reprices earlier turns.
+  priceChanges?: ChatModelPriceChange[];
 };
 
-export type ImageModel = {
-  id: string;
-  label: string;
-  provider: ProviderId;
-  // Request settings the image runtime sends for this model (2026-10-01). Absent, a provider
-  // runtime sends its long-standing request: quality "high" on OpenAI, nothing on xAI and
-  // Google. quality = OpenAI's or xAI's `quality`; imageSize = Google's
-  // `imageConfig.imageSize`; aspectRatio = xAI's `aspect_ratio`.
-  quality?: string;
-  imageSize?: string;
-  aspectRatio?: string;
+export type ChatModelPriceChange = {
+  // The first day the rates apply, YYYY-MM-DD in UTC.
+  from: string;
+  inputCostPerMillionTokens?: number;
+  outputCostPerMillionTokens?: number;
+  cacheReadCostPerMillionTokens?: number;
+  cacheWrite5mCostPerMillionTokens?: number;
+  cacheWrite1hCostPerMillionTokens?: number;
+  fastModeInputCostPerMillionTokens?: number;
+  fastModeOutputCostPerMillionTokens?: number;
+  longContextInputCostPerMillionTokens?: number;
+  longContextOutputCostPerMillionTokens?: number;
+  longContextCacheReadCostPerMillionTokens?: number;
 };
 
 const RAW_CHAT_MODELS: ChatModel[] = [
+  {
+    // Claude Fable 5.2. Thinking always runs: "disabled", a thinking budget and
+    // "between_tools" are rejected. Effort low to max; the API default is high.
+    // Temperature and top_p are rejected. The full 1M window is billed at the base
+    // rates. Fast mode runs at twice the base rates. Cache reads are 0.025× input.
+    id: "claude-fable-5-2",
+    label: "Claude Fable 5.2",
+    provider: "anthropic",
+    ctx: 1000000,
+    maxOutputTokens: 128000,
+    inputCostPerMillionTokens: 8,
+    outputCostPerMillionTokens: 40,
+    cacheReadCostPerMillionTokens: 0.2,
+    cacheWrite5mCostPerMillionTokens: 10,
+    cacheWrite1hCostPerMillionTokens: 16,
+    supportsCacheTtl: true,
+    supportsAdaptiveThinking: true,
+    thinkingAlwaysOn: true,
+    supportsEffort: true,
+    effortOptions: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "max",
+    fastModeInputCostPerMillionTokens: 16,
+    fastModeOutputCostPerMillionTokens: 80,
+  },
   {
     // Claude Fable 5.1 — Mythos-class successor to Fable 5 (released 2026-09-01;
     // live-verified 2026-09-02 with a direct API key: capabilities fetch + served
     // "DIRECT-OK" probe). Same $10/$50, 1M ctx, 128K out, thinkingAlwaysOn
     // contract, no-fast-mode, and 512-tok cache minimum as Fable 5 — but cache
-    // READS drop 75% to $0.25/MTok (0.025×; every other Claude model is 0.1×).
+    // READS drop 75% to $0.25/MTok (0.025×, as on Fable 5.2; Opus 5.5 reads at 0.05×, the rest at 0.1×).
     // Full effort ladder incl. xhigh+max capability-verified. Cutoff Jun 2026.
     // Retirement not before 2027-09-01; Fable 5 stays served (no deprecation).
     // Breaking vs Fable 5 — none reach this runtime (verified 2026-09-02):
@@ -240,8 +273,8 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     // (the Fable contract, not Opus 5's): {type:"disabled"} and
     // {type:"enabled",budget_tokens} are live 400s at every effort, temperature
     // is a live 400, tool_choice any/tool 400 (never sent by this runtime).
-    // Effort ladder low→max; the API DEFAULT IS MEDIUM (every other Claude model
-    // defaults to high) — apiDefaultEffort makes the runtime send "high"
+    // Effort ladder low→max; the API DEFAULT IS MEDIUM (as on Haiku 5.5; the other
+    // Claude models default to high) — apiDefaultEffort makes the runtime send "high"
     // explicitly; the house default stays max. Fast mode is offered at $8/$40
     // (research preview, direct API only), but the measuring org's fast-mode
     // allocation was 0 tokens/min on BOTH Opus 5 and 5.5 on 2026-09-22
@@ -380,6 +413,36 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     defaultEffort: "max",
     maxThinkingBudget: 63999,
   },
+  {
+    // Claude Haiku 5.5. Adaptive thinking runs when the parameter is omitted;
+    // "disabled" is accepted at effort high or below and rejected at xhigh and max;
+    // a thinking budget and "between_tools" are rejected. Effort low to max; the
+    // API default is medium, so a high dial is sent explicitly. Temperature and
+    // top_p are rejected. A prompt over 100,000 tokens (cache reads and writes
+    // included) is billed at five times every base rate.
+    id: "claude-haiku-5-5",
+    label: "Claude Haiku 5.5",
+    provider: "anthropic",
+    ctx: 1000000,
+    maxOutputTokens: 128000,
+    inputCostPerMillionTokens: 0.1,
+    outputCostPerMillionTokens: 0.5,
+    cacheReadCostPerMillionTokens: 0.01,
+    cacheWrite5mCostPerMillionTokens: 0.125,
+    cacheWrite1hCostPerMillionTokens: 0.2,
+    longContextThresholdTokens: 100000,
+    longContextInputCostPerMillionTokens: 0.5,
+    longContextOutputCostPerMillionTokens: 2.5,
+    longContextCacheReadCostPerMillionTokens: 0.05,
+    supportsCacheTtl: true,
+    supportsAdaptiveThinking: true,
+    thinkingDefaultOn: true,
+    thinkingOffMaxEffort: "high",
+    supportsEffort: true,
+    effortOptions: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "max",
+    apiDefaultEffort: "medium",
+  },
   // claude-sonnet-4-20250514 removed 2026-06-12 — Anthropic retires it 2026-06-15
   // (and its real context was 200K, not 1M). Migration 0060 remaps stored ids
   // to claude-sonnet-4-6.
@@ -405,8 +468,27 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // Cache TTL is forced to 1h by the SDK; supportsCacheTtl is therefore
   // false (UI shouldn't expose the 5m option).
   {
+    // Fable 5.2 through the Claude subscription. Thinking always runs. The CLI lists
+    // a 1M window, but no large prompt has been served on this path yet, so the
+    // window stays at the 200K measured for Fable 5 here.
+    id: "claude-fable-5-2-bridge",
+    label: "Claude Fable 5.2 (Bridge)",
+    provider: "claude-code",
+    ctx: 200000,
+    maxOutputTokens: 128000,
+    inputCostPerMillionTokens: 0,
+    outputCostPerMillionTokens: 0,
+    cacheReadCostPerMillionTokens: 0,
+    cacheWrite1hCostPerMillionTokens: 0,
+    supportsAdaptiveThinking: true,
+    thinkingAlwaysOn: true,
+    supportsEffort: true,
+    effortOptions: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "max",
+  },
+  {
     // Fable 5.1 on the Max/CLI path — serving live-verified 2026-09-02 (CLI
-    // probe on the Max sub; then through BOTH agent services after their SDK
+    // probe on a Max subscription; then through BOTH agent services after their SDK
     // upgrade to 0.3.258 / CLI 2.1.258 — the launch-day CLIs 400'd the id).
     // ctx 200K mirrors the MEASURED Fable 5 Max-path window (~210K-token
     // prompt → "Prompt is too long"); UNMEASURED for 5.1 — a prose-size probe
@@ -535,12 +617,11 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   },
   {
     // Sonnet 5.5 on the Max/CLI path (2026-10-01). Needs Claude Code ≥ 2.1.284
-    // (the runner pins Agent SDK 0.3.287 = CLI 2.1.287; the 2.1.280 CLI answers
-    // 400 claude_code_version_too_old). thinkingAlwaysOn here although the direct
+    // (the 2.1.280 CLI answers 400 claude_code_version_too_old). thinkingAlwaysOn here although the direct
     // entry can turn thinking off: the CLI cannot express the model's off type —
     // `--thinking between_tools` is rejected ("Allowed choices are enabled,
     // adaptive, disabled") and `--thinking disabled` still ran 190 thinking tokens
-    // at xhigh and 3,010 at max (2026-10-01, CLI 2.1.287 on the Max login), so an
+    // at xhigh and 3,010 at max (2026-10-01, CLI 2.1.287 on a Max sign-in), so an
     // Off on this bridge would be a dial that silently does nothing. ctx 1M: the
     // CLI reports contextWindow 1,000,000 / maxOutputTokens 128,000 for the model,
     // and a 452,621-token needle prompt was recalled through the bridge. $0 marginal (standing
@@ -561,7 +642,7 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     defaultEffort: "max",
   },
   {
-    // Max-sub serving live-verified 2026-08-29 (CLI probe). ctx stays 200K:
+    // Serving on a Max subscription live-verified 2026-08-29 (CLI probe). ctx stays 200K:
     // a larger window was never measured on the bridge. claude-opus-5-bridge
     // went to 1M on 2026-09-22 only after a 442K-token needle prompt was served
     // through CLI 2.1.280; raise this entry the same way, after its own probe.
@@ -619,6 +700,29 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     maxThinkingBudget: 63999,
   },
   {
+    // Haiku 5.5 through the Claude subscription. Claude Code runs a request for
+    // thinking off as adaptive thinking on this model, so thinking always runs here.
+    // The bridge sends the session's effort on every turn, so the medium API
+    // default only describes the model. The CLI lists a 1M window for this model,
+    // and a prose prompt of about 883K tokens was served through it with its planted
+    // line recalled.
+    id: "claude-haiku-5-5-bridge",
+    label: "Claude Haiku 5.5 (Bridge)",
+    provider: "claude-code",
+    ctx: 1000000,
+    maxOutputTokens: 128000,
+    inputCostPerMillionTokens: 0,
+    outputCostPerMillionTokens: 0,
+    cacheReadCostPerMillionTokens: 0,
+    cacheWrite1hCostPerMillionTokens: 0,
+    supportsAdaptiveThinking: true,
+    thinkingAlwaysOn: true,
+    supportsEffort: true,
+    effortOptions: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "max",
+    apiDefaultEffort: "medium",
+  },
+  {
     id: "claude-haiku-4-5-bridge",
     label: "Claude Haiku 4.5 (Bridge)",
     provider: "claude-code",
@@ -632,9 +736,10 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     maxThinkingBudget: 63999,
   },
   // ── CodexBridge variants ────────────────────────────────
-  // These are the exact selectable models advertised by the live Codex App
-  // Server on 2026-07-12. They use the ChatGPT/Codex subscription path through
-  // the local sidecar, so marginal API cost is zero. "ultra" is deliberately
+  // These are the selectable models the live Codex App Server advertises
+  // (first read 2026-07-12, refreshed 2026-10-01). They use each account's
+  // ChatGPT sign-in through the subscription runner, so marginal API cost is
+  // zero. "ultra" is deliberately
   // excluded: it enables proactive multi-agent behavior, which is inappropriate
   // for a stateless, tool-disabled Composer generation call.
   {
@@ -684,7 +789,7 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     // GPT-6 Sol on the Codex subscription (released 2026-09-22; Codex CLI ≥ 0.156.1).
     // ITS CATALOG DEFAULT SERVICE TIER IS "priority" (Fast: 1.5× speed, 2.5× the
     // included usage) — the composer clears the tier to standard on every turn
-    // whose Engine fast dial is off (composerService #applyServiceTier), so the
+    // whose Engine fast dial is off (composerService #clearNonStandardDefaultTier), so the
     // dial, not the model's default, decides. Efforts low→max (+ ultra, excluded).
     id: "gpt-6-sol-codex-bridge",
     label: "GPT-6 Sol (CodexBridge)",
@@ -859,6 +964,33 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     fastModeOutputCostPerMillionTokens: 20,
   },
   {
+    // GPT-6.1 Terra: GPT-6 Sol's contract at half its price. Efforts none to max
+    // ("minimal" and "ultra" are 400s); temperature and top_p are accepted only at
+    // effort "none" (a 400 above it), so the dial stays hidden as for every OpenAI
+    // reasoning model. Cached input 5% ($0.05). Measured: a prompt over the window is a
+    // 400, a needle at 274K tokens was recalled and served from the cache on the repeat,
+    // max_output_tokens 128,000 accepted, and the fast and flex service tiers served.
+    id: "gpt-6.1-terra",
+    label: "GPT-6.1 Terra",
+    provider: "openai",
+    ctx: 1050000,
+    maxOutputTokens: 128000,
+    inputCostPerMillionTokens: 1,
+    outputCostPerMillionTokens: 5,
+    cacheReadCostPerMillionTokens: 0.05,
+    cacheWrite5mCostPerMillionTokens: 1.25,
+    cacheWrite1hCostPerMillionTokens: 1.25,
+    longContextThresholdTokens: 272000,
+    longContextInputCostPerMillionTokens: 2,
+    longContextOutputCostPerMillionTokens: 7.5,
+    longContextCacheReadCostPerMillionTokens: 0.1,
+    supportsEffort: true,
+    effortOptions: ["none", "low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "max",
+    fastModeInputCostPerMillionTokens: 2,
+    fastModeOutputCostPerMillionTokens: 10,
+  },
+  {
     // GPT-6 Sol — efforts none→max ("minimal"/"ultra" 400); temperature and top_p
     // are accepted only at effort "none" (400 "Unsupported parameter" above it), so
     // the catalog hides the dial as for every OpenAI reasoning model. Cached input
@@ -968,8 +1100,7 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     defaultEffort: "max",
   },
   {
-    // id corrected 2026-06-12 from "gpt-5-5" (dotted id per official docs;
-    // live-confirm on first use once the OpenAI key is replaced).
+    // Dotted id per the official docs; no live verification is recorded here.
     id: "gpt-5.5",
     label: "GPT-5.5",
     provider: "openai",
@@ -1113,7 +1244,7 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // gpt-4.1-nano removed 2026-06-12 (OpenAI shutdown 2026-10-23; migration 0060 -> gpt-5.4-nano)
   {
     // PEAK/OFF-PEAK since 2026-08-16 (official changelog): stored rates = PEAK
-    // (01:00-04:00 + 06:00-10:00 UTC Mon-Fri — which covers US-evening play);
+    // (01:00-04:00 + 06:00-10:00 UTC Mon-Fri);
     // off-peak = exactly HALF, weekends fully off-peak. Costs display the
     // worst case, disclosed. Cache-hit peak: pro $0.044 / flash $0.014.
     id: "deepseek-v4-pro",
@@ -1167,20 +1298,53 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // 0060 -> deepseek-v4-flash.
   // ── Google Gemini ──────────────────────────────────────────────────────────
   // Cache reads: Gemini's implicit caching bills cached prompt tokens at 0.1×
-  // the input rate (the runtime captures cachedContentTokenCount into
+  // the input rate (0.05× on Gemini 4 Argon; the runtime captures cachedContentTokenCount into
   // usage.cacheReadTokens, disjoint from inputTokens). Every entry carries the
   // BASE cache-read rate — until 2026-09-02 only the >200K tier rows had one,
   // so cached tokens billed $0 below the threshold and $0.40 above it, and
-  // sessions never showed cache savings. Rates = 0.1× input per the
+  // sessions never showed cache savings. Rates from the
   // pricing page; verify live when a rate changes.
   // Temperature on Gemini 3.x (measured 2026-10-01, 20 calls per setting
   // at the lowest thinking level — the only state the runtime ever sent a caller's
   // temperature in — asking for a random whole number from 1 to 100; Google deprecated
   // temperature/top_p/top_k for 3.x on 2026-07-21): 3.8 Flash 3 distinct answers at
   // 0.01 vs 3 at 1.0, 3.7 Flash 3 vs 4, 3.5 Flash 2 vs 4, 3.5 Flash-Lite 2 vs 2,
-  // 3.1 Flash-Lite 1 vs 1 — no effect, so those five carry supportsTemperature:false
-  // (the dial is hidden and the runtime sends no temperature). 3.1 Pro answered 2 vs
+  // 3.1 Flash-Lite 1 vs 1 — no effect, so they carry supportsTemperature:false
+  // (the dial is hidden and the runtime sends no temperature; 3.7 and 3.5 Flash left
+  // the catalog on 2026-10-13). 3.1 Pro answered 2 vs
   // 5 and keeps its dial; the control, 2.5 Flash at budget 0, answered 2 vs 11.
+  // Gemini 4 Argon (2026-10-13, 12 calls per setting at low and at medium): 2 distinct
+  // answers at 0.01, 1.0 and 2.0 alike; Google documents the three as ignored on it.
+  {
+    // Added 2026-10-13: Gemini 4 Argon, GA that day, Google's flagship reasoning model.
+    // Live-verified: models.get gives 1,048,576 in and reports 32,768
+    // out, the docs give 65,536 for a synchronous call; a maxOutputTokens of 65,537 is
+    // accepted (no 400 on generateContent; the runtime clamps to this cap anyway).
+    // Input, thinking and output share the one 1,048,576-token window, and Google caps the
+    // output to what the input leaves. thinkingLevel low|medium|high: "minimal" is a 400
+    // ("Thinking level MINIMAL is not supported"), thinkingBudget 0 runs as low, and low
+    // spends no thought tokens on an easy prompt (medium 83, high 336 on "47 × 89").
+    // Upstream default medium; session default high (max-defaults rule).
+    // includeThoughts streams thought summaries (first at 3 s, prose at 40 s on a 450-word
+    // scene at high, longest gap between events 4.5 s). Text-only multi-turn replay needs
+    // no thought signatures. Implicit caching only: no createCachedContent, explicit
+    // caching is unsupported, cached input bills at 5% of input. candidateCount > 1 is a
+    // 400 (never sent). No long-context tier. Introductory pricing through 2026-11-30,
+    // doubling on 2026-12-01. Not on Google's free tier or the Google AI Pro plan.
+    id: "gemini-4-argon",
+    label: "Gemini 4 Argon",
+    provider: "google",
+    ctx: 1048576,
+    maxOutputTokens: 65536,
+    inputCostPerMillionTokens: 2,
+    outputCostPerMillionTokens: 10,
+    cacheReadCostPerMillionTokens: 0.1,
+    priceChanges: [{ from: "2026-12-01", inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 20, cacheReadCostPerMillionTokens: 0.2 }],
+    supportsEffort: true,
+    effortOptions: ["low", "medium", "high"],
+    defaultEffort: "high",
+    supportsTemperature: false,
+  },
   {
     id: "gemini-3.1-pro-preview",
     label: "Gemini 3.1 Pro",
@@ -1200,20 +1364,10 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     effortOptions: ["low", "medium", "high"],
     defaultEffort: "high",
   },
-  {
-    id: "gemini-3.5-flash",
-    label: "Gemini 3.5 Flash",
-    provider: "google",
-    ctx: 1048576,
-    maxOutputTokens: 65536,
-    inputCostPerMillionTokens: 1.5,
-    outputCostPerMillionTokens: 9,
-    cacheReadCostPerMillionTokens: 0.15,
-    supportsEffort: true,
-    effortOptions: ["minimal", "low", "medium", "high"],
-    defaultEffort: "high",
-    supportsTemperature: false,
-  },
+  // gemini-3.7-flash and gemini-3.5-flash removed 2026-10-13: Google deprecated both on
+  // 2026-10-08 and answers their ids with gemini-3.8-flash and gemini-3.6-flash (measured:
+  // the served model reported for each). Migration 0096 moves their sessions and dials to
+  // gemini-3.8-flash.
   {
     // Added 2026-09-04: Gemini 3.8 Flash — GA 2026-09-02, the
     // new flagship Flash ("our most intelligent Flash model"), built on 3.7
@@ -1222,8 +1376,8 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     // SSE streaming, image + PDF inlineData, multi-turn, large-context needle): 1,048,576
     // in / 65,536 out (maxOutputTokens above the cap is accepted and clamped
     // upstream, no 400); INTRO PRICING identical to 3.7 ($0.75/$3.75, cache
-    // $0.075) through 2026-12-31 — DOUBLES to $1.50/$7.50/$0.15 on 2027-01-01,
-    // update then. No long-context tier. thinkingLevel low|medium|high only:
+    // $0.075) through 2026-12-31 — DOUBLES to $1.50/$7.50/$0.15 on 2027-01-01
+    // (priceChanges; the pricing page still said so on 2026-10-13). No long-context tier. thinkingLevel low|medium|high only:
     // "minimal" is a live 400 ("Thinking level MINIMAL is not supported for
     // this model"); thinkingBudget 0 does NOT disable thinking (3.x contract —
     // thinking-off pins "low"); includeThoughts still streams thought
@@ -1243,27 +1397,7 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     inputCostPerMillionTokens: 0.75,
     outputCostPerMillionTokens: 3.75,
     cacheReadCostPerMillionTokens: 0.075,
-    supportsEffort: true,
-    effortOptions: ["low", "medium", "high"],
-    defaultEffort: "high",
-    supportsTemperature: false,
-  },
-  {
-    // Added 2026-08-29: the flagship Flash until 3.8 shipped
-    // (2026-09-02 — Google now lists 3.7 as "previous-generation"); released
-    // 2026-08-13 (a post-training point release of 3.6 Flash — 3.6 skipped as
-    // redundant). INTRO PRICING through 2026-12-31; DOUBLES to
-    // $1.50/$7.50 on 2027-01-01 (official pricing page) — update then.
-    // "minimal" thinking_level is NOT supported and returns an error (models
-    // page verbatim) — same floor as 3.1 Pro; thinking-off sends "low".
-    id: "gemini-3.7-flash",
-    label: "Gemini 3.7 Flash",
-    provider: "google",
-    ctx: 1048576,
-    maxOutputTokens: 65536,
-    inputCostPerMillionTokens: 0.75,
-    outputCostPerMillionTokens: 3.75,
-    cacheReadCostPerMillionTokens: 0.075,
+    priceChanges: [{ from: "2027-01-01", inputCostPerMillionTokens: 1.5, outputCostPerMillionTokens: 7.5, cacheReadCostPerMillionTokens: 0.15 }],
     supportsEffort: true,
     effortOptions: ["low", "medium", "high"],
     defaultEffort: "high",
@@ -1300,11 +1434,11 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     supportsTemperature: false,
   },
   {
-    // 2.5 status (re-audited 2026-08-29): Google REMOVED the announced
-    // 2026-10-16 shutdown ("no shutdown date announced"); since ~07-28 the 2.5
-    // chat trio 404s for NEW API users, existing users (this key incl.,
-    // live-verified) serve "until further notice". Kept deliberately; it
-    // can end on short notice — thinkingBudget is no longer documented either.
+    // 2.5 status: Google shuts down 2.5 Pro and 2.5 Flash
+    // on 2026-12-01 and reroutes their traffic; the catalog removes both that day.
+    // Since ~07-28 the 2.5 chat trio 404s for NEW API users, while existing users
+    // (live-verified) are still served. thinkingBudget is no
+    // longer documented either.
     // 2.5 Pro thinking cannot be disabled (min budget 128): modeled as always-on
     // dynamic thinking; the runtime sends thinkingConfig:{includeThoughts:true}.
     id: "gemini-2.5-pro",
@@ -1765,6 +1899,48 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // report image+video input flags in /v1/models (we send text+image only).
   // k2.6's optional thinking.keep ("Preserved Thinking") is unused — our
   // transcripts never echo reasoning back.
+  {
+    // Kimi K3.1 Pro: a post-train of K3 with K3's API contract (the K3 entry below):
+    // thinking always on, reasoning_effort low|high|max with max the default, and
+    // temperature fixed at 1 (any other value is a 400). Measured: a 1.43M prompt is a
+    // 400 against the 1,048,576-token window, a needle at 281K tokens was recalled, and
+    // max_completion_tokens 131,072 is accepted. The wire accepts any reasoning_effort
+    // string ("none" ran without reasoning); only low|high|max are documented, and the
+    // runtime folds the session dial onto them. About 40 tokens/s. $2/$10 with $0.20
+    // cache hits, two thirds of K3's price.
+    id: "kimi-k3.1-pro",
+    label: "Kimi K3.1 Pro",
+    provider: "moonshot",
+    ctx: 1_048_576,
+    maxOutputTokens: 131072,
+    inputCostPerMillionTokens: 2,
+    outputCostPerMillionTokens: 10,
+    cacheReadCostPerMillionTokens: 0.2,
+    thinkingAlwaysOn: true,
+    supportsEffort: true,
+    effortOptions: ["low", "high", "max"],
+    defaultEffort: "max",
+    supportsTemperature: false,
+  },
+  {
+    // Kimi K3.1 Pro HighSpeed: the same model on Moonshot's fast tier at twice the price
+    // except cache hits ($4/$20, $0.20 hits); about 85 to 90 tokens/s against 40. At
+    // effort max, one call of four spent its whole 32,000-token output on reasoning
+    // without an answer; the other three answered in 180 to 310 reasoning tokens.
+    id: "kimi-k3.1-pro-highspeed",
+    label: "Kimi K3.1 Pro HighSpeed",
+    provider: "moonshot",
+    ctx: 1_048_576,
+    maxOutputTokens: 131072,
+    inputCostPerMillionTokens: 4,
+    outputCostPerMillionTokens: 20,
+    cacheReadCostPerMillionTokens: 0.2,
+    thinkingAlwaysOn: true,
+    supportsEffort: true,
+    effortOptions: ["low", "high", "max"],
+    defaultEffort: "max",
+    supportsTemperature: false,
+  },
   // ── Kimi K3 — added 2026-07-21 (Moonshot FIRST-PARTY entry.
   // The weights dropped 07-27 and the `fireworks`-hosted sibling
   // kimi-k3-fireworks SHIPPED 2026-08-29 — one entry + one
@@ -1853,6 +2029,29 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // 404 "Model not found, inaccessible, and/or not deployed" (measured 2026-10-01).
   // Migration 0090 retargets it to the Moonshot-direct kimi-k2.6 (same weights).
   {
+    // Kimi K3.1 Pro (Fireworks): wire id accounts/fireworks/models/kimi-k3p1-pro, $2/$10
+    // with $0.20 cache reads, like Moonshot's. Measured: the context limit is 1,048,573
+    // tokens (a 1.43M prompt is a 400); max_tokens 65,536 is accepted; reasoning_effort
+    // takes minimal|low|medium|high|xhigh|max|none|adaptive (anything else is a 400) and
+    // "none" turns thinking off, while the catalog keeps K3's ladder low|high|max.
+    // Temperature is honoured: asked 20 times for a random number from 1 to 100 at effort
+    // low, it gave 2 distinct answers at 0.01 and 5 at 1.0. At effort max with temperature
+    // 0 (the workers' setting), a worker-shaped JSON task stopped normally with valid JSON
+    // and no repeated text in three calls of three, as it did without the temperature.
+    // About 85 to 90 tokens/s.
+    id: "kimi-k3.1-pro-fireworks",
+    label: "Kimi K3.1 Pro (Fireworks)",
+    provider: "fireworks",
+    ctx: 1048576,
+    maxOutputTokens: 65536,
+    inputCostPerMillionTokens: 2,
+    outputCostPerMillionTokens: 10,
+    cacheReadCostPerMillionTokens: 0.2,
+    supportsEffort: true,
+    effortOptions: ["low", "high", "max"],
+    defaultEffort: "max",
+  },
+  {
     // Kimi K3 (Fireworks) — added 2026-08-29 (serverless since
     // the 2026-07-27 weights drop, Day-0 per the Fireworks blog). Live-verified
     // with a live key: slug accounts/fireworks/models/kimi-k3 (NO p-notation —
@@ -1911,8 +2110,8 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // the runtime disables it via the vLLM chat_template_kwargs.enable_thinking
   // flag (GMICloud's gateway 422s on MiMo's native thinking:{type} param). The
   // "-gmicloud" catalog-id suffix lets these coexist with the Xiaomi-direct mimo
-  // entries; the runtime maps them to the wire ids XiaomiMiMo/MiMo-V2.5-Pro |
-  // MiMo-V2.5 (no quant suffix). Pricing is GMICloud's rate (Pro is bf16
+  // entries; the runtime maps them to the wire ids XiaomiMiMo/MiMo-V2.6-Pro |
+  // MiMo-V2.6-Flash (no quant suffix). Pricing is GMICloud's rate (Pro is bf16
   // full-precision, and cheaper than Xiaomi-direct). LIVE-VERIFIED 2026-07-19:
   // both wire ids serve, reasoning on by default (reasoning_tokens>0), enable_
   // thinking:false zeroes reasoning, reasoning streams in delta.reasoning_content.
@@ -1925,7 +2124,6 @@ const RAW_CHAT_MODELS: ChatModel[] = [
   // reasoning_effort "none"; low|medium|high are accepted, minimal|xhigh|max are 400s;
   // max_tokens capped at 131,072 ("This model supports at most 131072 completion
   // tokens"); temperature honoured with thinking off; a 286K needle recalled on Pro.
-  // GMI still serves V2.5 (Xiaomi's 10-21 shutdown is its own API's).
   {
     id: "mimo-v2.6-pro-gmicloud",
     label: "MiMo V2.6 Pro (GMICloud)",
@@ -1948,26 +2146,9 @@ const RAW_CHAT_MODELS: ChatModel[] = [
     cacheReadCostPerMillionTokens: 0.003,
     supportsToggleThinking: true,
   },
-  {
-    id: "mimo-v2.5-pro-gmicloud",
-    label: "MiMo v2.5 Pro (GMICloud)",
-    provider: "gmicloud",
-    ctx: 1000000,
-    maxOutputTokens: 131072,
-    inputCostPerMillionTokens: 0.435,
-    outputCostPerMillionTokens: 0.87,
-    supportsToggleThinking: true,
-  },
-  {
-    id: "mimo-v2.5-gmicloud",
-    label: "MiMo v2.5 (GMICloud)",
-    provider: "gmicloud",
-    ctx: 1000000,
-    maxOutputTokens: 131072,
-    inputCostPerMillionTokens: 0.14,
-    outputCostPerMillionTokens: 0.28,
-    supportsToggleThinking: true,
-  },
+  // The MiMo V2.5 pair on GMI (mimo-v2.5-pro-gmicloud, mimo-v2.5-gmicloud) is gone: GMI no
+  // longer lists it and answers it with 503s. Migration 0106 retargets stored ids to the
+  // V2.6 pair above.
 ];
 
 // Mirrors the runtime predicates that decide whether `temperature` reaches the
@@ -1995,6 +2176,73 @@ export function getChatModel(modelId: string) {
   return CHAT_MODELS.find((model) => model.id === modelId) ?? null;
 }
 
+// The fields that price a model's usage: its rates, its long-context tier and its published price changes.
+export type ChatModelPricing = Pick<ChatModel,
+  | "inputCostPerMillionTokens" | "outputCostPerMillionTokens" | "cacheReadCostPerMillionTokens"
+  | "cacheWrite5mCostPerMillionTokens" | "cacheWrite1hCostPerMillionTokens"
+  | "fastModeInputCostPerMillionTokens" | "fastModeOutputCostPerMillionTokens"
+  | "longContextThresholdTokens" | "longContextInputCostPerMillionTokens" | "longContextOutputCostPerMillionTokens"
+  | "longContextCacheReadCostPerMillionTokens" | "priceChanges">;
+
+// A model the catalog no longer offers, kept only so the turns and helper calls it ran are still priced. Stored
+// messages, helper-call trails and finished runs keep the id that ran them, while sessions and dials move to a
+// successor; these entries are never offered in a picker, a default or a runtime, only read by `getPricingModel`.
+export type RetiredChatModelPricing = ChatModelPricing & {
+  id: string;
+  label: string;
+  provider: ProviderId;
+  // The day the catalog stopped offering it (YYYY-MM-DD).
+  retiredOn: string;
+};
+
+// Rates as the catalog listed them on the day each model left it.
+export const RETIRED_MODEL_PRICING: readonly RetiredChatModelPricing[] = [
+  { id: "claude-sonnet-4-20250514", label: "Claude Sonnet 4", provider: "anthropic", retiredOn: "2026-06-12", inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 15, cacheReadCostPerMillionTokens: 0.3, cacheWrite5mCostPerMillionTokens: 3.75, cacheWrite1hCostPerMillionTokens: 6 },
+  { id: "deepseek-chat", label: "DeepSeek V3", provider: "deepseek", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.27, outputCostPerMillionTokens: 1.1 },
+  { id: "deepseek-reasoner", label: "DeepSeek R1", provider: "deepseek", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.55, outputCostPerMillionTokens: 2.19 },
+  { id: "gpt-4.1-nano", label: "GPT-4.1 Nano", provider: "openai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.1, outputCostPerMillionTokens: 0.4 },
+  { id: "gpt-5-5", label: "GPT-5.5", provider: "openai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 5, outputCostPerMillionTokens: 30 },
+  { id: "grok-3", label: "Grok 3", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 15 },
+  { id: "grok-3-mini", label: "Grok 3 Mini", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.3, outputCostPerMillionTokens: 0.5 },
+  { id: "grok-4", label: "Grok 4", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 15 },
+  { id: "grok-4-fast-reasoning", label: "Grok 4 Fast (R)", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.2, outputCostPerMillionTokens: 0.5 },
+  { id: "grok-4-fast-non-reasoning", label: "Grok 4 Fast", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.2, outputCostPerMillionTokens: 0.5 },
+  { id: "grok-4-1-fast-reasoning", label: "Grok 4.1 Fast (R)", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.2, outputCostPerMillionTokens: 0.5 },
+  { id: "grok-4-1-fast-non-reasoning", label: "Grok 4.1 Fast", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 0.2, outputCostPerMillionTokens: 0.5 },
+  { id: "grok-4.20-beta-0309-reasoning", label: "Grok 4.20 (R)", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 1.25, outputCostPerMillionTokens: 2.5 },
+  { id: "grok-4.20-beta-0309-non-reasoning", label: "Grok 4.20", provider: "xai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 1.25, outputCostPerMillionTokens: 2.5 },
+  { id: "o3", label: "o3", provider: "openai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
+  { id: "o4-mini", label: "o4-mini", provider: "openai", retiredOn: "2026-06-12", inputCostPerMillionTokens: 1.1, outputCostPerMillionTokens: 4.4 },
+  { id: "gpt-5", label: "GPT-5", provider: "openai", retiredOn: "2026-07-12", inputCostPerMillionTokens: 1.25, outputCostPerMillionTokens: 10, cacheReadCostPerMillionTokens: 0.125 },
+  { id: "gpt-5-mini", label: "GPT-5 Mini", provider: "openai", retiredOn: "2026-07-12", inputCostPerMillionTokens: 0.25, outputCostPerMillionTokens: 2, cacheReadCostPerMillionTokens: 0.025 },
+  { id: "gpt-5-nano", label: "GPT-5 Nano", provider: "openai", retiredOn: "2026-07-12", inputCostPerMillionTokens: 0.05, outputCostPerMillionTokens: 0.4, cacheReadCostPerMillionTokens: 0.005 },
+  { id: "gpt-5.1-codex-mini", label: "GPT-5.1 Codex-Mini", provider: "openai", retiredOn: "2026-07-12", inputCostPerMillionTokens: 0.25, outputCostPerMillionTokens: 2, cacheReadCostPerMillionTokens: 0.025 },
+  { id: "kimi-k2.5", label: "Kimi K2.5", provider: "moonshot", retiredOn: "2026-08-29", inputCostPerMillionTokens: 0.6, outputCostPerMillionTokens: 3, cacheReadCostPerMillionTokens: 0.1 },
+  { id: "deepseek-v4-flash", label: "DeepSeek V4 Flash", provider: "deepseek", retiredOn: "2026-10-01", inputCostPerMillionTokens: 0.44, outputCostPerMillionTokens: 1.32, cacheReadCostPerMillionTokens: 0.014 },
+  { id: "kimi-k2.6-fireworks", label: "Kimi K2.6 (Fireworks)", provider: "fireworks", retiredOn: "2026-10-01", inputCostPerMillionTokens: 0.95, outputCostPerMillionTokens: 4, cacheReadCostPerMillionTokens: 0.16 },
+  { id: "mimo-v2.5", label: "MiMo v2.5", provider: "xiaomi", retiredOn: "2026-10-01", inputCostPerMillionTokens: 0.14, outputCostPerMillionTokens: 0.28, cacheReadCostPerMillionTokens: 0.0028 },
+  { id: "mimo-v2.5-pro", label: "MiMo v2.5 Pro", provider: "xiaomi", retiredOn: "2026-10-01", inputCostPerMillionTokens: 0.435, outputCostPerMillionTokens: 0.87, cacheReadCostPerMillionTokens: 0.0036 },
+  { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", provider: "google", retiredOn: "2026-10-13", inputCostPerMillionTokens: 1.5, outputCostPerMillionTokens: 9, cacheReadCostPerMillionTokens: 0.15 },
+  { id: "gemini-3.7-flash", label: "Gemini 3.7 Flash", provider: "google", retiredOn: "2026-10-13", inputCostPerMillionTokens: 0.75, outputCostPerMillionTokens: 3.75, cacheReadCostPerMillionTokens: 0.075 },
+  { id: "mimo-v2.5-gmicloud", label: "MiMo v2.5 (GMICloud)", provider: "gmicloud", retiredOn: "2026-11-09", inputCostPerMillionTokens: 0.14, outputCostPerMillionTokens: 0.28 },
+  { id: "mimo-v2.5-pro-gmicloud", label: "MiMo v2.5 Pro (GMICloud)", provider: "gmicloud", retiredOn: "2026-11-09", inputCostPerMillionTokens: 0.435, outputCostPerMillionTokens: 0.87 },
+];
+
+// Retired ids that are deliberately left without a price, and why.
+export const UNPRICED_RETIRED_MODEL_IDS: Readonly<Record<string, string>> = {
+  "gpt-5.4-codex-bridge": "a subscription model, priced at nothing while it was offered",
+  "gpt-5.4-mini-codex-bridge": "a subscription model, priced at nothing while it was offered",
+  "gpt-5.3-codex-spark-codex-bridge": "a subscription model, priced at nothing while it was offered",
+  "gpt-5.5-codex-bridge": "a subscription model, priced at nothing while it was offered",
+  "grok-4.20-reasoning": "renamed before the catalog carried prices; its stored rows were moved to the new id",
+};
+
+// The model whose rates price usage recorded under `modelId`: the catalog's entry, else a retired model's rates.
+// Only cost estimates read this; pickers, defaults and runtimes use `getChatModel`.
+export function getPricingModel(modelId: string): (ChatModelPricing & Pick<ChatModel, "id" | "label" | "provider">) | null {
+  return getChatModel(modelId) ?? RETIRED_MODEL_PRICING.find((model) => model.id === modelId) ?? null;
+}
+
 // ── Usage → cost (single source for the server sessionStats and the web
 // status-strip calculators, which until 2026-09-02 were hand-synchronized
 // copies carrying the same two pricing bugs) ────────────────────────────────
@@ -2006,6 +2254,27 @@ export type UsageTokensForCost = {
 };
 export type EffectiveRates = { input: number; output: number; cacheRead: number; cacheWrite5m: number; cacheWrite1h: number };
 
+// When usage was recorded: an ISO timestamp, epoch milliseconds or a Date. Absent or unreadable means now.
+export type PricedAt = string | number | Date | null | undefined;
+
+function utcDay(at: PricedAt): string {
+  const time = at instanceof Date ? at.getTime() : typeof at === "string" ? Date.parse(at) : typeof at === "number" ? at : Number.NaN;
+  return new Date(Number.isFinite(time) ? time : Date.now()).toISOString().slice(0, 10);
+}
+
+// The model with the rates in force at `at` (now when absent): its own rates, overlaid by every published
+// price change whose day has begun (UTC). An entry without price changes comes back as it is.
+export function chatModelRatesAt<T extends ChatModelPricing>(model: T, at?: PricedAt): T {
+  if (!model.priceChanges?.length) return model;
+  const day = utcDay(at);
+  let priced: T = model;
+  for (const { from, ...rates } of model.priceChanges) {
+    if (from > day) break;
+    priced = { ...priced, ...rates };
+  }
+  return priced;
+}
+
 // Per-million rates that apply to one request. Fast mode (per what the API
 // actually applied) stacks its own cache multipliers (read 0.1×, write5m 1.25×,
 // write1h 2×); otherwise the long-context tier reprices the WHOLE request when
@@ -2013,8 +2282,9 @@ export type EffectiveRates = { input: number; output: number; cacheRead: number;
 // threshold, strict ">") exceed it; else base rates. Null when the model has no
 // list price — a $0 entry (the subscription bridges) counts as unpriced, so
 // those sessions show no cost rather than "$0.00" (parity with the calculators
-// this replaces).
-export function resolveEffectiveRates(model: ChatModel | null, usage: UsageTokensForCost, fastMode = false): EffectiveRates | null {
+// this replaces). `at` picks the rates in force when the usage was recorded.
+export function resolveEffectiveRates(catalogModel: ChatModelPricing | null, usage: UsageTokensForCost, fastMode = false, at?: PricedAt): EffectiveRates | null {
+  const model = catalogModel ? chatModelRatesAt(catalogModel, at) : null;
   if (!model?.inputCostPerMillionTokens || !model.outputCostPerMillionTokens) return null;
   if (fastMode && model.fastModeInputCostPerMillionTokens != null && model.fastModeOutputCostPerMillionTokens != null) {
     let fastInput = model.fastModeInputCostPerMillionTokens;
@@ -2087,11 +2357,11 @@ export function resolveCacheWriteRate(rates: EffectiveRates, cacheTtl: "off" | "
 // rate whenever one exists (Gemini implicit caching, Anthropic, OpenAI, the
 // cache-hit providers); cache writes bill whenever tokens were written.
 export function estimateUsageCostUsd(
-  model: ChatModel | null,
+  model: ChatModelPricing | null,
   usage: UsageTokensForCost,
-  options: { cacheTtl?: "off" | "5m" | "1h" | null; fastMode?: boolean } = {},
+  options: { cacheTtl?: "off" | "5m" | "1h" | null; fastMode?: boolean; at?: PricedAt } = {},
 ): number | null {
-  const rates = resolveEffectiveRates(model, usage, options.fastMode ?? false);
+  const rates = resolveEffectiveRates(model, usage, options.fastMode ?? false, options.at);
   if (!rates) return null;
   let total = (usage.inputTokens ?? 0) * rates.input + (usage.outputTokens ?? 0) * rates.output;
   if (rates.cacheRead) total += (usage.cacheReadTokens ?? 0) * rates.cacheRead;
@@ -2103,8 +2373,8 @@ export function estimateUsageCostUsd(
 // Savings versus paying the input rate for the cached tokens — the status
 // strip's "cache savings" figure. Null when nothing was read from cache or the
 // model has no cache-read rate.
-export function estimateCacheSavingsUsd(model: ChatModel | null, usage: UsageTokensForCost, fastMode = false): number | null {
-  const rates = resolveEffectiveRates(model, usage, fastMode);
+export function estimateCacheSavingsUsd(model: ChatModelPricing | null, usage: UsageTokensForCost, fastMode = false, at?: PricedAt): number | null {
+  const rates = resolveEffectiveRates(model, usage, fastMode, at);
   const read = usage.cacheReadTokens ?? 0;
   if (!rates || !rates.cacheRead || read <= 0) return null;
   return (read * (rates.input - rates.cacheRead)) / 1_000_000;
@@ -2117,12 +2387,13 @@ export function estimateCacheSavingsUsd(model: ChatModel | null, usage: UsageTok
 // and the web's fallback (the server used to price per-message overhead at
 // base rates while the web tiered the rolling diff).
 // Unpriced models (the $0 subscription bridges, custom endpoints) add nothing;
-// null when nothing was priced.
-export type HelperOverheadUsage = { modelId: string; inputTokens: number; outputTokens: number };
+// null when nothing was priced. `at` is when the call ran (its message's or run's
+// time), for the rates in force then; an entry without it is priced at today's.
+export type HelperOverheadUsage = { modelId: string; inputTokens: number; outputTokens: number; at?: PricedAt };
 export function estimateHelperOverheadUsd(entries: ReadonlyArray<HelperOverheadUsage>): number | null {
   let total = 0;
   for (const entry of entries) {
-    total += estimateUsageCostUsd(getChatModel(entry.modelId), { inputTokens: entry.inputTokens, outputTokens: entry.outputTokens }) ?? 0;
+    total += estimateUsageCostUsd(getPricingModel(entry.modelId), { inputTokens: entry.inputTokens, outputTokens: entry.outputTokens }, { at: entry.at }) ?? 0;
   }
   return total || null;
 }
@@ -2139,18 +2410,19 @@ export const WIRE_MODEL_OVERRIDES: Record<string, string> = {
   "kimi-k3-fireworks": "accounts/fireworks/models/kimi-k3",
   // A Fireworks router, not a model: serves the K3 weights on its fast tier.
   "kimi-k3-fast-fireworks": "accounts/fireworks/routers/kimi-k3-fast",
+  "kimi-k3.1-pro-fireworks": "accounts/fireworks/models/kimi-k3p1-pro",
   "mimo-v2.6-pro-gmicloud": "XiaomiMiMo/MiMo-V2.6-Pro",
   "mimo-v2.6-flash-gmicloud": "XiaomiMiMo/MiMo-V2.6-Flash",
-  "mimo-v2.5-pro-gmicloud": "XiaomiMiMo/MiMo-V2.5-Pro",
-  "mimo-v2.5-gmicloud": "XiaomiMiMo/MiMo-V2.5",
 };
 
-// Served-model echoes that mean "served exactly what was requested" for a wire id that
-// is a router rather than a model: the Fireworks kimi-k3-fast router answers with the
-// K3 model id it routed to (measured 2026-10-01). The runtimes' served-model normalizer
-// maps these back to the catalog id, so the substitution badge stays for real swaps.
+// Served-model echoes that mean "served exactly what was requested" but match neither the
+// wire id nor its repo basename: the Fireworks kimi-k3-fast router answers with the K3
+// model id it routed to, and GMI answers MiMo V2.6 Pro under its own "xiaomi/" prefix.
+// The runtimes' served-model normalizer maps these back to the catalog id, so the
+// substitution badge stays for real swaps.
 export const WIRE_SERVED_EQUIVALENTS: Record<string, readonly string[]> = {
   "kimi-k3-fast-fireworks": ["accounts/fireworks/models/kimi-k3"],
+  "mimo-v2.6-pro-gmicloud": ["xiaomi/mimo-v2.6-pro"],
 };
 
 // The wire model id a request for this catalog id actually carries: explicit
@@ -2213,7 +2485,7 @@ export function workerThinkingModeFor(modelId: string, effort: EffortLevel | nul
  *  (2026-09-09). A model "supports" it when it is a DIRECT OpenAI entry with
  *  catalog fast pricing (the Responses runtime sends service_tier:"fast" and
  *  bills the fast rates) or a CodexBridge entry with `fastServiceTier` (the
- *  sidecar requests that App Server tier; $0 marginal). Every other provider —
+ *  subscription runner requests that App Server tier; $0 marginal). Every other provider —
  *  including the Claude bridges — is untouched by this dial. */
 export function supportsOpenAIFastMode(model: ChatModel | null | undefined): boolean {
   if (!model) return false;
@@ -2238,7 +2510,7 @@ export function openaiFastModeSupportedModels(): ChatModel[] {
 }
 
 // New-session default, pinned explicitly so catalog display order can't silently
-// change it (Fable 5.1 sits first in the picker but costs 2× Opus per token).
+// change it (the first entry in the picker, a Claude Fable, costs more per token than Opus 4.6).
 export const DEFAULT_CHAT_MODEL_ID = "claude-opus-4-6";
 
 // Deployment-level default-model override. When the DEFAULT_MODEL_ID env var
@@ -2260,77 +2532,6 @@ export function getDefaultChatModelId() {
   return getConfiguredDefaultModelId() ?? getChatModel(DEFAULT_CHAT_MODEL_ID)?.id ?? CHAT_MODELS[0]?.id ?? DEFAULT_CHAT_MODEL_ID;
 }
 
-// The first entry is the web picker's default. The 2026-10-01 additions run at each model's top
-// quality setting at the app's existing landscape sizes; their measured times and prices are on
-// each entry (one image each unless noted, model-audits/2026-10-01-model-refresh).
-export const IMAGE_MODELS: ImageModel[] = [
-  {
-    // gpt-image-1 deprecated upstream (shutdown 2026-12-01); successor.
-    id: "gpt-image-2",
-    label: "GPT Image 2",
-    provider: "openai",
-  },
-  {
-    // GPT Image 2.5 (released 2026-09-08). Flare is OpenAI's small, fast model; Sunburst
-    // (below) its base model, rated above GPT Image 2. Both bill at GPT Image 2's token
-    // rates and add the quality settings xhigh and max. At max, 1536x1024 is 5,488 output
-    // tokens (about $0.16), what GPT Image 2 spends at high. Flare took 49 and 54 s.
-    id: "gpt-image-2.5-flare",
-    label: "GPT Image 2.5 Flare",
-    provider: "openai",
-    quality: "max",
-  },
-  {
-    // At max: 114, 123 and 124 s over three images, inside the runtime's 180 s ceiling
-    // (xhigh took 57 s for 2,459 tokens).
-    id: "gpt-image-2.5-sunburst",
-    label: "GPT Image 2.5 Sunburst",
-    provider: "openai",
-    quality: "max",
-  },
-  {
-    // gemini-2.5-flash-image shuts down 2026-10-02; 3.1 successor live-verified.
-    id: "gemini-3.1-flash-image",
-    label: "Gemini 3.1 Flash Image",
-    provider: "google",
-  },
-  {
-    // Gemini 3 Pro Image (GA 2026-05-28), thinking always on. 1K and 2K both bill 1,120
-    // image tokens ($0.134), so the runtime asks for 2K: 2752x1536 at 16:9 in 20 s
-    // (the default 1K gave 1376x768 in 13 s). 4K bills $0.24.
-    id: "gemini-3-pro-image",
-    label: "Gemini 3 Pro Image",
-    provider: "google",
-    imageSize: "2K",
-  },
-  {
-    id: "grok-imagine-image",
-    label: "Grok Imagine",
-    provider: "xai",
-  },
-  {
-    // Grok Imagine 2.0. Its quality setting is low, medium or auto (auto runs low).
-    // The runtime sends medium, $0.08 at 2k against $0.06 for low; medium took 76 s for
-    // a 2496x1664 image at 3:2, auto 28 s. With no aspect ratio it chose portrait
-    // (1664x2496) where Grok Imagine 1.0 returned 16:9 for the same prompt, so it asks
-    // for 16:9.
-    id: "grok-imagine-image-2.0",
-    label: "Grok Imagine 2.0",
-    provider: "xai",
-    quality: "medium",
-    aspectRatio: "16:9",
-  },
-  {
-    id: "glm-image",
-    label: "GLM Image",
-    provider: "zai",
-  },
-];
-
-export function getImageModel(modelId: string) {
-  return IMAGE_MODELS.find((model) => model.id === modelId) ?? null;
-}
-
 export type EmbeddingModel = {
   id: string;
   label: string;
@@ -2344,9 +2545,9 @@ export type EmbeddingModel = {
   // LOCAL_EMBEDDING_URL. Local models were trained with TASK PREFIXES on the
   // input text (nomic: search_document:/search_query:, e5: passage:/query:) —
   // WITHOUT the right prefix retrieval silently degrades, so they're first-class
-  // catalog data, not optional. recommendedThreshold is surfaced as a HINT next
-  // to the semantic-threshold control (cosine geometry differs by model family);
-  // it never auto-overrides the user's semanticThreshold (never-silently-override).
+  // catalog data, not optional. recommendedThreshold is catalog data for a
+  // hint beside the semantic-threshold control, which no screen shows yet (cosine geometry differs by model family);
+  // nothing applies it to the user's semanticThreshold.
   documentPrefix?: string;
   queryPrefix?: string;
   recommendedThreshold?: number;
@@ -2377,9 +2578,6 @@ export { checkCatalogInvariants } from "./invariants";
 // The effort a composer turn puts on the wire, for the web's Effort select.
 export { composerEffortOnWire } from "./composerEffort";
 
-// Canonical default embedding model. Was openai:text-embedding-3-large; flipped to
-// google:gemini-embedding-2 on 2026-06-17 because the OpenAI key is dead — campaigns
-// without an explicit embeddingModel were defaulting to a model that cannot embed at
-// all (permanent coverage gaps + keyword-only retrieval). Per-campaign/session
-// embeddingModel overrides still take precedence over this.
+// Canonical default embedding model. A campaign's or a session's own
+// embeddingModel takes precedence over it.
 export const DEFAULT_EMBEDDING_MODEL = "google:gemini-embedding-2";

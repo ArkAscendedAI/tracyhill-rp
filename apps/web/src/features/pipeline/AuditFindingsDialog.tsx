@@ -6,7 +6,6 @@ import { AUDIT_RULING_MAX_CHARS, AUDIT_RULINGS_PER_SUBMIT_MAX, type AuditFinding
 
 import { isUneditedBounce, planRulingsSubmit, rulingDraftFor } from "./auditFindingsUtils";
 import { getAuditFindings, submitAuditRulings } from "./pipelineApi";
-import { Icon } from "../../shared/ui/Icon";
 import { Dialog } from "../../shared/ui/Dialog";
 import { AutoTextarea } from "../../shared/ui/AutoTextarea";
 import "../../styles/feature-audit.css";
@@ -62,6 +61,7 @@ export function AuditFindingsDialog({ open, onClose, campaignId, sessionId }: Au
   const firstOverLong = openFindings.find((f) => batchOverLong.has(f.id));
 
   const submitMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (rulings: typeof plan.batch) => submitAuditRulings(campaignId, {
       rulings,
       ...(sessionId ? { sessionId } : {}),

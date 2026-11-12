@@ -1,4 +1,5 @@
 import { pipelineInputsForRun } from "./settledSourceGuard";
+import { KNOWER_MERGE_RULE } from "./knowerRule";
 import { getConfiguredDefaultModelId, openaiFastModeFor, workerEffortFor, workerThinkingModeFor } from "@tracyhill-rp/model-catalog";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { createDatabaseClient, lorebookEntries, migrateDatabase, type DatabaseClient } from "@tracyhill-rp/db";
@@ -29,6 +30,7 @@ import { canonSourceVersion } from "./canonSourceVersion";
 import { sessionTurnNumber, workerTurnNumber } from "./turnOrdinal";
 import { completeRun } from "./runCompletion";
 import { normalizeKeyList, parseStoredKeys } from "../../../api/src/domain/context/lorebookKeys";
+import { SceneWideKeyNotes, SceneWideKeys, matchOptionsOf, type RecordKeyFilter } from "../../../api/src/domain/context/sceneWideKeys";
 import { KeyCapNotes } from "./keyCapNotes";
 import { normalizeKnownBy } from "../../../api/src/domain/context/lorebookKnownBy";
 import { NEVER_DELIVERED_IDLE_MS, deliveryEvidence, idleMs, otherSessionsLabel } from "./deliveryEvidence";
@@ -52,6 +54,7 @@ For each entry or natural group of closely related entries, produce a compressed
 - synopsis: A 1-3 sentence summary capturing WHO, WHAT, WHERE, WHEN and distinctive details. Include unique keywords and character names for retrieval.
 - keys: Union of all trigger keywords from the source entries, plus any additional distinctive terms from the content
 - known_by: Union of known_by from all source entries (null if any source is global)
+- ${KNOWER_MERGE_RULE}
 
 Output ONLY a JSON array of archival operations:
 [
@@ -177,7 +180,7 @@ export class LorebookArchivalWorker {
       // currentTurn = the engine's turn as of the settling message, the
       // scale `lastActivatedTurn` is stamped on. It used to be half the settled
       // transcript's row count, which falls behind the engine's by every
-      // unreceipted row (image rows, stopped replies, edited pairs), and before
+      // unreceipted row (stopped replies, edited pairs), and before
       // that lorebook.countForCampaign(), the entry count. Counting reads no
       // transcript text, so archival captures no rows into its input manifest.
       let currentTurn = sessionTurnNumber(0);
@@ -267,6 +270,7 @@ export class LorebookArchivalWorker {
       }, {
         onStart: () => {},
         onDelta: (delta) => { responseText += delta; },
+        onReset: () => { responseText = ""; },
         onThinkingDelta: () => {},
         onComplete: () => {},
       }), () => { responseText = ""; }, signal), signal);
@@ -287,7 +291,10 @@ export class LorebookArchivalWorker {
       }
       const ops = parsedOps ?? [];
       const keyCaps = new KeyCapNotes();
-      const { archived, skipped, held, createdIds } = this.applyOps(run.userId, run.campaignId, ops, batch, batchVersions, assertSource, keyCaps);
+      // A compressed trigger is a record and its cold rows' keys fire it too: neither is keyed on a word every current
+      // scene contains.
+      const sceneWide = new SceneWideKeyNotes(SceneWideKeys.forCampaign({ messages: this.messages, sessions: this.sessions }, run.userId, run.campaignId, run.sessionId));
+      const { archived, skipped, held, createdIds } = this.applyOps(run.userId, run.campaignId, ops, batch, batchVersions, assertSource, keyCaps, sceneWide);
       // The batch counts as reviewed after a clean parse: stamped rows move
       // to the back of the pool, so the next run sees the candidates behind
       // them. Only the rolling diff's stale sweep stamped this column, so a
@@ -315,7 +322,7 @@ export class LorebookArchivalWorker {
       const doneAt = new Date().toISOString();
       const completed = completeRun(this.runs, run.id, doneAt,
         `Archival: ${archived} compressed, ${skipped} skipped${held.length ? `, ${held.length} held (edited during the run)` : ""} (${batch.length} candidates)`,
-        JSON.stringify({ candidates: archivable.length, batched: batch.length, archived, skipped, held, ...(keyCaps.list().length > 0 ? { keyCaps: keyCaps.list() } : {}), modelId }),
+        JSON.stringify({ candidates: archivable.length, batched: batch.length, archived, skipped, held, ...(keyCaps.list().length > 0 ? { keyCaps: keyCaps.list() } : {}), ...(sceneWide.summary() ? { sceneWideKeys: sceneWide.summary() } : {}), modelId }),
       );
       if (!completed && archived > 0) {
         recordSystemEvent({
@@ -367,7 +374,8 @@ export class LorebookArchivalWorker {
     return parsed.filter((op: any) => op && typeof op.op === "string");
   }
 
-  private applyOps(userId: string, campaignId: string, ops: ArchivalOp[], batch: Array<{ id: string; keys: string }>, batchVersions: Map<string, string>, assertSource?: () => void, keyCaps = new KeyCapNotes()): { archived: number; skipped: number; held: string[]; createdIds: string[] } {
+  /** `sceneWide` drops the scene-wide keys of each trigger and of the cold rows it disables. */
+  private applyOps(userId: string, campaignId: string, ops: ArchivalOp[], batch: Array<{ id: string; name: string; keys: string; matchOptionsJson: string | null }>, batchVersions: Map<string, string>, assertSource?: () => void, keyCaps = new KeyCapNotes(), sceneWide?: SceneWideKeyNotes): { archived: number; skipped: number; held: string[]; createdIds: string[] } {
     const now = new Date().toISOString();
     const batchById = new Map(batch.map((e) => [e.id, e]));
     let archived = 0;
@@ -408,6 +416,18 @@ export class LorebookArchivalWorker {
       // is named in the run's details.
       const name = op.name;
       const triggerKeys = normalizeKeyList(unionKeys(validSources.map((id) => batchById.get(id)!.keys), op.keys ?? []));
+      // The trigger is a record, and the engine also fires it on the keys of its cold rows, so neither keeps a word
+      // every current scene contains (two keys at least each). Measured before the write transaction opens; a cold
+      // row that loses keys is re-keyed and disabled in one write, so it gets one revision.
+      const triggerFilter = sceneWide?.measure.filterRecordKeys(triggerKeys.keys) ?? null;
+      const coldFilters = new Map<string, RecordKeyFilter>();
+      if (sceneWide) {
+        for (const id of validSources) {
+          const source = batchById.get(id)!;
+          const filtered = sceneWide.measure.filterRecordKeys(parseStoredKeys(source.keys), matchOptionsOf(source.matchOptionsJson));
+          if (filtered.dropped.length > 0 || filtered.keptSceneWide.length > 0) coldFilters.set(id, filtered);
+        }
+      }
       const synopsis = op.synopsis;
       // Bounded like an editor's list; empty is null (common knowledge).
       const scope = normalizeKnownBy(op.known_by).knownBy;
@@ -432,7 +452,7 @@ export class LorebookArchivalWorker {
           tag: "archived",
           content: triggerContent,
           comment: `compressed trigger for ${validSources.length} cold entries`,
-          keys: JSON.stringify(triggerKeys.keys),
+          keys: JSON.stringify(triggerFilter ? triggerFilter.keys : triggerKeys.keys),
           keysSecondary: "[]",
           selectiveLogic: "and_any",
           scanDepth: 4,
@@ -457,11 +477,15 @@ export class LorebookArchivalWorker {
         });
 
         // Disable the source entries (move to cold storage) — embeddings are preserved
-        this.lorebook.bulkSetEnabled(userId, validSources, false, campaignId);
+        const rekeyed = validSources.filter((id) => (coldFilters.get(id)?.dropped.length ?? 0) > 0);
+        for (const id of rekeyed) this.lorebook.update(userId, id, { keys: JSON.stringify(coldFilters.get(id)!.keys), isEnabled: 0, updatedAt: now });
+        this.lorebook.bulkSetEnabled(userId, validSources.filter((id) => !rekeyed.includes(id)), false, campaignId);
         return true;
       });
       if (!wrote) continue;
       keyCaps.noteList(name, triggerKeys);
+      if (triggerFilter) sceneWide?.note(name, triggerFilter);
+      for (const [id, filtered] of coldFilters) sceneWide?.note(`${batchById.get(id)!.name} (${id})`, filtered);
       for (const id of validSources) consumed.add(id);
       createdIds.push(triggerId);
       archived++;

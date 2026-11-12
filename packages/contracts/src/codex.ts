@@ -192,12 +192,11 @@ export const codexRuntimeSchema = z.object({
   pendingQuestions: z.array(codexPendingQuestionSchema),
 }).passthrough();
 
-// Long-lived agent sessions accumulate turns without bound. A 3-day run reached ~114 MB
-// of thread JSON taking 32s to serialize, which blew the bridge's 30s timeout — the panel
-// could never open the session at all. getSession therefore returns only the newest window
-// of turns and reports what it withheld. Since 2026-09-23 the sidecar
-// pages that window natively (thread/turns/list) instead of hydrating the whole thread
-// and slicing, so no RPC carries the full history; the totals come from shell pages.
+// Long-lived agent sessions accumulate turns without bound, and a whole thread can grow
+// past what serializes within a request timeout. getSession therefore returns only the
+// newest window of turns and reports what it withheld. The sidecar pages that window
+// natively (thread/turns/list), so no RPC carries the full history; the totals come from
+// shell pages.
 export const codexTurnWindowSchema = z.object({
   limit: z.number().int().nonnegative(),
   descendantLimit: z.number().int().nonnegative(),

@@ -6,7 +6,7 @@ import type { SystemEvent, SystemEventClass } from "@tracyhill-rp/contracts";
 import { Popover } from "../../shared/ui/Popover";
 import { QueryError } from "../../shared/ui/QueryError";
 import { getSystemEvents } from "./systemEventsApi";
-import { ackButtonLabel, ackShownEvents } from "./systemEventsAck";
+import { ackButtonLabel, ackShownEvents, systemEventSourceLabel } from "./systemEventsAck";
 import { Icon } from "../../shared/ui/Icon";
 
 // Global no-silent-failures surface, with two delivery paths (2026-09-27), so
@@ -46,6 +46,7 @@ export function SystemEventsBadge({ compact = false }: { compact?: boolean } = {
   });
 
   const ackMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ tab: eventClass, shown }: { tab: SystemEventClass; shown: SystemEvent[] }) => ackShownEvents(eventClass, shown),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["system-events"] });
@@ -115,7 +116,7 @@ export function SystemEventsBadge({ compact = false }: { compact?: boolean } = {
           {events.map((event) => (
             <div key={event.id} className={`system-event severity-${event.severity}`}>
               <div className="system-event-head">
-                <span className="system-event-source">{event.source.replace(/_/g, " ")}</span>
+                <span className="system-event-source">{systemEventSourceLabel(event.source)}</span>
                 <span className="system-event-time">{formatEventTime(event.createdAt)}</span>
               </div>
               <div className="system-event-message">{event.message}</div>

@@ -13,6 +13,8 @@ import { ProviderConnectionRepository } from "../../../api/src/domain/subscripti
 import type { ProviderRuntimeDefaults } from "../../../api/src/domain/providerKeys/providerKeyService";
 import { withRetry, withDeadline, WORKER_LLM_DEADLINE_MS } from "./retryHelper";
 import { resolveWorkerModel } from "../context/workerModel";
+import { stripOocBlocks } from "../../../api/src/domain/context/stripOoc";
+import { isTransportPlaceholder, stripTransportTails } from "../../../api/src/domain/chat/transportPlaceholder";
 
 // Tail size for the recap window — the most-recent active messages via the
 // transcript windowing read (NOT the full transcript).
@@ -64,16 +66,20 @@ export class RecapWorker {
       const sessionId = run.sessionId;
       if (!sessionId) { this.runs.markFailed(run.id, now, "no session for recap", null); return; }
 
-      // Transcript tail via the windowed read (active variants only).
+      // Transcript tail via the windowed read (active variants only). Out-of-character direction is the player's plan
+      // for the composer, never an event, so it is left out of what the recap reads, as are a reply that is only a
+      // transport placeholder and the stop or interruption marker after a reply's text.
       const tail = this.messages.listWindow(run.userId, sessionId, { limit: RECAP_TAIL_MESSAGES })
-        .filter((m) => m.role !== "cold-start");
+        .filter((m) => m.role !== "cold-start" && !(m.role === "assistant" && isTransportPlaceholder(m.content)))
+        .map((m) => ({ role: m.role, content: stripOocBlocks(m.role === "assistant" ? stripTransportTails(m.content) : m.content).trim() }))
+        .filter((m) => m.content !== "");
       if (tail.length === 0) {
         const doneAt = new Date().toISOString();
         this.runs.markCompleted(run.id, doneAt, "No messages to recap", JSON.stringify({ summary: null }));
         this.runs.updateRun(run.id, { approvedAt: doneAt });
         return;
       }
-      const transcript = tail.map((m) => `[${m.role}]: ${m.content.trim()}`).join("\n\n");
+      const transcript = tail.map((m) => `[${m.role}]: ${m.content}`).join("\n\n");
 
       const details = run.detailsJson ? JSON.parse(run.detailsJson) as { recapModel?: string; workerEffort?: string; openaiFastMode?: boolean } : {};
       const runtime = this.runtime ?? createChatRuntimeForUser(this.providerKeys, this.customEndpoints, this.connections, run.userId, this.runtimeDefaults);
@@ -87,6 +93,7 @@ export class RecapWorker {
 
       let responseText = "";
       let inputTokens = 0, outputTokens = 0;
+      let ended: { outputTruncated: boolean; stopReason: string | null } | null = null;
       this.runs.heartbeat(run.id);
       await withDeadline(WORKER_LLM_DEADLINE_MS, "recap model call", (dl) => withRetry(() => runtime.streamChat({
         modelId,
@@ -103,12 +110,25 @@ export class RecapWorker {
       }, {
         onStart: () => {},
         onDelta: (delta) => { responseText += delta; },
+        onReset: () => { responseText = ""; },
         onThinkingDelta: () => {},
         onComplete: (result) => {
           inputTokens = result.usage.inputTokens ?? 0;
           outputTokens = result.usage.outputTokens ?? 0;
+          ended = { outputTruncated: result.outputTruncated, stopReason: result.stopReason };
         },
       }), () => { responseText = ""; }, signal), signal);
+
+      // A reply the model declined or cut off is no recap, whatever text it holds.
+      const endedAs = ended as { outputTruncated: boolean; stopReason: string | null } | null;
+      if (endedAs?.stopReason === "refusal") {
+        this.runs.markFailed(run.id, new Date().toISOString(), "the model declined to write the recap", null);
+        return;
+      }
+      if (endedAs?.outputTruncated || endedAs?.stopReason === "max_tokens") {
+        this.runs.markFailed(run.id, new Date().toISOString(), "the recap was cut off before it finished", null);
+        return;
+      }
 
       const recap = responseText.trim();
       // No-silent-failures: an empty/filtered response is a failure, not an

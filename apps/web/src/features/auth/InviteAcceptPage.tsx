@@ -24,6 +24,7 @@ export function InviteAcceptPage() {
   const [localError, setLocalError] = useState("");
   const invite = useQuery({ queryKey: ["invite", token], queryFn: () => peekInvite(token), enabled: Boolean(token), retry: false });
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: acceptInvite,
     onSuccess: (response) => {
       setPassword("");

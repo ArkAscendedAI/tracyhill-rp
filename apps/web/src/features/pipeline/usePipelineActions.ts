@@ -4,9 +4,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { cancelPipelineRun } from "./pipelineApi";
 import type { CancelRunTarget } from "./pipelineUtils";
 
-// Cancel is the only run ACTION left: the campaign-review approve/retry/abandon
-// surface sunset with the monolith (campaign-audit redesign) — audits auto-apply
-// behind their adversarial tail and need no per-run decisions.
+// Cancel is the only run action: audits apply their own findings behind an
+// adversarial pass, so a run needs no approve, retry or abandon.
 export function usePipelineActions() {
   const queryClient = useQueryClient();
   // The refusal stays until dismissed or replaced by the next cancel's result: `onMutate` clears it.
@@ -23,6 +22,7 @@ export function usePipelineActions() {
   };
 
   const cancel = useMutation({
+    meta: { inlineError: true },
     mutationFn: (p: { campaignId: string; runId: string }) => cancelPipelineRun(p.campaignId, p.runId),
     onSettled: invalidate,
     onError: surface,

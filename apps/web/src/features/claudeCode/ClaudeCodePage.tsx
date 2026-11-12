@@ -13,7 +13,7 @@ import {
   setClaudeCodeMode,
   setKimiServing,
 } from "./claudeCodeApi";
-import { useCodingBackend } from "./backend";
+import { normalizeStoredModel, useCodingBackend } from "./backend";
 import { ClaudeDraftStore, claudeDraftKey } from "./claudeDrafts";
 import { forgetSessionMode, readSessionMode, writeSessionMode } from "./sessionModes";
 import { adoptRequestedModel, requestedModelFor, type RequestedModelRecord } from "./requestedModel";
@@ -100,6 +100,15 @@ export function ClaudeCodePage({ onExit, drafts: suppliedDrafts }: ClaudeCodePag
   };
 
   useEffect(() => { localStorage.setItem(MODEL_STORAGE_KEY, model); }, [model]);
+  // A stored model the service no longer offers would show as the picker's
+  // first option while the send carried the old id: switch to the default and
+  // say so, once the service's list has loaded.
+  useEffect(() => {
+    const normalized = normalizeStoredModel(model, backend);
+    if (normalized.model === model) return;
+    setModel(normalized.model);
+    if (normalized.notice) setFlash(normalized.notice);
+  }, [model, backend]);
   useEffect(() => { localStorage.setItem(EFFORT_STORAGE_KEY, effort); }, [effort]);
   useEffect(() => { if (effortNotice) setFlash(effortNotice); }, [effortNotice]);
   useEffect(() => { localStorage.setItem(MODE_STORAGE_KEY, mode); }, [mode]);
@@ -363,6 +372,7 @@ export function ClaudeCodePage({ onExit, drafts: suppliedDrafts }: ClaudeCodePag
           drafts={drafts}
           draftKey={claudeDraftKey(activeSessionId, newDraftKey)}
           streaming={state.streaming}
+          streamSessionId={state.sessionMeta?.sessionId ?? null}
           onSent={handleSent}
           onQueued={handleQueued}
           onInterrupt={() => void handleInterrupt()}

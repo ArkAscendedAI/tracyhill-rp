@@ -8,11 +8,11 @@ export interface HealthOptions {
   workerStatus?: (() => WorkerStatus) | null;
 }
 
-// Health stays additive-only: existing consumers (container healthcheck,
-// Android, deploy scripts) key on `ok`. The worker block reports liveness in
+// Health stays additive-only: its consumers (the container healthcheck,
+// clients, deploy scripts) key on `ok`. The worker block reports liveness in
 // the split topology but deliberately does NOT flip `ok` — the API serving
-// requests is still true; a dead worker raises its own error system_event and
-// fails the deploy verification instead.
+// requests is still true; a dead worker raises its own error system_event
+// instead.
 export function createHealthController(options?: HealthOptions): RequestHandler {
   return (_req, res) => {
     const body: Record<string, unknown> = {

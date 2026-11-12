@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { resolveCodexAgentConnection, resolveRunnerConnection } from "@tracyhill-rp/provider-runtime";
+import { resolveCodingAgentConnections, resolveRunnerConnection, type CodingAgentConnection, type CodingPanelKey } from "@tracyhill-rp/provider-runtime";
 
 import { loadOrCreateSessionSecret, sessionSecretPath } from "./sessionSecret";
 
@@ -39,26 +39,15 @@ export type ApiEnv = {
   localEmbeddingUrl: string;
   localEmbeddingKey: string;
   mockProvider: boolean;
-  imageDir: string;
   sendgridApiKey: string;
   emailFrom: string;
   emailFromName: string;
   exposeAuthCodes: boolean;
-  claudeCodeHost: string;
-  claudeCodePort: number;
-  claudeCodeSecret: string;
-  claudeCodeCaPath: string;
-  claudeCodeServername: string;
-  codexAgentHost: string;
-  codexAgentPort: number;
-  codexAgentSecret: string;
-  codexAgentCaPath: string;
-  codexAgentServername: string;
-  kimiCodeHost: string;
-  kimiCodePort: number;
-  kimiCodeSecret: string;
-  kimiCodeCaPath: string;
-  kimiCodeServername: string;
+  /** How each coding panel reaches the coding-agent service (CODING_AGENT_*, or the panel's own settings). */
+  codingAgents: Record<CodingPanelKey, CodingAgentConnection>;
+  /** The newest root turns, and turns per subagent thread, a Codex session view carries. */
+  codexTurnLimit: number;
+  codexDescendantTurnLimit: number;
   allowedIps: string;
   // Comma-separated hostnames that bypass the SSRF private-IP gate on custom endpoint baseUrls.
   // Empty (default) = no exceptions; every custom endpoint must resolve to a public IP.
@@ -111,13 +100,13 @@ export function parseTrustProxy(raw: string | undefined): number | string | fals
   return value;
 }
 
-/** process.env with empty-string entries removed, for readers that use `??`. */
-function envWithoutEmpties(): NodeJS.ProcessEnv {
-  const cleaned: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && value.trim() !== "") cleaned[key] = value;
-  }
-  return cleaned;
+/**
+ * A whole number above zero. Blank, unset, non-numeric, zero and negative values mean the fallback: a blank
+ * `CODEX_TURN_LIMIT=` (the natural edit of the commented .env.example line) once read as 0 and returned every turn.
+ */
+export function envPositiveInt(name: string, fallback: number): number {
+  const value = envNumber(name, fallback);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
 
 export function loadEnv(): ApiEnv {
@@ -151,26 +140,15 @@ export function loadEnv(): ApiEnv {
     localEmbeddingUrl: envString("LOCAL_EMBEDDING_URL", ""),
     localEmbeddingKey: envString("LOCAL_EMBEDDING_KEY", ""),
     mockProvider: process.env.MOCK_PROVIDER === "1",
-    imageDir: envString("IMAGE_DIR", path.resolve(process.cwd(), "data/v2/images")),
     sendgridApiKey: envString("SENDGRID_API_KEY", ""),
     // Raw ("" when unset): a value here wins over Admin: Server settings and shows locked there, so
     // the settings service applies the defaults itself.
     emailFrom: envString("EMAIL_FROM", ""),
     emailFromName: envString("EMAIL_FROM_NAME", ""),
     exposeAuthCodes: process.env.EXPOSE_AUTH_CODES === "1",
-    claudeCodeHost: envString("CLAUDE_CODE_HOST", ""),
-    claudeCodePort: envNumber("CLAUDE_CODE_PORT", 7702),
-    claudeCodeSecret: envString("CLAUDE_CODE_SECRET", ""),
-    claudeCodeCaPath: envString("CLAUDE_CODE_CA_PATH", ""),
-    claudeCodeServername: envString("CLAUDE_CODE_SERVERNAME", "claude-agent"),
-    kimiCodeHost: envString("KIMI_CODE_HOST", ""),
-    kimiCodePort: envNumber("KIMI_CODE_PORT", 7704),
-    kimiCodeSecret: envString("KIMI_CODE_SECRET", ""),
-    kimiCodeCaPath: envString("KIMI_CODE_CA_PATH", ""),
-    kimiCodeServername: envString("KIMI_CODE_SERVERNAME", "kimi-agent"),
-    // provider-runtime reads CODEX_* with `??`; hand it an env with the empty
-    // strings removed so `CODEX_PORT=` cannot become port 0 there either.
-    ...resolveCodexAgentConnection(envWithoutEmpties()),
+    codingAgents: resolveCodingAgentConnections(process.env),
+    codexTurnLimit: envPositiveInt("CODEX_TURN_LIMIT", 40),
+    codexDescendantTurnLimit: envPositiveInt("CODEX_DESCENDANT_TURN_LIMIT", 4),
     allowedIps: envString("ALLOWED_IPS", ""),
     customEndpointAllowHosts: envString("CUSTOM_ENDPOINT_ALLOW_HOSTS", ""),
   };

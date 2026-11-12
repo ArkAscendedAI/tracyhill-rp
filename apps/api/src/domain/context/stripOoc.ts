@@ -2,12 +2,11 @@
  * Strip [OOC: …] blocks from transcript text before a CANON-WRITING worker
  * reads it.
  *
- * Why this exists: a rolling diff once ran
- * on a window whose last message was the player's [OOC: …] beat-sheet for a
- * scene that had not been rendered yet. The diff ingested the PLAN as played
- * reality — eight villager entries with fabricated names, a tribute-regime
- * entry with invented specifics, and an edit to a hand-written
- * character entry citing an appearance that did not exist. The epistemic-
+ * Why this exists: a rolling diff can run
+ * on a window whose last message is the player's [OOC: …] beat-sheet for a
+ * scene that has not been rendered yet, and it then ingests the PLAN as played
+ * reality: entries for the people the plan names, with invented specifics, and
+ * edits to existing entries citing events that never happened. The epistemic-
  * status rule cannot catch this: it guards against in-world unreality
  * (visions, illusions), not out-of-character authorial planning.
  *

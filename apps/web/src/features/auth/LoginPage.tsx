@@ -13,25 +13,29 @@ type LoginPageProps = {
   // the unsent composer text with it).
   embedded?: boolean;
   onMfaRequired?: () => void;
+  /** Two-factor is Required and the account has none yet: the host shows the setup inline (the overlay keeps the shell). */
+  onTwoFactorSetupRequired?: () => void;
   // The server settings: sign-up is open (switched on, and email works), and a forgotten password can be
   // reset by email. A link that cannot finish is replaced by "ask the administrator".
   registrationOpen?: boolean;
   passwordResetAvailable?: boolean;
 };
 
-export function LoginPage({ embedded = false, onMfaRequired, registrationOpen = true, passwordResetAvailable = true }: LoginPageProps = {}) {
+export function LoginPage({ embedded = false, onMfaRequired, onTwoFactorSetupRequired, registrationOpen = true, passwordResetAvailable = true }: LoginPageProps = {}) {
   const queryClient = useQueryClient();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: login,
     onSuccess: async (response) => {
       setPassword("");
-      // Two-factor is Required and this account has none yet: set up an authenticator first. From the
-      // re-login overlay too, since nothing can be signed in before it.
+      // Two-factor is Required and this account has none yet: set up an authenticator first. The re-login overlay
+      // shows the setup inline, so the shell and the unsent text beneath it stay; the sign-in page goes to the setup page.
       if ("twoFactorSetupRequired" in response) {
         savePendingTwoFactorSetup(response.setupToken);
-        window.location.assign("/two-factor-setup");
+        if (onTwoFactorSetupRequired) onTwoFactorSetupRequired();
+        else window.location.assign("/two-factor-setup");
         return;
       }
       if ("mfaRequired" in response) {

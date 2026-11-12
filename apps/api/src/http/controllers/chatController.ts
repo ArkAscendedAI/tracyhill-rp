@@ -5,10 +5,13 @@ import type { ChatStreamEvent } from "@tracyhill-rp/contracts";
 
 import type { ChatService } from "../../domain/chat/chatService";
 import type { MessageContextSnapshotRepository } from "../../domain/chat/messageContextSnapshotRepository";
+import type { ApiJobs } from "../../domain/jobs/apiJobs";
 import type { SessionRepository } from "../../domain/workspace/sessionRepository";
 import { firstHeaderValue } from "../../lib/headerUtil";
+import { requestOutlivesClient } from "../middleware/requestLogger";
 import { HttpError } from "../../lib/httpError";
 import { describeIssues } from "../describeIssues";
+import { idempotencyKeyOf, sendJob } from "../jobResponses";
 
 function writeSse(res: Response, event: string, payload: unknown) {
   res.write(`event: ${event}\n`);
@@ -17,14 +20,17 @@ function writeSse(res: Response, event: string, payload: unknown) {
 
 // Shared SSE scaffolding for every streaming chat route (send / regenerate /
 // continue / edit-regenerate): sets the event-stream headers, disables proxy
-// buffering, runs a 10s browser-facing heartbeat (keeps NPM's 60s read-timeout
-// from firing during a long silent model ingestion), and bridges emit→SSE with
+// buffering, runs a 10s browser-facing heartbeat (keeps a reverse proxy's read
+// timeout from firing during a long silent model ingestion), and bridges emit→SSE with
 // client-disconnect detection. `run` receives the live `emit` + `isClientConnected`.
+// A turn goes on when its client hangs up and still saves its reply, so the
+// request's end line waits for `run` rather than the hang-up.
 async function runChatSseStream(
   res: Response,
   next: (err?: unknown) => void,
   run: (emit: (event: ChatStreamEvent) => void, isClientConnected: () => boolean) => Promise<void>,
 ) {
+  const workEnded = requestOutlivesClient(res);
   try {
     let responseFinished = false;
     let clientConnected = true;
@@ -67,10 +73,13 @@ async function runChatSseStream(
       return;
     }
     next(error);
+  } finally {
+    workEnded();
   }
 }
 
-export function createChatController(chat: ChatService, deps: { contextSnapshots: MessageContextSnapshotRepository; sessions: SessionRepository }) {
+export function createChatController(chat: ChatService, deps: { contextSnapshots: MessageContextSnapshotRepository; sessions: SessionRepository; jobs: ApiJobs }) {
+  const { jobs } = deps;
   const getSessionDetail: RequestHandler = (req, res, next) => {
     // Transcript windowing: ?before=<sortOrder> pages older windows,
     // ?after=<sortOrder> pages forward (scene jump), ?limit= caps the window
@@ -201,7 +210,12 @@ export function createChatController(chat: ChatService, deps: { contextSnapshots
     }
     const requestId = firstHeaderValue(req.headers["x-request-id"]) ?? crypto.randomUUID();
     await runChatSseStream(res, next, (emit, isClientConnected) =>
-      chat.editAndRegenerate(req.session.userId!, String(req.params.sessionId), String(req.params.messageId), parsed.data.content, requestId, emit, { isClientConnected, modelId: parsed.data.modelId, rollOverride: parsed.data.rollOverride }),
+      chat.editAndRegenerate(req.session.userId!, String(req.params.sessionId), String(req.params.messageId), parsed.data.content, requestId, emit, {
+        isClientConnected,
+        modelId: parsed.data.modelId,
+        rollOverride: parsed.data.rollOverride,
+        guard: { expectNextMessageId: parsed.data.expectNextMessageId, expectLastMessageId: parsed.data.expectLastMessageId, confirmDeleteCount: parsed.data.confirmDeleteCount },
+      }),
     );
   };
 
@@ -218,20 +232,28 @@ export function createChatController(chat: ChatService, deps: { contextSnapshots
     }
   };
 
-  const resolveSceneValidation: RequestHandler = async (req, res, next) => {
+  // The scene's resolution runs as a job (202): the person's own list is read by the presence normalizer, a model
+  // call; the composer's or the validator's list is written at once, so its job has ended by the answer.
+  const resolveSceneValidationJob: RequestHandler = async (req, res, next) => {
     const parsed = resolveSceneValidationRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: `invalid scene resolution request: ${describeIssues(parsed.error)}` });
       return;
     }
     try {
-      const result = await chat.resolveSceneValidation(
-        req.session.userId!,
-        String(req.params.sessionId),
-        String(req.params.messageId),
-        { choice: parsed.data.choice, userPresent: parsed.data.userPresent, userPresentUnaware: parsed.data.userPresentUnaware },
-      );
-      res.json(result);
+      const userId = req.session.userId!;
+      const target = { sessionId: String(req.params.sessionId), messageId: String(req.params.messageId) };
+      const key = idempotencyKeyOf(req);
+      const earlier = jobs.existing(userId, "scene-resolve", key, target);
+      if (earlier) { await sendJob(res, jobs, userId, earlier); return; }
+      const work = chat.prepareSceneResolution(userId, target.sessionId, target.messageId, {
+        choice: parsed.data.choice, userPresent: parsed.data.userPresent, userPresentUnaware: parsed.data.userPresentUnaware,
+      });
+      const job = jobs.start({
+        userId, kind: "scene-resolve", target, idempotencyKey: key, stage: parsed.data.choice === "user" ? "Reading the list" : null,
+        run: ({ signal }) => work(signal),
+      });
+      await sendJob(res, jobs, userId, job);
     } catch (error) {
       next(error);
     }
@@ -285,5 +307,5 @@ export function createChatController(chat: ChatService, deps: { contextSnapshots
     }
   };
 
-  return { getSessionDetail, getSceneOutline, exportSession, updateMessage, deleteMessage, truncateMessages, streamSessionResponse, stopSessionResponse, resolveSceneValidation, editSceneMetadata, regenerateMessage, continueMessage, editAndRegenerate, switchVariant, getMessageContextSnapshot };
+  return { getSessionDetail, getSceneOutline, exportSession, updateMessage, deleteMessage, truncateMessages, streamSessionResponse, stopSessionResponse, resolveSceneValidationJob, editSceneMetadata, regenerateMessage, continueMessage, editAndRegenerate, switchVariant, getMessageContextSnapshot };
 }

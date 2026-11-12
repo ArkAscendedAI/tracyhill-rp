@@ -13,6 +13,8 @@ export const lorebookEntries = sqliteTable("lorebook_entries", {
   keysSecondary: text("keys_secondary").notNull().default("[]"),
   selectiveLogic: text("selective_logic").notNull().default("and_any"),
   scanDepth: integer("scan_depth").notNull().default(4),
+  // 0095: the entry scans its own scan_depth (1) or follows the session's Scan depth dial (0).
+  scanDepthOverride: integer("scan_depth_override").notNull().default(0),
   position: text("position").notNull().default("before_main"),
   insertionOrder: integer("insertion_order").notNull().default(100),
   probability: integer("probability").notNull().default(100),

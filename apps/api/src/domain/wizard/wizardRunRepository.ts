@@ -22,6 +22,7 @@ export type LorebookCorpusEntry = {
   position?: string;
   insertionOrder?: number;
   scanDepth?: number;
+  scanDepthOverride?: boolean;
   startingAttire?: string;
   // Living World — optional compact drive seed for a character entry.
   // Mirrors lorebookCorpusEntrySchema.startingDrives in @tracyhill-rp/contracts.
@@ -43,6 +44,9 @@ export type LorebookCorpusEntry = {
   // An imported entry's trigger settings and provenance (SillyTavern import); mirrors lorebookCorpusEntrySchema.
   activation?: LorebookCorpusActivation;
   origin?: LorebookCorpusOrigin;
+  // Who knows the entry, by full name (the player character's narrator baseline); absent or null: anyone may know it.
+  // Mirrors lorebookCorpusEntrySchema.knownBy.
+  knownBy?: string[] | null;
 };
 
 /**
@@ -60,6 +64,7 @@ export type ImportSourceEntry = {
   position: string;
   insertionOrder: number;
   scanDepth: number;
+  scanDepthOverride?: boolean;
   activation: LorebookCorpusActivation;
   // The SillyTavern group, a hint for sorting.
   group: string | null;
@@ -76,10 +81,31 @@ export type StoredWizardImportSource = {
   notices: string[];
 };
 
+/** One entry of a generated corpus's plan: the corpus is planned first and its entries written in batches from it. */
+export type WizardCorpusPlanEntry = {
+  name: string;
+  tag: string;
+  isConstant: boolean;
+  // A characters entry the conversation establishes as an antagonist: it is written with a scheme.
+  antagonist: boolean;
+  // One sentence on what the entry covers.
+  about: string;
+  // The player character's own entry: it gets no Now entry (the player writes the character's present).
+  playerCharacter?: boolean;
+};
+
+/** A generated corpus in progress: the plan and the entries written so far. A retry of a failed run starts from it. */
+export type WizardCorpusWork = {
+  plan: WizardCorpusPlanEntry[];
+  written: LorebookCorpusEntry[];
+};
+
 export type StoredWizardRunDetails = {
   steps: {
     systemPrompt: StoredWizardRunStep;
     lorebookCorpus: StoredWizardRunStep;
+    // Set by the worker on a wizard run; a lorebook import writes no opening scene.
+    openingScene?: StoredWizardRunStep;
   };
   review: {
     campaignName: string;
@@ -87,6 +113,10 @@ export type StoredWizardRunDetails = {
     wizardTranscript: string;
     wizardSessionId: string | null;
     playerCharacterName: string;
+    // The system prompt step's perspective switching decision (absent on imports and older runs: off).
+    perspectiveSwitching?: boolean;
+    // The brief is the wizard session's campaign document (absent: the interview's last reply, or a pasted brief).
+    briefFromDocument?: boolean;
     systemPromptDraft: string | null;
     lorebookCorpusDraft: LorebookCorpusEntry[] | null;
     autoCorrections: WizardAutoCorrection[];
@@ -95,9 +125,15 @@ export type StoredWizardRunDetails = {
     approvedSessionId: string | null;
     retriedFromRunId: string | null;
     importSummary: WizardRunReview["importSummary"];
+    openingScene: string | null;
   };
   // Present on a lorebook import run. Never sent to the client: the review carries importSummary instead.
   source?: StoredWizardImportSource | null;
+  // A generated corpus while it is being written, and on a run that failed partway. Never sent to the client.
+  corpusWork?: WizardCorpusWork | null;
+  // The reasoning effort every generation call of the run takes: the wizard session's when Generate was pressed.
+  // Absent (an import, a run from before it was recorded): the wizard's default.
+  effort?: string | null;
 };
 
 export function synthesizeWizardTranscript(campaignName: string, brief: string, wizardTranscript?: string | null) {
@@ -135,9 +171,18 @@ export function createDefaultWizardRunDetails(campaignName = "New Campaign", bri
       approvedSessionId: null,
       retriedFromRunId: null,
       importSummary: null,
+      openingScene: null,
     },
     source: null,
   };
+}
+
+/** A stored corpus in progress, when its shape holds; anything else reads as none, so a retry plans afresh. */
+function readCorpusWork(value: unknown): WizardCorpusWork | null {
+  if (!value || typeof value !== "object") return null;
+  const work = value as { plan?: unknown; written?: unknown };
+  if (!Array.isArray(work.plan) || !Array.isArray(work.written)) return null;
+  return { plan: work.plan as WizardCorpusPlanEntry[], written: work.written as LorebookCorpusEntry[] };
 }
 
 export function parseWizardRunDetails(raw: string | null | undefined) {
@@ -153,12 +198,15 @@ export function parseWizardRunDetails(raw: string | null | undefined) {
       steps: {
         systemPrompt: { ...fallback.steps.systemPrompt, ...(parsed.steps?.systemPrompt ?? {}) },
         lorebookCorpus: { ...fallback.steps.lorebookCorpus, ...(parsed.steps?.lorebookCorpus ?? {}) },
+        ...(parsed.steps?.openingScene ? { openingScene: { ...parsed.steps.openingScene } } : {}),
       },
       review: {
         ...fallback.review,
         ...(parsed.review ?? {}),
       },
       source: parsed.source ?? null,
+      corpusWork: readCorpusWork(parsed.corpusWork),
+      effort: typeof parsed.effort === "string" && parsed.effort.trim() ? parsed.effort.trim() : null,
     } satisfies StoredWizardRunDetails;
   } catch {
     return createDefaultWizardRunDetails();

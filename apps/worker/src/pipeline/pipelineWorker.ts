@@ -36,7 +36,7 @@ type CounterKind = "rolling_diff" | "repetition_detection" | "sysprompt_audit";
  *
  * - completed → yes (the run consumed the accumulated content).
  * - canceled → no: a user cancel is not a verdict on the content; the next
- *   turn may re-enqueue (the pre-2026-09-02 behavior for every non-success).
+ *   turn may re-enqueue.
  * - failed, transient class (rate limit / overload / network / hung deadline /
  *   quota — `isResumableError`) → no: the content is still un-ingested and the
  *   condition clears on its own, so the next turn's re-enqueue is the retry.
@@ -50,6 +50,8 @@ type CounterKind = "rolling_diff" | "repetition_detection" | "sysprompt_audit";
 export function shouldSettleCounter(status: string | undefined, error: string | null | undefined): boolean {
   if (status === "completed") return true;
   if (status !== "failed") return false;
+  // A rejected sysprompt rewrite is deterministic whatever words its reason quotes from the prompt or the reviewer.
+  if ((error ?? "").startsWith("sysprompt audit rejected")) return true;
   return !isResumableError(new Error(error ?? ""));
 }
 
@@ -69,7 +71,7 @@ export class PipelineWorker {
   private readonly campaignAuditWorker;
   private readonly activeRuns = new Map<string, AbortController>();
   private drainCount = 0;
-  // One drainer per campaign lane, keyed "fast:<campaignId>" / "slow:<campaignId>" (per-campaign lanes, 2026-10-02).
+  // One drainer per campaign lane, keyed "fast:<campaignId>" / "slow:<campaignId>".
   private readonly drainingLanes = new Set<string>();
   private stopped = false;
 
@@ -129,8 +131,8 @@ export class PipelineWorker {
   }
 
   kick() {
-    // Every campaign has its own two lanes (2026-10-02; until then one fast and one slow lane served every campaign,
-    // so one campaign's rolling diffs starved another's tracker, drive and tick runs for hours). The slow lane runs
+    // Every campaign has its own two lanes (one fast and one slow lane serving every campaign let one campaign's
+    // rolling diffs starve another's tracker, drive and tick runs for hours). The slow lane runs
     // only campaign_audit (hours at max effort); the fast lane keeps the campaign's freshness backbone (tracker/rolling
     // diff/ticks) flowing beside it. Per-lane guards: a 3-hour audit must never leave kicks dropped for its campaign's
     // fast lane.
@@ -237,9 +239,7 @@ export class PipelineWorker {
     const startedAt = new Date().toISOString();
     if (!this.runs.markRunning(next.id, startedAt)) return true;
 
-    // A single abort-aware envelope for ALL auto kinds. Previously only
-    // campaign_review registered an AbortController + cancellation watcher, so
-    // cancel was a no-op for the six auto kinds. Every kind now creates the
+    // A single abort-aware envelope for ALL auto kinds: every kind creates the
     // controller + watcher BEFORE dispatch and threads the signal in.
     const autoKinds = new Set(["rolling_diff", "repetition_detection", "sysprompt_audit", "lorebook_consolidation", "lorebook_archival", "thread_tracker", "drive_update", "world_tick", "recap", "campaign_audit", "audit_ruling"]);
     if (autoKinds.has(next.kind)) {
@@ -273,7 +273,7 @@ export class PipelineWorker {
             details: { runId: next.id, kind: next.kind, marked },
           });
         }
-        // F (counters): settle the char counter on completion AND on a
+        // Counters: settle the char counter on completion AND on a
         // deterministic failure; keep it only for a cancel or a transient
         // failure (see shouldSettleCounter). The counter is
         // decremented by the threshold, never zeroed, so content that arrived
@@ -309,10 +309,8 @@ export class PipelineWorker {
       return true;
     }
 
-    // Every live kind dispatches through the autoKinds branch above. The
-    // campaign_review monolith (the old fall-through here) was sunset in the
-    // campaign-audit redesign — a queued run
-    // of a retired/unknown kind fails loudly instead of hanging the queue.
+    // Every live kind dispatches through the autoKinds branch above. A queued
+    // run of a retired or unknown kind fails loudly instead of hanging the queue.
     this.runs.markFailed(next.id, startedAt, `unknown pipeline kind "${next.kind}"`, null);
     return true;
   }
@@ -364,8 +362,6 @@ export class PipelineWorker {
     }, 250);
     return () => clearInterval(interval);
   }
-
-
 }
 
 function laneKey(lane: "fast" | "slow", campaignId: string) {

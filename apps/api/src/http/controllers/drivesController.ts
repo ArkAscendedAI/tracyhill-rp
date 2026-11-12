@@ -71,7 +71,7 @@ export function createDrivesController(
       const characterName = String(req.params.characterName);
       requireCampaign(userId, campaignId);
       const parsed = updateDriveRequestSchema.safeParse(req.body);
-      // Name the failing field: the phone shows this message as sent.
+      // Name the failing field: a client may show this message as sent.
       if (!parsed.success) { res.status(400).json({ error: `invalid drive sheet: ${describeIssues(parsed.error)}` }); return; }
       const existing = findUnsealed(campaignId, characterName);
       // PATCH creates when no sheet exists, so it can't 404 on "missing" — but

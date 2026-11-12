@@ -5,6 +5,8 @@ import {
   PANEL_UPLOAD_MAX_BYTES,
   base64DecodedBytes,
   claudeCodeAnswerRequestSchema,
+  claudeCodeAttachmentExpiredResponseSchema,
+  claudeCodeMemoryConflictResponseSchema,
   claudeCodeForkRequestSchema,
   claudeCodeMemoryWriteRequestSchema,
   claudeCodeModeRequestSchema,
@@ -18,19 +20,26 @@ import {
 } from "@tracyhill-rp/contracts";
 
 import type { AuditService } from "../../domain/audit/auditService";
-import type { ClaudeCodeBridge } from "../../domain/claudeCode/claudeCodeBridgeService";
+import type { ClaudeCodeBridge, ClaudeCodePanel } from "../../domain/claudeCode/claudeCodeBridgeService";
 import { writeSseErrorFrame } from "../../domain/claudeCode/claudeCodeBridgeService";
+import { upstreamBodyOf, upstreamStatusOf } from "../../domain/codingAgent/codingAgentClient";
 import { getAuditContext } from "../auditContext";
 import type { UserRepository } from "../../domain/users/userRepository";
 import { createRequireAuth } from "../middleware/requireAuth";
 
-export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: AuditService, requireAdmin: RequestHandler, users: UserRepository, options?: { serving?: boolean }) {
+// The routes of the Claude Code panel and of the Kimi panel, its profile on the same engine. Each panel is audited and
+// labelled as itself.
+export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: AuditService, requireAdmin: RequestHandler, users: UserRepository, options?: { panel?: ClaudeCodePanel }) {
   const router = Router();
   router.use(createRequireAuth(users), requireAdmin);
+  const panel = options?.panel ?? "claude-code";
+  const label = panel === "kimi" ? "Kimi" : "Claude Code";
+  const action = (name: string) => `${panel === "kimi" ? "kimi_code" : "claude_code"}.${name}`;
+  const target = (kind: "session" | "upload" | "memory") => `${panel === "kimi" ? "kimi-code" : "claude-code"}-${kind}`;
 
-  // Serving control is mounted for the Kimi panel only (its agent swaps wire
+  // Serving control is mounted for the Kimi panel only (its engine swaps wire
   // identity between the Moonshot API and the Kimi For Coding subscription).
-  if (options?.serving) {
+  if (panel === "kimi") {
     router.get("/serving", async (_req, res) => {
       try {
         res.json(await claudeCode.servingInfo());
@@ -53,8 +62,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
         const { mode } = kimiServingSetRequestSchema.parse(req.body);
         const response = await claudeCode.setServing(req.params.sessionId, mode);
         audit.record({
-          ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-          action: "claude_code.serving_set",
+          ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+          action: action("serving_set"),
           metadata: { sessionId: req.params.sessionId, mode },
         });
         res.json(response);
@@ -76,8 +85,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       }
       const response = await claudeCode.upload(payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-upload", targetId: response.path }),
-        action: "claude_code.uploaded",
+        ...getAuditContext(req, res, { targetType: target("upload"), targetId: response.path }),
+        action: action("uploaded"),
         metadata: { name: response.name, path: response.path },
       });
       res.json(response);
@@ -91,8 +100,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeSendRequestSchema.parse(req.body);
       const response = await claudeCode.send(payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: payload.sessionId ?? "new-session" }),
-        action: "claude_code.sent",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: payload.sessionId ?? "new-session" }),
+        action: action("sent"),
         metadata: {
           sessionId: payload.sessionId ?? null,
           promptLength: payload.prompt?.length ?? 0,
@@ -102,7 +111,10 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       });
       res.json(response);
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Claude Code bridge unavailable" });
+      // An attachment whose upload is gone: the body names the attachments, so the client can drop them and keep the draft.
+      const expired = upstreamStatusOf(error) === 400 ? claudeCodeAttachmentExpiredResponseSchema.safeParse(upstreamBodyOf(error)) : null;
+      if (expired?.success) { res.status(400).json(expired.data); return; }
+      res.status(400).json({ error: error instanceof Error ? error.message : `${label} bridge unavailable` });
     }
   });
 
@@ -110,7 +122,7 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       res.json(await claudeCode.listSessions());
     } catch (error) {
-      res.status(503).json({ error: error instanceof Error ? error.message : "Claude Code bridge unavailable" });
+      res.status(503).json({ error: error instanceof Error ? error.message : `${label} bridge unavailable` });
     }
   });
 
@@ -118,7 +130,7 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       res.json(await claudeCode.getMessages(req.params.sessionId));
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Unable to load Claude Code session messages" });
+      res.status(400).json({ error: error instanceof Error ? error.message : `Unable to load ${label} session messages` });
     }
   });
 
@@ -127,7 +139,7 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const after = Number.parseInt(String(req.query.after ?? "-1"), 10);
       await claudeCode.stream(req.params.sessionId, Number.isNaN(after) ? -1 : after, res);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Claude Code bridge unavailable";
+      const message = error instanceof Error ? error.message : `${label} bridge unavailable`;
       if (!res.headersSent) res.status(502).json({ error: message });
       // Headers already out: the relay normally settles every failure itself,
       // but never let an unexpected throw end an SSE stream silently — the
@@ -140,7 +152,7 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       res.json(await claudeCode.getStatus(req.params.sessionId));
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Unable to load Claude Code status" });
+      res.status(400).json({ error: error instanceof Error ? error.message : `Unable to load ${label} status` });
     }
   });
 
@@ -148,13 +160,13 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       const response = await claudeCode.interrupt(req.params.sessionId);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.interrupted",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("interrupted"),
         metadata: { sessionId: req.params.sessionId },
       });
       res.json(response);
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Unable to interrupt Claude Code session" });
+      res.status(400).json({ error: error instanceof Error ? error.message : `Unable to interrupt ${label} session` });
     }
   });
 
@@ -162,13 +174,13 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       const response = await claudeCode.deleteSession(req.params.sessionId);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.deleted",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("deleted"),
         metadata: { sessionId: req.params.sessionId },
       });
       res.json(response);
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "Unable to delete Claude Code session" });
+      res.status(400).json({ error: error instanceof Error ? error.message : `Unable to delete ${label} session` });
     }
   });
 
@@ -177,8 +189,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodePatchRequestSchema.parse(req.body);
       const response = await claudeCode.patchSession(req.params.sessionId, payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.patched",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("patched"),
         metadata: { sessionId: req.params.sessionId, ...payload },
       });
       res.json(response);
@@ -210,8 +222,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeAnswerRequestSchema.parse(req.body);
       const response = await claudeCode.answer(req.params.sessionId, payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.answered",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("answered"),
         metadata: { sessionId: req.params.sessionId, questionId: payload.questionId },
       });
       res.json(response);
@@ -250,12 +262,15 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeMemoryWriteRequestSchema.parse(req.body);
       const response = await claudeCode.memoryWrite(payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-memory", targetId: payload.path }),
-        action: "claude_code.memory_wrote",
+        ...getAuditContext(req, res, { targetType: target("memory"), targetId: payload.path }),
+        action: action("memory_wrote"),
         metadata: { path: payload.path, size: payload.content.length },
       });
       res.json(response);
     } catch (error) {
+      // The file changed since the client read it: the body carries its current hash and text.
+      const conflict = upstreamStatusOf(error) === 409 ? claudeCodeMemoryConflictResponseSchema.safeParse(upstreamBodyOf(error)) : null;
+      if (conflict?.success) { res.status(409).json(conflict.data); return; }
       res.status(400).json({ error: error instanceof Error ? error.message : "Memory write failed" });
     }
   });
@@ -265,8 +280,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeRewindRequestSchema.parse(req.body);
       const response = await claudeCode.rewind(req.params.sessionId, payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.rewound",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("rewound"),
         metadata: { sessionId: req.params.sessionId, userMessageId: payload.userMessageId, dryRun: !!payload.dryRun },
       });
       res.json(response);
@@ -282,8 +297,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeModeRequestSchema.parse(req.body);
       const response = await claudeCode.setMode(req.params.sessionId, payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.mode_set",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("mode_set"),
         metadata: { sessionId: req.params.sessionId, ...payload },
       });
       res.json(response);
@@ -296,8 +311,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       const response = await claudeCode.approvePlan(req.params.sessionId);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.plan_approved",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("plan_approved"),
         metadata: { sessionId: req.params.sessionId },
       });
       res.json(response);
@@ -311,8 +326,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeRejectPlanRequestSchema.parse(req.body ?? {});
       const response = await claudeCode.rejectPlan(req.params.sessionId, payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.plan_rejected",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("plan_rejected"),
         metadata: { sessionId: req.params.sessionId },
       });
       res.json(response);
@@ -333,8 +348,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
     try {
       const response = await claudeCode.compact(req.params.sessionId);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.compacted",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("compacted"),
         metadata: { sessionId: req.params.sessionId },
       });
       res.json(response);
@@ -348,8 +363,8 @@ export function createClaudeCodeRoutes(claudeCode: ClaudeCodeBridge, audit: Audi
       const payload = claudeCodeForkRequestSchema.parse(req.body ?? {});
       const response = await claudeCode.fork(req.params.sessionId, payload);
       audit.record({
-        ...getAuditContext(req, res, { targetType: "claude-code-session", targetId: req.params.sessionId }),
-        action: "claude_code.forked",
+        ...getAuditContext(req, res, { targetType: target("session"), targetId: req.params.sessionId }),
+        action: action("forked"),
         metadata: { sessionId: req.params.sessionId, forkId: response.sessionId },
       });
       res.json(response);

@@ -4,7 +4,9 @@ import type { UserRepository } from "../../domain/users/userRepository";
 import { createModelCatalogController } from "../controllers/modelCatalogController";
 import { createRequireAuth } from "../middleware/requireAuth";
 
-export function createModelCatalogRoutes(users: UserRepository) {
+export function createModelCatalogRoutes(
+  users: UserRepository,
+) {
   const router = Router();
   const controller = createModelCatalogController();
   router.use(createRequireAuth(users));

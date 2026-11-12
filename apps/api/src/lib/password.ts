@@ -31,7 +31,13 @@ export function validateUsername(username: string) {
   return null;
 }
 
+export const EMAIL_MAX_LENGTH = 254;
+
+// The length is tested first and the pattern has no overlapping repeats, so the time taken grows with the length of
+// the input and a long hostile value costs nothing.
 export function validateEmail(email: string) {
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return "Valid email address required";
+  if (email.length > EMAIL_MAX_LENGTH || !/^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/.test(email)) {
+    return "Valid email address required";
+  }
   return null;
 }

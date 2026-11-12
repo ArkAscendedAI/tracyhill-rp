@@ -27,6 +27,7 @@ export function MfaChallengePage({ embedded = false, onCancel }: MfaChallengePag
   const [devCode, setDevCode] = useState(pending?.devVerificationCode ?? "");
   const [trustDevice, setTrustDevice] = useState(false);
   const resendMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: resendMfaCode,
     onSuccess: (response) => {
       if (!pending) return;
@@ -43,6 +44,7 @@ export function MfaChallengePage({ embedded = false, onCancel }: MfaChallengePag
     },
   });
   const verifyMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: verifyMfaCode,
     onSuccess: (response) => {
       clearPendingMfa();

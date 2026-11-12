@@ -184,11 +184,10 @@ export class CharacterAttireRepository {
   /**
    * Withdraw the attire writes of the given replies. The validator writes a
    * row the moment a reply completes;
-   * when that reply is later deleted, edited, truncated or hidden behind a
-   * regenerated sibling, the row used to stay and <character_attire> injected
-   * it at the recency end of every later turn — a hallucinated "the sword seals
-   * are gone" and an alarm the user had edited out both defeated explicit OOC
-   * corrections that way.
+   * were the row to stay when that reply is later deleted, edited, truncated or
+   * hidden behind a regenerated sibling, <character_attire> would inject
+   * it at the recency end of every later turn, where it outweighs an explicit
+   * OOC correction.
    *
    * Each affected row goes back to the value recorded before the withdrawn
    * write: the write's own history row holds it exactly (previous_attire; null
@@ -221,8 +220,8 @@ export class CharacterAttireRepository {
 
   /**
    * What withdrawing the given replies would do to each affected row — the
-   * first hop only (a chain continues from the restored provenance). Pure: the
-   * maintenance tool previews with it on a read-only connection.
+   * first hop only (a chain continues from the restored provenance). Pure, so
+   * a preview can run on a read-only connection.
    */
   planRollback(campaignId: string, messageIds: readonly string[], characterNames?: readonly string[]): AttireRollbackChange[] {
     return this.affectedRows(campaignId, messageIds, characterNames).map((row) => this.planUndo(row));

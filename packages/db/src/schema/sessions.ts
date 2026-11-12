@@ -16,10 +16,9 @@ export const sessions = sqliteTable("sessions", {
   thinkingBudget: integer("thinking_budget"),
   effort: text("effort"),
   cacheTtl: text("cache_ttl").notNull().default("off"),
-  // Written only by the retired V1 importer (standalone imported sessions); read
-  // by the `campaign?.systemPrompt ?? session.systemPrompt` fallback in
-  // chatService. 15 live standalone sessions still carry one (measured
-  // 2026-09-02) — kept for as long as they do; not a dead column.
+  // Written by no current code (an importer of an older version filled it for
+  // standalone sessions); read by the `campaign?.systemPrompt ?? session.systemPrompt`
+  // fallback in chatService. Kept for as long as such sessions exist; not a dead column.
   systemPrompt: text("system_prompt").notNull().default(""),
   sceneLocation: text("scene_location"),
   scenePresent: text("scene_present").default("[]"),

@@ -12,6 +12,9 @@ export const matchOptionsSchema = z.object({
 }).nullable();
 export type MatchOptions = z.infer<typeof matchOptionsSchema>;
 
+/** The scan depth a new entry stores, and the session dial's default. */
+export const LOREBOOK_DEFAULT_SCAN_DEPTH = 4;
+
 export const lorebookEntrySchema = z.object({
   id: z.string(),
   userId: z.string(),
@@ -24,6 +27,9 @@ export const lorebookEntrySchema = z.object({
   keysSecondary: z.array(z.string()),
   selectiveLogic: selectiveLogicSchema,
   scanDepth: z.number().int().min(0),
+  // Whether the keyword scan uses the entry's own `scanDepth` or the session's Scan depth dial. Every entry stores
+  // a depth; only one with the override scans by it. Absent on an older row or fixture: the entry follows the session.
+  scanDepthOverride: z.boolean().default(false),
   // position is persisted, imported and exported for the SillyTavern round trip,
   // but context assembly does not consult it. The web editor hides the field since
   // 2026-09-29 and Android 1.1.8 hides it too; a save carries the
@@ -59,10 +65,10 @@ export const LOREBOOK_MAX_KEYS = 100;
 
 /** The thread tracker's constant index entry is identified by this exact name,
  *  the `threads` tag and is_constant. The tracker
- *  writes it; the drive worker, the world tick and the curation tools read it
+ *  writes it; the drive worker and the world tick read it
  *  through `LorebookRepository.findThreadIndex`; the web Threads chip and
  *  Android match the same name. One definition here so the API, the workers
- *  and the web cannot drift (the name was hard-coded in five places). */
+ *  and the web cannot drift. */
 export const THREAD_INDEX_ENTRY_NAME = "Campaign Thread Tracker";
 /** The tracker-owned tag: the index and every per-thread entry of its ledger. */
 export const THREADS_TAG = "threads";
@@ -77,8 +83,7 @@ export const LOREBOOK_TAG_MAX_CHARS = 100;
 /** Longest single key the create/update contract accepts (after trimming). */
 export const LOREBOOK_KEY_MAX_CHARS = 500;
 /** `knownBy` bounds: names are trimmed and non-empty, at most
- *  this long, and a list holds at most this many (production maximum on
- *  2026-09-29: 20 names, 106 characters). */
+ *  this long, and a list holds at most this many. */
 export const LOREBOOK_KNOWN_BY_MAX_NAMES = 100;
 export const LOREBOOK_KNOWN_BY_NAME_MAX_CHARS = 200;
 /** Longest comment an editor may write: on create, and as a CHANGED comment on
@@ -86,8 +91,8 @@ export const LOREBOOK_KNOWN_BY_NAME_MAX_CHARS = 200;
 export const LOREBOOK_COMMENT_MAX_CHARS = 10_000;
 /** The update contract's sanity bound on `comment`. Both
  *  clients send the whole entry back on save, comment included, and the thread
- *  tracker keeps its ledger as JSON in the Thread Index's comment (181,927
- *  characters on the largest campaign, 2026-09-28), so the 10,000 bound made
+ *  tracker keeps its ledger as JSON in the Thread Index's comment, which grows
+ *  far past 10,000 characters on a long campaign, so that bound would make
  *  every save of the index fail validation. A save may carry a longer stored
  *  comment back unchanged; changing it past LOREBOOK_COMMENT_MAX_CHARS is refused
  *  by the service with a 400 that says so. */
@@ -118,7 +123,10 @@ export const createLorebookEntryRequestSchema = z.object({
   keys: z.array(z.string().trim().min(1).max(LOREBOOK_KEY_MAX_CHARS)).max(LOREBOOK_MAX_KEYS).default([]),
   keysSecondary: z.array(z.string().trim().min(1).max(LOREBOOK_KEY_MAX_CHARS)).max(LOREBOOK_MAX_KEYS).default([]),
   selectiveLogic: selectiveLogicSchema.default("and_any"),
-  scanDepth: z.number().int().min(0).max(100).default(4),
+  scanDepth: z.number().int().min(0).max(100).default(LOREBOOK_DEFAULT_SCAN_DEPTH),
+  // Absent (a client without the switch): the entry gets its own depth when `scanDepth` is not the default on
+  // create, and when a changed `scanDepth` is sent on update.
+  scanDepthOverride: z.boolean().optional(),
   position: lorebookPositionSchema.default("before_main"),
   insertionOrder: z.number().int().min(0).max(10000).default(100),
   probability: z.number().int().min(0).max(100).default(100),
@@ -135,10 +143,24 @@ export const createLorebookEntryRequestSchema = z.object({
 });
 export type CreateLorebookEntryRequest = z.infer<typeof createLorebookEntryRequestSchema>;
 
+// `expectedUpdatedAt`: the entry's `updatedAt` as the client loaded it. When it is sent and the stored entry has changed
+// since (a background writer, another editor), the save is refused with 409 and the body of
+// `lorebookEntryConflictSchema`, which carries the current entry; without it the save writes as before.
 export const updateLorebookEntryRequestSchema = createLorebookEntryRequestSchema.partial().extend({
   comment: z.string().trim().max(LOREBOOK_COMMENT_SANITY_MAX_CHARS).nullable().optional(),
+  expectedUpdatedAt: z.string().min(1).max(40).optional(),
 });
 export type UpdateLorebookEntryRequest = z.infer<typeof updateLorebookEntryRequestSchema>;
+
+/** The code of a 409 that refused a save because the entry changed after the client loaded it. */
+export const LOREBOOK_ENTRY_CHANGED_CODE = "entry_changed";
+/** The 409 body of a save refused because the entry changed since the client loaded it: the entry as it is now. */
+export const lorebookEntryConflictSchema = z.object({
+  error: z.string(),
+  code: z.literal(LOREBOOK_ENTRY_CHANGED_CODE),
+  entry: lorebookEntrySchema,
+});
+export type LorebookEntryConflict = z.infer<typeof lorebookEntryConflictSchema>;
 
 export const lorebookBulkActionSchema = z.object({
   entryIds: z.array(z.string()).min(1).max(1000),
@@ -167,7 +189,7 @@ export const lorebookListQuerySchema = z.object({
   search: z.string().optional(),
   isEnabled: z.enum(["true", "false"]).optional(),
   isConstant: z.enum(["true", "false"]).optional(),
-  // Living World Phase 2 — offscreen filter facet (comment-marker based).
+  // Offscreen filter facet (comment-marker based).
   offscreen: z.enum(["true", "false"]).optional(),
   provisional: z.enum(["true", "false"]).optional(),
   sort: z.enum(["updated_at", "name", "tag", "insertion_order", "scan_depth"]).default("updated_at"),
@@ -262,7 +284,8 @@ export const lorebookExportEntrySchema = z.object({
   delayUntilRecursion: z.boolean(),
   probability: z.number().int(),
   useProbability: z.boolean(),
-  scanDepth: z.number().int(),
+  // null in the SillyTavern format: the entry follows the book's global depth (here, the session's Scan depth dial).
+  scanDepth: z.number().int().nullable(),
   sticky: z.number().int(),
   cooldown: z.number().int(),
   delay: z.number().int(),
@@ -277,6 +300,7 @@ export const lorebookExportEntrySchema = z.object({
   compressedRefIds: z.array(z.string()).nullable().optional(),
   name: z.string().optional(),
   knownBy: z.array(z.string()).nullable().optional(),
+  scanDepthOverride: z.boolean().optional(),
 });
 export type LorebookExportEntry = z.infer<typeof lorebookExportEntrySchema>;
 

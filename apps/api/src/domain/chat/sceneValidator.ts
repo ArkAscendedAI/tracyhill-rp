@@ -238,6 +238,7 @@ export async function runSceneValidator(input: SceneValidatorInput): Promise<Sce
     }, {
       onStart: () => {},
       onDelta: (delta) => { responseText += delta; },
+      onReset: () => { responseText = ""; },
       onThinkingDelta: () => {},
       onComplete: (result) => {
         capturedUsage = {

@@ -8,7 +8,8 @@ import type { IconName } from "./iconSprite";
  * account and admin dialogs, the campaign / lorebook / drives panels, the world, audit
  * and wizard dialogs and the confirm prompts — renders through it, so they share one
  * chrome (header with eyebrow/title/icon, a scrolling body, an optional footer, the
- * top-right close) and one behaviour: Escape closes the topmost open dialog, Tab stays
+ * top-right close) and one behaviour: Escape closes the topmost open dialog (blurring the focused field first, so a
+ * field that saves on blur keeps what was typed), Tab stays
  * inside it, focus lands on the first control and returns to the opener on close, the
  * page behind stops scrolling. Backdrop clicks dismiss only where a dialog opts in
  * (forms keep the old "explicit close" habit so a stray click cannot lose typed input).
@@ -76,6 +77,9 @@ export function Dialog({
         if (!closeOnEscapeRef.current) return;
         event.preventDefault();
         event.stopPropagation();
+        // A field that saves on blur (a number field, a comma list) saves what was typed before the dialog unmounts it.
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && cardRef.current?.contains(active)) active.blur();
         onCloseRef.current();
         return;
       }

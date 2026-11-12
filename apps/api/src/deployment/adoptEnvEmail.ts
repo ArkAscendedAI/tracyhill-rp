@@ -64,6 +64,7 @@ export async function adoptEnvironmentEmail(options: AdoptEmailOptions): Promise
     });
     const changed = settings.update(patch, ACTOR);
     const stored = settings.emailTransport();
+    const testedFingerprint = settings.emailSettingsFingerprint();
     if (stored?.kind !== "sendgrid" || stored.apiKey !== effective.apiKey) {
       throw new Error("The stored key does not read back as the environment's; nothing was tested");
     }
@@ -74,7 +75,8 @@ export async function adoptEnvironmentEmail(options: AdoptEmailOptions): Promise
     } catch (err) {
       error = (err instanceof Error ? err.message : String(err)).slice(0, 500);
     }
-    settings.recordEmailTest({ ok: error === null, to, error }, ACTOR);
+    const recorded = settings.recordEmailTest({ ok: error === null, to, error }, ACTOR, testedFingerprint);
+    error = recorded.error;
     const now = new Date().toISOString();
     db.insert(auditEvents).values([
       { id: createId(), action: "settings.changed", actorUserId: null, actorRole: null, targetType: "server-settings", targetId: "server", metadataJson: JSON.stringify({ fields: changed, via: ACTOR }), createdAt: now },

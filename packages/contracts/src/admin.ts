@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { roleSchema } from "./common";
+import { messageRoleSchema, roleSchema } from "./common";
 
 const jsonValueSchema: z.ZodType<unknown> = z.lazy(() => z.union([
   z.string(),
@@ -15,9 +15,10 @@ export const adminStorageResponseSchema = z.object({
   diskTotal: z.number().nonnegative(),
   diskUsed: z.number().nonnegative(),
   diskFree: z.number().nonnegative(),
+  // False when the server could not read the disk (the three figures are then zero, not an empty disk). Absent from an
+  // older server.
+  diskRead: z.boolean().optional(),
   dataDir: z.object({
-    images: z.number().nonnegative(),
-    imageCount: z.number().int().nonnegative(),
     users: z.number().nonnegative(),
     total: z.number().nonnegative(),
   }),
@@ -25,19 +26,15 @@ export const adminStorageResponseSchema = z.object({
 
 export type AdminStorageResponse = z.infer<typeof adminStorageResponseSchema>;
 
-export const adminPurgeImagesResponseSchema = z.object({
-  ok: z.literal(true),
-  deleted: z.number().int().nonnegative(),
-});
-
-export type AdminPurgeImagesResponse = z.infer<typeof adminPurgeImagesResponseSchema>;
-
 export const adminUserSchema = z.object({
   id: z.string(),
   username: z.string(),
   role: roleSchema,
   createdAt: z.string(),
   sessionCount: z.number().int().nonnegative(),
+  // The model this account's new sessions start on; null follows the server's rule (DEFAULT_MODEL_ID when the account
+  // can use it, otherwise a model it can use).
+  defaultModelId: z.string().nullable(),
   providerKeys: z.object({
     anthropic: z.boolean(),
     "claude-code": z.boolean(),
@@ -113,6 +110,20 @@ export const adminUpdateUserRoleResponseSchema = z.object({
 
 export type AdminUpdateUserRoleResponse = z.infer<typeof adminUpdateUserRoleResponseSchema>;
 
+export const adminUpdateUserDefaultModelRequestSchema = z.object({
+  // A chat model id from the catalog, or null to follow the server's rule again.
+  modelId: z.string().trim().min(1).max(200).nullable(),
+});
+
+export type AdminUpdateUserDefaultModelRequest = z.infer<typeof adminUpdateUserDefaultModelRequestSchema>;
+
+export const adminUpdateUserDefaultModelResponseSchema = z.object({
+  ok: z.literal(true),
+  user: adminUserSchema,
+});
+
+export type AdminUpdateUserDefaultModelResponse = z.infer<typeof adminUpdateUserDefaultModelResponseSchema>;
+
 export const adminUserSessionSummarySchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -121,6 +132,10 @@ export const adminUserSessionSummarySchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
+  // The campaign the session belongs to (null for a chat) and its newest message (null before the first), so the
+  // admin list can show each session as the sidebar does.
+  campaignId: z.string().nullable(),
+  lastMessageAt: z.string().nullable(),
 });
 
 export type AdminUserSessionSummary = z.infer<typeof adminUserSessionSummarySchema>;
@@ -134,7 +149,7 @@ export type AdminUserSessionsResponse = z.infer<typeof adminUserSessionsResponse
 
 export const adminUserSessionMessageSchema = z.object({
   id: z.string(),
-  role: z.enum(["user", "assistant"]),
+  role: messageRoleSchema,
   content: z.string(),
   createdAt: z.string(),
 });

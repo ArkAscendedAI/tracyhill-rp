@@ -1,10 +1,11 @@
 import type {
   AdminAuditEventsResponse,
   AdminDeleteUserResponse,
-  AdminPurgeImagesResponse,
   AdminResetUserPasswordRequest,
   AdminResetUserPasswordResponse,
   AdminStorageResponse,
+  AdminUpdateUserDefaultModelRequest,
+  AdminUpdateUserDefaultModelResponse,
   AdminUpdateUserRoleRequest,
   AdminUpdateUserRoleResponse,
   AdminUserSessionDetailResponse,
@@ -25,10 +26,6 @@ export function getAdminStorage() {
 
 export function getAdminAuditEvents(limit = 100) {
   return apiFetch<AdminAuditEventsResponse>(`/api/admin/audit-events?limit=${encodeURIComponent(String(limit))}`, { method: "GET" });
-}
-
-export function purgeAdminImages() {
-  return apiFetch<AdminPurgeImagesResponse>("/api/admin/images", { method: "DELETE" });
 }
 
 export function getAdminUsers() {
@@ -55,6 +52,14 @@ export function resetAdminUserPassword(userId: string, payload: AdminResetUserPa
 
 export function updateAdminUserRole(userId: string, payload: AdminUpdateUserRoleRequest) {
   return apiFetch<AdminUpdateUserRoleResponse>(`/api/admin/users/${userId}/role`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** The model the account's new sessions start on; null follows the server's rule. */
+export function updateAdminUserDefaultModel(userId: string, payload: AdminUpdateUserDefaultModelRequest) {
+  return apiFetch<AdminUpdateUserDefaultModelResponse>(`/api/admin/users/${encodeURIComponent(userId)}/default-model`, {
     method: "PUT",
     body: JSON.stringify(payload),
   });

@@ -218,7 +218,7 @@ function SessionRow({ session, active, onSelect, onPatch, onDelete, onExport }: 
         <button type="button" className="ccp-rail-row-btn" onClick={onSelect}>
           {session.active ? <span className="ccp-live-dot" title="Active now" /> : null}
           {session.pinned ? <span className="ccp-pin-icon" title="Pinned"><Icon name="pin" size={11} /></span> : null}
-          <span className="ccp-rail-row-title">{sessionLabel(session)}</span>
+          <span className={`ccp-rail-row-title${session.resumable === false ? " ccp-rail-row-gone" : ""}`} title={session.resumable === false ? "This conversation's history is no longer on the server. It cannot be continued." : undefined}>{sessionLabel(session)}</span>
         </button>
       )}
       {menuOpen && menuPos ? (

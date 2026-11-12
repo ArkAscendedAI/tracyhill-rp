@@ -11,11 +11,14 @@ import {
   getAdminUserSessions,
   getAdminUsers,
   resetAdminUserPassword,
+  updateAdminUserDefaultModel,
   updateAdminUserRole,
 } from "./adminApi";
-import { removeDeletedUser } from "./adminUsersCache";
+import { removeDeletedUser, replaceSavedUser } from "./adminUsersCache";
+import { AdminTranscript, AdminUserPage, AdminUserRow, TRANSCRIPT_PAGE } from "./adminUsersViews";
 import { InviteLinks } from "./InviteLinks";
 import { Dialog } from "../../shared/ui/Dialog";
+import "../../styles/feature-admin.css";
 
 type AdminUsersDialogProps = {
   open: boolean;
@@ -37,14 +40,17 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
   // A lost phone: the account awaiting the reset confirmation, and the last reset done.
   const [confirmingTwoFactorReset, setConfirmingTwoFactorReset] = useState<AdminUser | null>(null);
   const [twoFactorResetDone, setTwoFactorResetDone] = useState<string | null>(null);
-  const [viewingUser, setViewingUser] = useState<AdminUser | null>(null);
+  // The user whose page is open, by id, so the page follows the list (a role change shows at once).
+  const [viewingUserId, setViewingUserId] = useState<string | null>(null);
   const [viewingSessionId, setViewingSessionId] = useState<string | null>(null);
+  const [transcriptLimit, setTranscriptLimit] = useState(TRANSCRIPT_PAGE);
   const [invitesOpen, setInvitesOpen] = useState(false);
   const usersQuery = useQuery({
     queryKey: ["admin-users"],
     queryFn: getAdminUsers,
     enabled: open,
   });
+  const viewingUser = usersQuery.data?.users.find((user) => user.id === viewingUserId) ?? null;
   const sessionsQuery = useQuery({
     queryKey: ["admin-user-sessions", viewingUser?.id],
     queryFn: () => getAdminUserSessions(viewingUser!.id),
@@ -61,6 +67,7 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
     if (viewingUser) await queryClient.invalidateQueries({ queryKey: ["admin-user-sessions", viewingUser.id] });
   };
   const createMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: createAdminUser,
     onSuccess: async () => {
       setCreating(false);
@@ -72,6 +79,7 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
     },
   });
   const resetMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ userId, value }: { userId: string; value: string }) => resetAdminUserPassword(userId, { password: value }),
     onSuccess: async () => {
       setResettingUser(null);
@@ -80,14 +88,25 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
     },
   });
   const roleMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ userId, nextRole }: { userId: string; nextRole: Role }) => updateAdminUserRole(userId, { role: nextRole }),
     onSuccess: invalidateUsers,
   });
+  // The saved account replaces its row at once, so the select shows the model the server stored.
+  const defaultModelMutation = useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({ userId, modelId }: { userId: string; modelId: string | null }) => updateAdminUserDefaultModel(userId, { modelId }),
+    onSuccess: async (response) => {
+      replaceSavedUser(queryClient, response.user);
+      await invalidateUsers();
+    },
+  });
   const deleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: deleteAdminUser,
     onSuccess: async (_response, userId) => {
-      if (viewingUser?.id === userId) {
-        setViewingUser(null);
+      if (viewingUserId === userId) {
+        setViewingUserId(null);
         setViewingSessionId(null);
       }
       setConfirmingDelete(null);
@@ -97,6 +116,7 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
   });
 
   const twoFactorResetMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: resetAdminUserTwoFactor,
     onSuccess: () => {
       setTwoFactorResetDone(confirmingTwoFactorReset?.username ?? null);
@@ -104,87 +124,59 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
     },
   });
 
-  const busy = usersQuery.isLoading || createMutation.isPending || resetMutation.isPending || roleMutation.isPending || deleteMutation.isPending || twoFactorResetMutation.isPending;
+  const busy = usersQuery.isLoading
+    || createMutation.isPending
+    || resetMutation.isPending
+    || roleMutation.isPending
+    || defaultModelMutation.isPending
+    || deleteMutation.isPending
+    || twoFactorResetMutation.isPending;
   const users = usersQuery.data?.users ?? [];
-  const currentSessionList = sessionsQuery.data?.sessions ?? [];
-  const configuredProviderCount = (user: AdminUser) => Object.values(user.providerKeys).filter(Boolean).length;
   const actionError = createMutation.error?.message
     ?? resetMutation.error?.message
     ?? roleMutation.error?.message
+    ?? defaultModelMutation.error?.message
     ?? deleteMutation.error?.message
     ?? twoFactorResetMutation.error?.message
     ?? usersQuery.error?.message
     ?? sessionsQuery.error?.message
     ?? sessionDetailQuery.error?.message
     ?? null;
+  // The forms and confirmations open over a user's page, so they come first; Cancel returns to the page.
   const title = useMemo(() => {
-    if (sessionDetailQuery.data) return sessionDetailQuery.data.session.name;
-    if (viewingUser) return `${viewingUser.username}'s Sessions`;
     if (resettingUser) return `Reset ${resettingUser.username}`;
-    if (creating) return "Create User";
-    if (confirmingDelete) return `Delete ${confirmingDelete.username}`;
     if (confirmingTwoFactorReset) return `Reset Two-Step Sign-In`;
+    if (confirmingDelete) return `Delete ${confirmingDelete.username}`;
+    if (creating) return "Create User";
     if (invitesOpen) return "Invite Links";
+    if (viewingUser && viewingSessionId) return sessionDetailQuery.data?.session.name ?? "Session";
+    if (viewingUser) return viewingUser.username;
     return "Users";
-  }, [confirmingDelete, confirmingTwoFactorReset, creating, invitesOpen, resettingUser, sessionDetailQuery.data, viewingUser]);
+  }, [confirmingDelete, confirmingTwoFactorReset, creating, invitesOpen, resettingUser, sessionDetailQuery.data, viewingSessionId, viewingUser]);
 
   if (!open) return null;
 
+  const listView = !resettingUser && !confirmingTwoFactorReset && !confirmingDelete && !creating && !invitesOpen && !viewingUser;
+  const footer = listView ? (
+    <>
+      <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
+        Close
+      </button>
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => setInvitesOpen(true)}>
+        Invite Links
+      </button>
+      <button type="button" disabled={busy} onClick={() => setCreating(true)}>
+        New User
+      </button>
+    </>
+  ) : undefined;
+
   return (
-    <Dialog open onClose={onClose} label="Users" eyebrow="Admin" title={title} icon="users" size="lg" className="admin-users-dialog" closeDisabled={createMutation.isPending || resetMutation.isPending || roleMutation.isPending || deleteMutation.isPending}>
+    <Dialog open onClose={onClose} label="Users" eyebrow="Admin" title={title} icon="users" size="lg" className="admin-users-dialog" footer={footer} closeDisabled={createMutation.isPending || resetMutation.isPending || roleMutation.isPending || deleteMutation.isPending}>
         <div className="stack stack-tight">
           {actionError ? <p className="error">{actionError}</p> : null}
           {usersQuery.isLoading ? <p className="muted small-copy">Loading users...</p> : null}
-          {sessionDetailQuery.data ? (
-            <div className="stack stack-tight">
-              <div className="row gap-sm">
-                <button type="button" className="secondary-button" disabled={busy} onClick={() => setViewingSessionId(null)}>
-                  Back
-                </button>
-                <p className="muted small-copy">{sessionDetailQuery.data.username}</p>
-              </div>
-              <div className="stack stack-tight" style={{ maxHeight: 360, overflowY: "auto" }}>
-                {sessionDetailQuery.data.messages.map((message) => (
-                  <article key={message.id} className="card stack stack-tight">
-                    <div className="section-head">
-                      <strong style={{ textTransform: "capitalize" }}>{message.role}</strong>
-                      <span className="muted small-copy">{new Date(message.createdAt).toLocaleString()}</span>
-                    </div>
-                    <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>{message.content}</p>
-                  </article>
-                ))}
-                {sessionDetailQuery.data.messages.length === 0 ? <p className="muted small-copy">No messages yet.</p> : null}
-              </div>
-            </div>
-          ) : viewingUser ? (
-            <div className="stack stack-tight">
-              <div className="row gap-sm">
-                <button type="button" className="secondary-button" disabled={busy} onClick={() => setViewingUser(null)}>
-                  Back
-                </button>
-                <p className="muted small-copy">{viewingUser.username}</p>
-              </div>
-              <div className="stack stack-tight" style={{ maxHeight: 360, overflowY: "auto" }}>
-                {currentSessionList.map((session) => (
-                  <button
-                    key={session.id}
-                    type="button"
-                    className="card stack stack-tight"
-                    style={{ textAlign: "left" }}
-                    onClick={() => setViewingSessionId(session.id)}
-                  >
-                    <strong style={session.deletedAt ? { opacity: 0.6 } : undefined}>{session.name}{session.deletedAt ? " (deleted)" : ""}</strong>
-                    <span className="muted small-copy">
-                      {session.modelId ?? "unknown model"} · {session.messageCount} msgs
-                      {/* Recycle-bin sessions ship deletedAt but used to be indistinguishable from live ones. */}
-                      {session.deletedAt ? ` · in recycle bin since ${new Date(session.deletedAt).toLocaleString()}` : ""}
-                    </span>
-                  </button>
-                ))}
-                {sessionsQuery.isSuccess && currentSessionList.length === 0 ? <p className="muted small-copy">No sessions.</p> : null}
-              </div>
-            </div>
-          ) : resettingUser ? (
+          {resettingUser ? (
             <div className="stack stack-tight">
               <p className="muted small-copy">Reset password for <strong>{resettingUser.username}</strong>.</p>
               <label className="stack stack-tight">
@@ -197,6 +189,31 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
                 </button>
                 <button type="button" disabled={busy || !resetPassword} onClick={() => resetMutation.mutate({ userId: resettingUser.id, value: resetPassword })}>
                   Reset Password
+                </button>
+              </div>
+            </div>
+          ) : confirmingTwoFactorReset ? (
+            <div className="stack stack-tight">
+              <p>Reset two-step sign-in for <strong>{confirmingTwoFactorReset.username}</strong>?</p>
+              <p className="muted small-copy">Their authenticator app, recovery codes and trusted devices are removed. If this server requires two-step sign-in, they set up a new authenticator at their next sign-in.</p>
+              <div className="row gap-sm end">
+                <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingTwoFactorReset(null)}>
+                  Cancel
+                </button>
+                <button type="button" className="danger-button" disabled={busy} onClick={() => twoFactorResetMutation.mutate(confirmingTwoFactorReset.id)}>
+                  Confirm Reset
+                </button>
+              </div>
+            </div>
+          ) : confirmingDelete ? (
+            <div className="stack stack-tight">
+              <p className="error">Delete user <strong>{confirmingDelete.username}</strong> and all owned data?</p>
+              <div className="row gap-sm end">
+                <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingDelete(null)}>
+                  Cancel
+                </button>
+                <button type="button" className="danger-button" disabled={busy} onClick={() => deleteMutation.mutate(confirmingDelete.id)}>
+                  Confirm Delete User
                 </button>
               </div>
             </div>
@@ -213,7 +230,7 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
               <label className="stack stack-tight">
                 <span>Email (optional)</span>
                 <input aria-label="Admin create email" type="email" autoComplete="off" value={email} onChange={(event) => setEmail(event.target.value)} />
-                <span className="muted small-copy">Stored as verified — gives the member a working MFA / self-delete channel from day one. They can change it later from Options → MFA.</span>
+                <span className="muted small-copy">Saved as verified, so sign-in codes and account email reach it from the start. They can change it later in Options.</span>
               </label>
               <label className="stack stack-tight">
                 <span>Role</span>
@@ -231,101 +248,59 @@ export function AdminUsersDialog({ open, currentUserId, onClose }: AdminUsersDia
                 </button>
               </div>
             </div>
-          ) : confirmingTwoFactorReset ? (
-            <div className="stack stack-tight">
-              <p>Reset two-step sign-in for <strong>{confirmingTwoFactorReset.username}</strong>?</p>
-              <p className="muted small-copy">Their authenticator app, recovery codes and trusted devices are removed. If this server requires two-step sign-in, they set up a new authenticator at their next sign-in.</p>
-              <div className="row gap-sm end">
-                <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingTwoFactorReset(null)}>
-                  Cancel
-                </button>
-                <button type="button" className="danger-button" disabled={busy} onClick={() => twoFactorResetMutation.mutate(confirmingTwoFactorReset.id)}>
-                  Confirm Reset
-                </button>
-              </div>
-            </div>
           ) : invitesOpen ? (
             <InviteLinks onBack={() => { setInvitesOpen(false); void invalidateUsers(); }} />
-          ) : confirmingDelete ? (
-            <div className="stack stack-tight">
-              <p className="error">Delete user <strong>{confirmingDelete.username}</strong> and all owned data?</p>
-              <div className="row gap-sm end">
-                <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingDelete(null)}>
-                  Cancel
-                </button>
-                <button type="button" className="danger-button" disabled={busy} onClick={() => deleteMutation.mutate(confirmingDelete.id)}>
-                  Confirm Delete User
-                </button>
-              </div>
-            </div>
+          ) : viewingUser && viewingSessionId ? (
+            <AdminTranscript
+              username={viewingUser.username}
+              detail={sessionDetailQuery.data}
+              loading={sessionDetailQuery.isLoading}
+              limit={transcriptLimit}
+              onBack={() => setViewingSessionId(null)}
+              onShowEarlier={() => setTranscriptLimit((limit) => limit + TRANSCRIPT_PAGE)}
+            />
+          ) : viewingUser ? (
+            <AdminUserPage
+              user={viewingUser}
+              isSelf={viewingUser.id === currentUserId}
+              sessions={sessionsQuery.data?.sessions ?? []}
+              sessionsLoading={sessionsQuery.isLoading}
+              busy={busy}
+              confirmingRole={confirmingRoleId === viewingUser.id}
+              twoFactorResetDone={twoFactorResetDone === viewingUser.username}
+              onBack={() => {
+                setViewingUserId(null);
+                setConfirmingRoleId(null);
+              }}
+              onAskRole={() => setConfirmingRoleId(viewingUser.id)}
+              onConfirmRole={() => { roleMutation.mutate({ userId: viewingUser.id, nextRole: viewingUser.role === "admin" ? "user" : "admin" }); setConfirmingRoleId(null); }}
+              onCancelRole={() => setConfirmingRoleId(null)}
+              onDefaultModel={(modelId) => defaultModelMutation.mutate({ userId: viewingUser.id, modelId })}
+              onResetPassword={() => { setResettingUser(viewingUser); setResetPassword(""); }}
+              onResetTwoFactor={() => { setTwoFactorResetDone(null); setConfirmingTwoFactorReset(viewingUser); }}
+              onDelete={() => setConfirmingDelete(viewingUser)}
+              onOpenSession={(sessionId) => { setViewingSessionId(sessionId); setTranscriptLimit(TRANSCRIPT_PAGE); }}
+            />
           ) : (
-            <div className="stack stack-tight">
+            <>
               {twoFactorResetDone ? <p className="muted small-copy" role="status">Two-step sign-in was reset for {twoFactorResetDone}.</p> : null}
-              <div className="stack stack-tight" style={{ maxHeight: 360, overflowY: "auto" }}>
-                {users.map((user) => {
-                  const isSelf = user.id === currentUserId;
-                  const nextRole = user.role === "admin" ? "user" : "admin";
-                  return (
-                    <article key={user.id} className="card stack stack-tight">
-                      <div className="section-head">
-                        <strong>{user.username}</strong>
-                        <span className="muted small-copy">{configuredProviderCount(user)} provider keys · {user.sessionCount} sessions</span>
-                      </div>
-                      <div className="row gap-sm wrap-row">
-                        {confirmingRoleId === user.id ? (
-                          <>
-                            <button
-                              type="button"
-                              className="danger-button"
-                              disabled={busy}
-                              onClick={() => { roleMutation.mutate({ userId: user.id, nextRole }); setConfirmingRoleId(null); }}
-                            >
-                              Make {nextRole}?
-                            </button>
-                            <button type="button" className="ghost-button" onClick={() => setConfirmingRoleId(null)}>Cancel</button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            disabled={busy || isSelf}
-                            onClick={() => setConfirmingRoleId(user.id)}
-                            title={`Change role to ${nextRole}`}
-                          >
-                            Role: {user.role}
-                          </button>
-                        )}
-                        <button type="button" className="secondary-button" disabled={busy} onClick={() => { setViewingUser(user); setViewingSessionId(null); }}>
-                          Sessions
-                        </button>
-                        <button type="button" className="secondary-button" disabled={busy} onClick={() => { setResettingUser(user); setResetPassword(""); }}>
-                          Reset PW
-                        </button>
-                        <button type="button" className="secondary-button" disabled={busy} title="Remove their authenticator, recovery codes and trusted devices (a lost phone)" onClick={() => { setTwoFactorResetDone(null); setConfirmingTwoFactorReset(user); }}>
-                          Reset 2FA
-                        </button>
-                        {!isSelf ? (
-                          <button type="button" className="danger-button" disabled={busy} onClick={() => setConfirmingDelete(user)}>
-                            Delete
-                          </button>
-                        ) : null}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-              <div className="row gap-sm end">
-                <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
-                  Close
-                </button>
-                <button type="button" className="secondary-button" disabled={busy} onClick={() => setInvitesOpen(true)}>
-                  Invite Links
-                </button>
-                <button type="button" disabled={busy} onClick={() => setCreating(true)}>
-                  New User
-                </button>
-              </div>
-            </div>
+              {users.length ? (
+                <ul className="admin-list">
+                  {users.map((user) => (
+                    <AdminUserRow
+                      key={user.id}
+                      user={user}
+                      isSelf={user.id === currentUserId}
+                      onOpen={(userId) => {
+                        setViewingUserId(userId);
+                        setViewingSessionId(null);
+                        setConfirmingRoleId(null);
+                      }}
+                    />
+                  ))}
+                </ul>
+              ) : null}
+            </>
           )}
         </div>
     </Dialog>

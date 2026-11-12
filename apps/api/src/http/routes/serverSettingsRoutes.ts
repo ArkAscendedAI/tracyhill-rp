@@ -50,6 +50,7 @@ export function createServerSettingsRoutes(settings: SettingsService, audit: Aud
       if (validateEmail(to)) throw new HttpError(400, "Enter a valid email address to send the test to");
       const problem = settings.emailTransportProblem();
       const transport = settings.emailTransport();
+      const testedFingerprint = settings.emailSettingsFingerprint();
       if (problem || !transport) throw new HttpError(400, problem ?? "Email settings are incomplete");
       let error: string | null = null;
       try {
@@ -57,9 +58,9 @@ export function createServerSettingsRoutes(settings: SettingsService, audit: Aud
       } catch (err) {
         error = (err instanceof Error ? err.message : String(err)).slice(0, 500);
       }
-      settings.recordEmailTest({ ok: error === null, to, error }, req.session.userId!);
-      audit.record({ ...getAuditContext(req, res, { targetType: "server-settings", targetId: "server" }), action: "settings.email_tested", metadata: { ok: error === null } });
-      const body: SendTestEmailResponse = { ok: error === null, error, settings: settings.view() };
+      const recorded = settings.recordEmailTest({ ok: error === null, to, error }, req.session.userId!, testedFingerprint);
+      audit.record({ ...getAuditContext(req, res, { targetType: "server-settings", targetId: "server" }), action: "settings.email_tested", metadata: { ok: recorded.ok } });
+      const body: SendTestEmailResponse = { ok: recorded.ok, error: recorded.error, settings: settings.view() };
       res.json(body);
     } catch (error) {
       next(error);

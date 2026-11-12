@@ -34,10 +34,10 @@ export function AuthenticatorSection({ open }: { open: boolean }) {
     off.reset();
     codes.reset();
   };
-  const start = useMutation({ mutationFn: startTotp, onSuccess: () => { setPassword(""); setStep({ kind: "scan" }); } });
-  const confirm = useMutation({ mutationFn: confirmTotp, onSuccess: (response) => { setCode(""); setStep({ kind: "codes", codes: response.recoveryCodes }); refresh(); } });
-  const off = useMutation({ mutationFn: disableTotp, onSuccess: () => { reset(); refresh(); } });
-  const codes = useMutation({ mutationFn: regenerateRecoveryCodes, onSuccess: (response) => { setPassword(""); setStep({ kind: "codes", codes: response.recoveryCodes }); refresh(); } });
+  const start = useMutation({ meta: { inlineError: true }, mutationFn: startTotp, onSuccess: () => { setPassword(""); setStep({ kind: "scan" }); } });
+  const confirm = useMutation({ meta: { inlineError: true }, mutationFn: confirmTotp, onSuccess: (response) => { setCode(""); setStep({ kind: "codes", codes: response.recoveryCodes }); refresh(); } });
+  const off = useMutation({ meta: { inlineError: true }, mutationFn: disableTotp, onSuccess: () => { reset(); refresh(); } });
+  const codes = useMutation({ meta: { inlineError: true }, mutationFn: regenerateRecoveryCodes, onSuccess: (response) => { setPassword(""); setStep({ kind: "codes", codes: response.recoveryCodes }); refresh(); } });
 
   const data = status.data;
   if (!data) return status.error ? <p className="error">{status.error.message}</p> : null;

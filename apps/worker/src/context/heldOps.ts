@@ -13,6 +13,8 @@ export const HELD_OP_REASONS = [
   "source-changed",  // the entry changed after the run read it: newer canon wins
   "protected-tag",   // a DISABLE of a tag this worker may not disable
   "archive-trigger", // a DISABLE or merge-away of a compressed trigger
+  "size",            // the write would leave the entry over its size cap
+  "knower-list",     // a knower list for a Now entry or a character's Records companion, which keep their core's
 ] as const;
 export type HeldOpReason = (typeof HELD_OP_REASONS)[number];
 
@@ -31,6 +33,8 @@ const PHRASE: Record<HeldOpReason, string> = {
   "source-changed": "target changed during the run",
   "protected-tag": "DISABLE of a protected tag",
   "archive-trigger": "DISABLE of an archive trigger",
+  "size": "entry would be over its size cap",
+  "knower-list": "knower list on a Now entry or a character's records (mark the private sentences instead)",
 };
 
 /** Counts per reason, in HELD_OP_REASONS order (stable for tests and events). */

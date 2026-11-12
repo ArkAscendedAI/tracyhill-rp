@@ -40,6 +40,7 @@ export const lorebookRevisionSchema = z.object({
   // current value for those); optional so older clients' fixtures stay valid.
   selectiveLogic: z.string().nullable().optional(),
   scanDepth: z.number().int().nullable().optional(),
+  scanDepthOverride: z.boolean().nullable().optional(),
   position: z.string().nullable().optional(),
   insertionOrder: z.number().int().nullable().optional(),
   probability: z.number().int().nullable().optional(),

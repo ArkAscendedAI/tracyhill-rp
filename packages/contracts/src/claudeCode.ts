@@ -56,6 +56,8 @@ export const claudeCodeSessionSummarySchema = z.object({
   cwd: z.string().optional(),
   pinned: z.boolean().optional(),
   active: z.boolean().optional(),
+  // False when the conversation's transcript is gone from the service's machine: it cannot be continued.
+  resumable: z.boolean().optional(),
   status: z.string().nullable().optional(),
   lastEventAt: z.number().nullable().optional(),
   mode: claudeCodeReportedModeSchema.nullable().optional(),
@@ -291,24 +293,53 @@ export const claudeCodeMemoryListResponseSchema = z.object({
 });
 export type ClaudeCodeMemoryListResponse = z.infer<typeof claudeCodeMemoryListResponseSchema>;
 
+// A memory file as read: its text, and the SHA-256 (hex) and modification time of its bytes, which a save can name as
+// its base. The hash and time are absent from an older service.
 export const claudeCodeMemoryReadResponseSchema = z.object({
   path: z.string(),
   content: z.string(),
+  sha256: z.string().optional(),
+  mtimeMs: z.number().optional(),
 });
 export type ClaudeCodeMemoryReadResponse = z.infer<typeof claudeCodeMemoryReadResponseSchema>;
 
+// baseSha256 (optional): the hash the read returned. With it, a save over a file that changed since is refused with
+// 409 and a claudeCodeMemoryConflictResponseSchema body; without it, the save writes whatever is there.
 export const claudeCodeMemoryWriteRequestSchema = z.object({
   path: z.string().min(1),
   content: z.string(),
+  baseSha256: z.string().optional(),
 });
 export type ClaudeCodeMemoryWriteRequest = z.infer<typeof claudeCodeMemoryWriteRequestSchema>;
 
+// size is the written file's length in bytes; sha256 and mtimeMs, the new base for the next save (absent from an
+// older service).
 export const claudeCodeMemoryWriteResponseSchema = z.object({
   ok: z.literal(true),
   path: z.string(),
   size: z.number().int().nonnegative(),
+  sha256: z.string().optional(),
+  mtimeMs: z.number().optional(),
 }).passthrough();
 export type ClaudeCodeMemoryWriteResponse = z.infer<typeof claudeCodeMemoryWriteResponseSchema>;
+
+// The 409 body of a save whose baseSha256 no longer matches: the file's current hash (null when it no longer exists)
+// and, when it exists, its current text.
+export const claudeCodeMemoryConflictResponseSchema = z.object({
+  error: z.string(),
+  sha256: z.string().nullable(),
+  content: z.string().optional(),
+}).passthrough();
+export type ClaudeCodeMemoryConflictResponse = z.infer<typeof claudeCodeMemoryConflictResponseSchema>;
+
+// The 400 body of a send naming an attachment whose upload is gone: `paths` are the attachments to drop from the
+// draft before it is sent again.
+export const claudeCodeAttachmentExpiredResponseSchema = z.object({
+  error: z.string(),
+  code: z.literal("attachment_expired"),
+  paths: z.array(z.string()),
+}).passthrough();
+export type ClaudeCodeAttachmentExpiredResponse = z.infer<typeof claudeCodeAttachmentExpiredResponseSchema>;
 
 export const claudeCodeRewindRequestSchema = z.object({
   userMessageId: z.string(),

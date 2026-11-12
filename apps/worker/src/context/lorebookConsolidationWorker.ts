@@ -1,4 +1,5 @@
 import { settledSourceForRun, assertSettledSource } from "./settledSourceGuard";
+import { KNOWER_MERGE_RULE } from "./knowerRule";
 import { MessageRepository } from "../../../api/src/domain/chat/messageRepository";
 import { SettledSourceChangedError } from "./settledSourceGuard";
 import { canonSourceVersion } from "./canonSourceVersion";
@@ -7,6 +8,7 @@ import { createDatabaseClient, migrateDatabase } from "@tracyhill-rp/db";
 import { createLogger } from "@tracyhill-rp/logging";
 import type { ChatRuntime } from "@tracyhill-rp/provider-runtime";
 import { parseFirstJson } from "@tracyhill-rp/provider-runtime";
+import { isNowEntry } from "@tracyhill-rp/contracts";
 
 import { LorebookRepository } from "../../../api/src/domain/context/lorebookRepository";
 import { LorebookRevisionRepository } from "../../../api/src/domain/context/lorebookRevisionRepository";
@@ -30,8 +32,12 @@ import { isReservedCreateTag } from "../../../api/src/domain/context/lorebookTag
 import { normalizeKeyList } from "../../../api/src/domain/context/lorebookKeys";
 import { isArchiveTrigger } from "../../../api/src/domain/context/archiveTriggers";
 import { KeyCapNotes } from "./keyCapNotes";
+import { SceneWideKeyNotes, SceneWideKeys, isRecordTag, matchOptionsOf } from "../../../api/src/domain/context/sceneWideKeys";
 import { normalizeKnownBy } from "../../../api/src/domain/context/lorebookKnownBy";
+import { knowerNameKey } from "../../../api/src/domain/context/knowers";
+import { CHARACTER_SINGLE_MAX_CHARS, characterBaseKey, characterEntryCap, characterForm, coresOfNowEntries } from "../../../api/src/domain/context/characterNow";
 import { completeRun } from "./runCompletion";
+import { entryCapForTag } from "./rollingDiffWorker";
 
 const SIMILARITY_THRESHOLD = 0.92;
 const MAX_GROUPS_PER_RUN = 5;
@@ -39,7 +45,10 @@ const MAX_GROUPS_PER_RUN = 5;
 // to merge is remembered by signature (entry ids + source versions) in the
 // completed run's details and excluded from later runs until a member changes
 // — the top-five clusters used to be re-analyzed every run, so groups six and
-// beyond were never examined. Bounded; the newest signatures win.
+// beyond were never examined. Bounded; the newest signatures win. A group whose
+// merge the guards for a character's entries and the size caps refused is
+// remembered the same way: until a member changes, it would be refused again,
+// at two model calls and a slot each run.
 const MAX_REMEMBERED_SKIPS = 200;
 
 const ANALYSIS_SYSTEM = `You are a lorebook maintenance system for a roleplay campaign. You will be given a group of lorebook entries that have been flagged as potential duplicates or near-duplicates based on semantic similarity.
@@ -51,8 +60,8 @@ Rules:
 - DO NOT MERGE entries that describe different aspects of the same topic but serve distinct retrieval purposes (e.g. a character's backstory vs. a specific event involving that character)
 - The merged content must be a UNION of all information — never discard unique facts, details, or nuance from any source entry
 - Preserve the most descriptive name and the most comprehensive set of trigger keys
-- Preserve known_by from all sources (union of all character names)
-- If any entry has known_by=null (global knowledge), the merged entry should also be null
+- Every source has the same known_by; the merged entry keeps it
+- ${KNOWER_MERGE_RULE}
 
 Output ONLY a JSON object:
 - If merging: {"action": "merge", "name": "...", "tag": "...", "content": "...", "keys": [...], "known_by": [...] or null, "keep_id": "id of entry to update", "remove_ids": ["ids to soft-delete"]}
@@ -66,7 +75,7 @@ Your ONLY job is to find information present in the originals that is MISSING fr
 
 Check for:
 - Facts, dates, or details mentioned in originals but absent from the merge
-- Character relationships or knowledge (known_by) that was narrowed instead of unioned
+- Character relationships or knowledge (known_by) that differs from the originals' list
 - Trigger keys from originals that were dropped
 - Nuance or context that was oversimplified
 
@@ -189,7 +198,7 @@ export class LorebookConsolidationWorker {
         ), WORKER_LLM_DEADLINE_MS, "consolidation bootstrap embed");
         this.logger.info({ indexed }, "consolidation: bootstrap indexing complete");
         if (indexed === 0) {
-          // #15 graceful degrade — a keyless campaign (no embedding provider, e.g.
+          // Graceful degrade: a keyless campaign (no embedding provider, e.g.
           // keyword-only retrieval) has nothing to detect duplicates against. This
           // is EXPECTED, not a failure: skip cleanly with a signal instead of
           // markFailed (which would spam the events feed on every consolidation).
@@ -226,6 +235,8 @@ export class LorebookConsolidationWorker {
 
       merged = 0;
       const keyCaps = new KeyCapNotes();
+      // A merged record is never keyed on a word every current scene contains.
+      const sceneWide = new SceneWideKeyNotes(SceneWideKeys.forCampaign({ messages: this.messages, sessions: this.sessions }, run.userId, run.campaignId, run.sessionId));
       let skipped = 0;
       let rejected = 0;
       let parseMisses = 0;
@@ -235,6 +246,13 @@ export class LorebookConsolidationWorker {
       for (const group of groups.slice(0, MAX_GROUPS_PER_RUN)) {
         try {
           this.runs.heartbeat(run.id);
+          // Entries known to different people never merge: the merged entry would tell each source's knowers the
+          // other's facts, or make a private fact common knowledge. Remembered like the model's skip.
+          if (sharedKnownBy(group) === undefined) {
+            skipped++;
+            newlySkipped.push(groupSignature(group));
+            continue;
+          }
           // Pass 2 — Analysis (LLM pass 1)
           const outcome = await this.analyzeGroup(runtime, modelId, workerEffort, speed, group, signal);
           if (outcome.kind === "parse-miss") { parseMisses++; continue; }
@@ -248,11 +266,18 @@ export class LorebookConsolidationWorker {
           const proposal = outcome.proposal;
 
           // Pass 3 — Validation (LLM pass 2, independent)
-          const approved = await this.validateMerge(runtime, modelId, workerEffort, speed, group, proposal, signal);
-          if (!approved) { rejected++; continue; }
+          const verdict = await this.validateMerge(runtime, modelId, workerEffort, speed, group, proposal, signal);
+          if (verdict === "unparsed") { parseMisses++; continue; }
+          if (verdict === "reject") { rejected++; continue; }
 
-          // Apply the merge; only re-embed + count when it actually applied.
-          if (!this.applyMerge(run.userId, proposal, group, assertSource, keyCaps)) { skipped++; continue; }
+          // Apply the merge; only re-embed + count when it actually applied. A merge the character and size guards
+          // refused is remembered like the model's skip.
+          let refusedByGuard = false;
+          if (!this.applyMerge(run.userId, proposal, group, assertSource, keyCaps, sceneWide, () => { refusedByGuard = true; })) {
+            skipped++;
+            if (refusedByGuard) newlySkipped.push(groupSignature(group));
+            continue;
+          }
           await withTimeout(this.embedding.indexEntries([{ id: proposal.keep_id, userId: run.userId, content: proposal.content }], embedModelId), WORKER_LLM_DEADLINE_MS, "post-merge re-embed")
             .catch((err) => {
               // The hung-embed (withTimeout) path is not covered by
@@ -305,7 +330,7 @@ export class LorebookConsolidationWorker {
       const doneAt = new Date().toISOString();
       const completed = completeRun(this.runs, run.id, doneAt,
         `Consolidation: ${merged} merged, ${skipped} skipped, ${rejected} rejected${parseMisses + crashed > 0 ? `, ${parseMisses + crashed} unparseable/failed` : ""} (${groups.length} candidates${excluded > 0 ? `, ${excluded} remembered as declined` : ""})`,
-        JSON.stringify({ groups: groups.length, processed, merged, skipped, rejected, parseMisses, crashed, remembered: excluded, skippedGroups, ...(keyCaps.list().length > 0 ? { keyCaps: keyCaps.list() } : {}), modelId }),
+        JSON.stringify({ groups: groups.length, processed, merged, skipped, rejected, parseMisses, crashed, remembered: excluded, skippedGroups, ...(keyCaps.list().length > 0 ? { keyCaps: keyCaps.list() } : {}), ...(sceneWide.summary() ? { sceneWideKeys: sceneWide.summary() } : {}), modelId }),
       );
       if (!completed && merged > 0) this.recordCanceledAfterMerges(run, merged);
     } catch (error) {
@@ -340,9 +365,12 @@ export class LorebookConsolidationWorker {
       // (offscreen === true AND provisional === true, `isProvisionalMarker`),
       // the same one the archival worker and `listActiveOffscreen` use.
       // Archive triggers stay out too: a merge disables the rows it
-      // absorbs, and a disabled trigger strands the cold rows it lists (43
-      // disabled triggers held 157 unreachable cold rows on one campaign).
-      .filter(e => !e.isConstant && e.tag !== "threads" && !isProvisionalMarker(parseOffscreenMarker(e.comment)) && !isArchiveTrigger(e));
+      // absorbs, and a disabled trigger strands the cold rows it lists.
+      // A character's Now entry stays out as well: it is the same person as the
+      // core beside it, with the core's keys, so the two read as near-duplicates,
+      // and a merge would put the present tense back into the core, undoing the
+      // split.
+      .filter(e => !e.isConstant && e.tag !== "threads" && !isProvisionalMarker(parseOffscreenMarker(e.comment)) && !isArchiveTrigger(e) && !isNowEntry(e));
 
     const allEmbeddings = this.embeddings.listForCampaignAndModel(userId, campaignId, embedModelId);
     const embeddingMap = new Map<string, Float32Array>();
@@ -356,10 +384,10 @@ export class LorebookConsolidationWorker {
     const entryIds = entries.map(e => e.id).filter(id => embeddingMap.has(id));
 
     for (let i = 0; i < entryIds.length; i++) {
-      // Yield between outer iterations: at Mara scale (2,629 entries x 3,072
-      // dims) the all-pairs loop is ~10^10 float ops — fully synchronous it
-      // froze the entire single-process API (chat streams, heartbeats, HTTP)
-      // for seconds every 10th rolling diff.
+      // Yield between outer iterations: on a large lorebook (thousands of
+      // entries at 3,072 dimensions) the all-pairs loop is ~10^10 float ops,
+      // and run fully synchronously it would hold the process's event loop
+      // (chat streams, heartbeats, HTTP) for seconds.
       if (i % 16 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
       const vecA = embeddingMap.get(entryIds[i]!)!;
       for (let j = i + 1; j < entryIds.length; j++) {
@@ -429,6 +457,7 @@ export class LorebookConsolidationWorker {
     }, {
       onStart: () => {},
       onDelta: (delta) => { responseText += delta; },
+      onReset: () => { responseText = ""; },
       onThinkingDelta: () => {},
       onComplete: () => {},
     }), () => { responseText = ""; }, signal), signal);
@@ -436,14 +465,14 @@ export class LorebookConsolidationWorker {
     const outcome = classifyAnalysisResponse(responseText, group);
     if (outcome.kind === "skip") this.logger.info({ group: group.entries.map(e => e.name), reason: outcome.reason }, "consolidation: LLM skipped group");
     if (outcome.kind === "merge" && JSON.stringify(outcome.proposal.known_by_from_model ?? null) !== JSON.stringify(outcome.proposal.known_by)) {
-      // The union is a server guarantee; a differing model value is
+      // The sources' list is a server guarantee; a differing model value is
       // informational only.
-      this.logger.info({ keepId: outcome.proposal.keep_id, fromModel: outcome.proposal.known_by_from_model ?? null, applied: outcome.proposal.known_by }, "consolidation: known_by taken from the sources' union, not the model");
+      this.logger.info({ keepId: outcome.proposal.keep_id, fromModel: outcome.proposal.known_by_from_model ?? null, applied: outcome.proposal.known_by }, "consolidation: known_by taken from the sources, not the model");
     }
     return outcome;
   }
 
-  private async validateMerge(runtime: ChatRuntime, modelId: string, workerEffort: ReturnType<typeof workerEffortFor>, speed: "fast" | undefined, group: MergeGroup, proposal: MergeProposal, signal?: AbortSignal): Promise<boolean> {
+  private async validateMerge(runtime: ChatRuntime, modelId: string, workerEffort: ReturnType<typeof workerEffortFor>, speed: "fast" | undefined, group: MergeGroup, proposal: MergeProposal, signal?: AbortSignal): Promise<"approve" | "reject" | "unparsed"> {
     const originalsText = group.entries.map(e =>
       `[${e.id}] ${e.name}\nKeys: ${(() => { try { return JSON.parse(e.keys).join(", "); } catch { return "none"; } })()}\nKnown by: ${e.knownBy ?? "global"}\nContent: ${e.content}`
     ).join("\n\n---\n\n");
@@ -468,6 +497,7 @@ export class LorebookConsolidationWorker {
     }, {
       onStart: () => {},
       onDelta: (delta) => { responseText += delta; },
+      onReset: () => { responseText = ""; },
       onThinkingDelta: () => {},
       onComplete: () => {},
     }), () => { responseText = ""; }, signal), signal);
@@ -476,12 +506,12 @@ export class LorebookConsolidationWorker {
     // broke on any commentary after the JSON that contained a brace, rejecting
     // a valid approval as unparseable.
     const parsed = parseFirstJson<{ verdict?: unknown; missing?: unknown }>(responseText, "{");
-    if (!parsed) return false;
-    if (parsed.verdict === "reject") {
-      this.logger.info({ keepId: proposal.keep_id, missing: parsed.missing }, "consolidation: validator rejected merge");
-      return false;
+    if (!parsed || (parsed.verdict !== "approve" && parsed.verdict !== "reject")) {
+      this.logger.warn({ keepId: proposal.keep_id, reply: responseText.slice(0, 200) }, "consolidation: validator reply unreadable");
+      return "unparsed";
     }
-    return parsed.verdict === "approve";
+    if (parsed.verdict === "reject") this.logger.info({ keepId: proposal.keep_id, missing: parsed.missing }, "consolidation: validator rejected merge");
+    return parsed.verdict;
   }
 
   // Returns true only when the merge was actually applied. The caller used
@@ -489,7 +519,9 @@ export class LorebookConsolidationWorker {
   // this void call, so a guard-skip (e.g. a hallucinated keep_id that is a real
   // entry OUTSIDE the group) overwrote that real entry's vector with content it
   // doesn't contain. Gate the re-embed + counter on this boolean.
-  private applyMerge(userId: string, proposal: MergeProposal, group: MergeGroup, assertSource?: () => void, keyCaps?: KeyCapNotes): boolean {
+  /** `sceneWide` drops the scene-wide keys of a merge whose kept row is a record (events or archived). `onRefused`
+   *  hears a refusal by the guards for a character's entries and the size caps, which the run remembers. */
+  private applyMerge(userId: string, proposal: MergeProposal, group: MergeGroup, assertSource?: () => void, keyCaps?: KeyCapNotes, sceneWide?: SceneWideKeyNotes, onRefused?: (reason: string) => void): boolean {
     const now = new Date().toISOString();
 
     // Guard hallucinated IDs: every id must come from THIS candidate group
@@ -517,6 +549,13 @@ export class LorebookConsolidationWorker {
     // or `archived` would orphan it. Keep the target's own tag unless the
     // proposal names a tag one of the group's entries already carries.
     const tag = resolveMergeTag(keepRow.tag, proposal.tag, group);
+    // A character's Now entry keeps its role: the kept row is never renamed or retagged into a Now entry (the person
+    // would hold two, or a record would read as their present tense) nor out of one (the person would lose it).
+    if (isNowEntry({ name: proposal.name, tag }) !== isNowEntry(keepRow)) {
+      this.logger.warn({ keepId: proposal.keep_id, name: proposal.name, keptName: keepRow.name }, "consolidation: the merge would rename the kept row into or out of a character's Now entry — skipping merge");
+      onRefused?.(`the merge would rename "${keepRow.name}" into or out of a character's Now entry`);
+      return false;
+    }
 
     // Keep-update + remove-disables are ONE transaction: a kill
     // between them left merged content live beside still-enabled sources.
@@ -528,9 +567,14 @@ export class LorebookConsolidationWorker {
     // rule and LOREBOOK_MAX_KEYS; a binding cap is noted for the run
     // once the merge has landed.
     const mergedKeys = normalizeKeyList(proposal.keys);
+    // A merged record is never keyed on the player character or on a word every current scene contains. Measured
+    // here, before the write transaction opens; noted once the merge has landed.
+    const sceneWideFilter = sceneWide && isRecordTag(tag) ? sceneWide.measure.filterRecordKeys(mergedKeys.keys, matchOptionsOf(keepRow.matchOptionsJson)) : null;
+    const keys = sceneWideFilter ? sceneWideFilter.keys : mergedKeys.keys;
     // The sources' union, bounded like an editor's list.
     const mergedScope = normalizeKnownBy(proposal.known_by).knownBy;
     let heldIds: string[] | null = null;
+    let refused = null as string | null;
     const wrote = this.lorebook.transact(() => {
       assertSource?.();
       const changed = group.entries.filter((source) => {
@@ -544,6 +588,13 @@ export class LorebookConsolidationWorker {
       const removedRows = proposal.remove_ids
         .map((removeId) => this.lorebook.findById(userId, removeId))
         .filter((row): row is NonNullable<typeof row> => !!row && !row.isConstant && row.tag !== "threads");
+      // A character's Now entry keeps its core, and the merged entry stays within its cap, both read with the
+      // character's other entries as they stand now (the Now entry is not in the group, so this reads it inside the
+      // write).
+      const characters = this.lorebook.listEnabledForCampaign(userId, keepRow.campaignId ?? "").filter((row) => row.tag?.trim() === "characters");
+      const result = { name: proposal.name, tag, content: proposal.content };
+      refused = mergeOrphansNowEntry(characters, keepRow, removedRows, result) ?? mergeOverCap(characters, keepRow, removedRows, result);
+      if (refused) return false;
       // A confirmed offscreen marker on an absorbed row moves to the kept row
       // when that row has no comment of its own: the merged canon keeps
       // its provenance.
@@ -553,7 +604,7 @@ export class LorebookConsolidationWorker {
         name: proposal.name,
         tag,
         content: proposal.content,
-        keys: JSON.stringify(mergedKeys.keys),
+        keys: JSON.stringify(keys),
         knownBy: mergedScope ? JSON.stringify(mergedScope) : null,
         tokensEstimate: estimateTokens(proposal.content),
         ...(keepComment !== null ? { comment: keepComment } : {}),
@@ -577,8 +628,14 @@ export class LorebookConsolidationWorker {
         message: "consolidation merge held because source entries changed during generation — newer canon preserved", details: { entryIds: heldIds } });
       return false;
     }
+    if (refused) {
+      this.logger.warn({ keepId: proposal.keep_id, name: proposal.name, reason: refused }, "consolidation: merge refused — skipping merge");
+      onRefused?.(refused);
+      return false;
+    }
     if (!wrote) return false;
     keyCaps?.noteList(`${proposal.name} (${proposal.keep_id})`, mergedKeys);
+    if (sceneWideFilter) sceneWide?.note(`${proposal.name} (${proposal.keep_id})`, sceneWideFilter);
 
     this.logger.info({
       keepId: proposal.keep_id,
@@ -588,6 +645,51 @@ export class LorebookConsolidationWorker {
     }, "consolidation: merge applied");
     return true;
   }
+}
+
+/** A stored row as the merge's character checks read it. */
+type MergeRow = { id: string; name: string; tag: string | null; content: string };
+
+/** Why a merge would leave a character's Now entry without its core, or null when it would not. A core that has a Now
+ *  entry (among `characters`, the campaign's enabled characters entries as stored) keeps its place: kept, it stays a
+ *  characters entry under the same base name, and merged away, the merged entry must be one under its base name.
+ *  Otherwise "<Name> — Now" would be left under a name no core carries. Exported for tests. */
+export function mergeOrphansNowEntry(characters: readonly MergeRow[], keep: MergeRow, removed: readonly MergeRow[], result: { name: string; tag: string | null }): string | null {
+  const nowOfCore = new Map<string, MergeRow>();
+  for (const [now, core] of coresOfNowEntries(characters)) if (!nowOfCore.has(core.id)) nowOfCore.set(core.id, now);
+  for (const row of [keep, ...removed]) {
+    const now = nowOfCore.get(row.id);
+    if (now && (result.tag?.trim() !== "characters" || characterBaseKey(result.name) !== characterBaseKey(row.name))) {
+      return `"${row.name}" is the core of "${now.name}", and the merged entry "${result.name}" would not stay a characters entry under its name`;
+    }
+  }
+  return null;
+}
+
+/** Why a merge's result would pass its size cap, or null when it fits. A characters result is held to
+ *  `characterEntryCap` with its character's form after the merge, read from the campaign's enabled characters entries
+ *  (`characters`, as stored): a core beside a Now entry 6,000, that core and its Now entry 12,000 together, a kept Now
+ *  entry what its core leaves of 12,000, otherwise 12,000. Any other result is held to its tag's cap
+ *  (`entryCapForTag`). Exported for tests. */
+export function mergeOverCap(characters: readonly MergeRow[], keep: MergeRow, removed: readonly MergeRow[], result: { name: string; tag: string | null; content: string }): string | null {
+  const length = result.content.length;
+  if (result.tag?.trim() !== "characters") {
+    const cap = entryCapForTag(result.tag);
+    return cap !== null && length > cap ? `the merged entry would be ${length} characters, over the ${cap} its tag allows` : null;
+  }
+  const gone = new Set([keep.id, ...removed.map((row) => row.id)]);
+  const merged: MergeRow = { id: keep.id, name: result.name, tag: "characters", content: result.content };
+  const person = [...characters.filter((row) => !gone.has(row.id) && characterBaseKey(row.name) === characterBaseKey(result.name)), merged];
+  const form = characterForm(person);
+  const coreOf = coresOfNowEntries(person);
+  const cap = characterEntryCap(merged, form, coreOf.get(merged)?.content.length ?? 0);
+  if (length > cap) return `the merged entry would be ${length} characters, over its ${cap} cap`;
+  for (const [now, core] of coreOf) {
+    if (core === merged && now.content.length > characterEntryCap(now, form, length)) {
+      return `the merged core and its Now entry "${now.name}" would come to ${length + now.content.length} characters together, over ${CHARACTER_SINGLE_MAX_CHARS}`;
+    }
+  }
+  return null;
 }
 
 /** The comment a merged-away row keeps. It used to be
@@ -656,32 +758,33 @@ export function normalizeMergeProposal(parsed: Record<string, unknown>, group: M
   const knownByFromModel = Array.isArray(parsed.known_by)
     ? parsed.known_by.filter((n): n is string => typeof n === "string" && n.trim().length > 0)
     : null;
-  return { action: "merge", name, tag, content, keys, known_by: unionKnownBy(group), known_by_from_model: knownByFromModel, keep_id: keepId, remove_ids: removeIds };
+  const knownBy = sharedKnownBy(group);
+  if (knownBy === undefined) return null;
+  return { action: "merge", name, tag, content, keys, known_by: knownBy, known_by_from_model: knownByFromModel, keep_id: keepId, remove_ids: removeIds };
 }
 
-/** The merged entry's scope, computed from the SOURCES: null when any
- *  source is global (an unparseable or non-array scope counts as global — the
- *  entry was delivered unscoped), else the case-insensitive union of the
- *  sources' knowers, first sighting's casing kept. The prompt asks the model
- *  for the same rule; this makes it a server guarantee, like the archival
- *  worker's key union. Exported for tests. */
-export function unionKnownBy(group: MergeGroup): string[] | null {
-  const seen = new Set<string>();
-  const out: string[] = [];
+/** The knower list a merge of the group keeps, read from the SOURCES: null when every source is general knowledge
+ *  (no list, or a list naming nobody), the first source's list when every source names the same people (compared by
+ *  `knowerNameKey`), and undefined when they differ or a list cannot be read, which no merge may cross. The prompt
+ *  asks the model for the same; this makes it a server guarantee. Exported for tests. */
+export function sharedKnownBy(group: MergeGroup): string[] | null | undefined {
+  let shared: { names: string[]; keys: string } | null | undefined;
   for (const entry of group.entries) {
-    if (entry.knownBy == null) return null;
-    let names: unknown;
-    try { names = JSON.parse(entry.knownBy); } catch { return null; }
-    if (!Array.isArray(names)) return null;
-    for (const name of names) {
-      if (typeof name !== "string" || !name.trim()) continue;
-      const key = name.trim().toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(name.trim());
+    let names: string[] | null = null;
+    if (entry.knownBy != null) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(entry.knownBy); } catch { return undefined; }
+      if (parsed !== null) {
+        if (!Array.isArray(parsed) || parsed.some((name) => typeof name !== "string")) return undefined;
+        const written = (parsed as string[]).map((name) => name.trim()).filter(Boolean);
+        names = written.length > 0 ? written : null;
+      }
     }
+    const current = names ? { names, keys: [...new Set(names.map(knowerNameKey))].sort().join("\n") } : null;
+    if (shared === undefined) { shared = current; continue; }
+    if ((shared === null) !== (current === null) || (shared && current && shared.keys !== current.keys)) return undefined;
   }
-  return out;
+  return shared ? [...new Map(shared.names.map((name) => [knowerNameKey(name), name])).values()] : null;
 }
 
 /** The tag the merged entry keeps: the kept row's own tag, unless the

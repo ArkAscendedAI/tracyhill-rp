@@ -12,6 +12,7 @@ export function RegistrationVerificationPage() {
   const [code, setCode] = useState("");
   const [devCode, setDevCode] = useState(pending?.devVerificationCode ?? "");
   const verifyMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: verifyRegistration,
     onSuccess: (response) => {
       clearPendingRegistration();
@@ -19,6 +20,7 @@ export function RegistrationVerificationPage() {
     },
   });
   const resendMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: resendRegistration,
     onSuccess: (response) => {
       savePendingRegistration({

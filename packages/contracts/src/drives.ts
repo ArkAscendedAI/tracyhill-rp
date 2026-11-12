@@ -10,11 +10,10 @@ export const driveWantSchema = z.object({
   // appearance window otherwise. Rendered as urgency ("urgently; will act NOW").
   pressure: z.number().int().min(0).max(20).default(0),
   sinceTurn: z.number().int().min(0).nullable().default(null),
-  // On hold (2026-09-27): the want cannot be pursued right now because its object is out of the
+  // On hold: the want cannot be pursued right now because its object is out of the
   // character's reach — the person is away, the thing is gone, the matter sits in someone else's hands.
   // Pressure holds instead of climbing, and the agenda never renders it as something to act on this
-  // scene. An unreachable want at rising pressure is how the composer came to invent a warrant to bring
-  // a character back from out of state.
+  // scene. An unreachable want at rising pressure pushes the composer to invent a way to reach it.
   // Absent = not on hold, so every stored sheet and every existing writer stays valid.
   blocked: z.boolean().optional(),
 });
@@ -75,11 +74,9 @@ function clampList(value: unknown, max: number, path: string, clamped: string[])
  * entries. Returns the new sheet and the paths it shortened; anything it cannot
  * fix (wrong types, empty text) is left for driveSheetSchema to reject.
  *
- * Why: a sheet with ONE field over its limit used to read back as an entirely
- * EMPTY sheet (the lenient reader fell back to defaults for the whole sheet);
- * one character's worker-written sheet of 2026-07-31 had been served blank
- * since the limits arrived. Readers now clamp instead, and the write chokepoint
- * stores only clamped, valid sheets.
+ * Why: a reader that falls back to defaults on a failed parse would serve a
+ * sheet with ONE field over its limit as an entirely EMPTY sheet. Readers clamp
+ * instead, and the write chokepoint stores only clamped, valid sheets.
  */
 export function clampDriveSheet(raw: unknown): { sheet: unknown; clamped: string[] } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { sheet: raw, clamped: [] };
@@ -139,9 +136,8 @@ export const antagonistSchemeSchema = z.object({
 export type AntagonistScheme = z.infer<typeof antagonistSchemeSchema>;
 
 // Wizard drive-sheet seeds arrive from LLM generation with no length
-// validation, and the caps above throw at the approval chokepoint — which
-// used to 500 an entire campaign approval over one over-long string
-// (2026-08-09: a 310-char red line). Normalizers, not looser caps: the caps
+// validation, and the caps above throw at the approval chokepoint, where one
+// over-long string would fail an entire campaign approval. Normalizers, not looser caps: the caps
 // exist to keep per-turn agenda blocks selective. An over-cap list string
 // splits on "; " when every segment fits (a generated red line often packs
 // act + held-line into one string — the array shape wants them separate);
@@ -220,7 +216,7 @@ export const revertDriveRequestSchema = z.object({
 // A carried want at this pressure has gone unengaged for this many consecutive
 // drive updates; the composer renders it as "wants URGENTLY (will act on this
 // now)" from here up. It is the point where a want whose premise canon has
-// quietly settled turns into repeated behaviour (a lost bag one character kept
-// asking after for a week, 2026-09-26): the drive worker's canon check drops such
+// quietly settled turns into repeated behaviour (a character who keeps asking
+// after a matter the story already settled): the drive worker's canon check drops such
 // wants, and the agenda block notes any survivor in the turn's context notes.
 export const STALE_WANT_PRESSURE = 4;

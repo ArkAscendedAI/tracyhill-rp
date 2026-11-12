@@ -7,7 +7,12 @@ import type { UserRepository } from "../users/userRepository";
 import { ProviderConnectionRepository } from "./providerConnectionRepository";
 import type { RunnerAccountStatus, RunnerClient } from "./runnerClient";
 import { SERVER_SUBSCRIPTION_HOME } from "./serverConnectionRepository";
-import { buildSubscriptionsResponse, rowToStatus } from "./subscriptionStatus";
+import { buildSubscriptionsResponse, linkedStatus, rowToStatus } from "./subscriptionStatus";
+
+const SUBSCRIPTION_LABEL: Record<SubscriptionProvider, string> = {
+  claude: "Claude",
+  chatgpt: "ChatGPT",
+};
 
 const logger = createLogger("subscriptions");
 
@@ -15,22 +20,27 @@ const logger = createLogger("subscriptions");
 // the Providers dialog asks for a verified read (the CLI/app-server report the
 // truth; the row is the app's cache for gating).
 const VERIFY_MAX_AGE_MS = 60 * 60_000;
+// A verified list read does not start a check again for a sign-in whose check ended this recently: a client that reads
+// the list again while a status is `verifying` would otherwise restart a non-connected row's check on every read.
+const LIST_RECHECK_MS = 15_000;
 
 type PendingLogin = { loginId: string; expiresAt: number };
 
 /**
- * The app-side state machine over the runner's account routes
- * Never sees a token: the runner reports
- * loggedIn/email/plan from the official binaries, and this service records it.
+ * The app-side state machine over the runner's account routes. It never sees
+ * a token: the runner reports loggedIn/email/plan from the official binaries,
+ * and this service records it.
  */
 export class SubscriptionService {
   private readonly pendingLogins = new Map<string, PendingLogin>();
   // One verification per (user, provider) at a time: the dialog's card poll and
   // its list refresh can ask at the same moment, and a pending device-code login
-  // is consumed by whichever read reaches the runner first (production,
-  // 2026-09-25: the second read got "no pending sign-in" although the row had
-  // just been recorded connected). Concurrent callers share the in-flight result.
+  // is consumed by whichever read reaches the runner first (the second read
+  // would get "no pending sign-in" although the row had just been recorded
+  // connected). Concurrent callers share the in-flight result.
   private readonly inFlight = new Map<string, Promise<SubscriptionStatus>>();
+  // When each (user, provider) check last ended, for the verified list's pause between checks.
+  private readonly lastChecked = new Map<string, number>();
   // Counts finished logouts per (user, provider). A status check or a sign-in
   // completion that was still waiting on the runner when a logout finished must
   // not write its answer: the runner may have read the sign-in before the logout
@@ -57,31 +67,67 @@ export class SubscriptionService {
     private readonly now: () => string = () => new Date().toISOString(),
     // The pause between sign-out attempts; tests pass one that does not wait.
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    // The accounts' operator links (the per-account service only): a linked provider shows the source account's
+    // connection and refuses this account's own sign-in and sign-out.
+    private readonly links?: Pick<ProviderConnectionRepository, "linkFor" | "linkedSignIns">,
   ) {}
 
   get available(): boolean { return this.runner.configured; }
 
   list(userId: string): SubscriptionsResponse {
     this.assertUser(userId);
-    return buildSubscriptionsResponse(this.connections.listByUser(userId), this.available);
+    const response = buildSubscriptionsResponse(this.connections.listByUser(userId), this.available, this.links?.linkedSignIns(userId));
+    return {
+      claude: this.withVerifying(userId, response.claude),
+      chatgpt: this.withVerifying(userId, response.chatgpt),
+    };
   }
 
   status(userId: string, provider: SubscriptionProvider): SubscriptionStatus {
     this.assertUser(userId);
-    return rowToStatus(this.connections.find(userId, provider), provider, this.available);
+    const linked = this.links?.linkedSignIns(userId)[provider];
+    if (linked) return linkedStatus(linked, provider, this.available);
+    const status = this.withVerifying(userId, rowToStatus(this.connections.find(userId, provider), provider, this.available));
+    return status;
+  }
+
+  /**
+   * A verified read without the wait: the stored status at once, marked `verifying` while the runner checks the
+   * sign-in in the background (the check starts here when none runs). The client reads again until it is false; a
+   * device-code sign-in finished on the provider's page shows on the read after the check.
+   */
+  async checkInBackground(userId: string, provider: SubscriptionProvider): Promise<SubscriptionStatus> {
+    this.assertUser(userId);
+    this.startVerify(userId, provider);
+    await settleMoment();
+    return this.status(userId, provider);
+  }
+
+  /** The verified list without the wait: each connection whose check is due, and did not end moments ago, starts one in
+   *  the background. */
+  async listChecking(userId: string): Promise<SubscriptionsResponse> {
+    this.assertUser(userId);
+    const now = Date.now();
+    for (const provider of this.dueForCheck(userId)) {
+      if (now - (this.lastChecked.get(this.pendingKey(userId, provider)) ?? 0) < LIST_RECHECK_MS) continue;
+      this.startVerify(userId, provider);
+    }
+    await settleMoment();
+    return this.list(userId);
   }
 
   /** The runner's word on the sign-in, recorded; a pending ChatGPT device login is checked first. */
   async verify(userId: string, provider: SubscriptionProvider): Promise<SubscriptionStatus> {
     this.assertUser(userId);
-    if (!this.available) return this.status(userId, provider);
+    // A linked provider runs on the source account's sign-in, which that account's own reads verify.
+    if (!this.available || this.links?.linkFor(userId, provider)) return this.status(userId, provider);
     const key = this.pendingKey(userId, provider);
     // Shared within one sign-in attempt only: a newer attempt's read must
     // neither wait on nor take a cancelled attempt's runner check.
     const flightKey = `${key}#${this.attempts.get(key) ?? 0}`;
     const running = this.inFlight.get(flightKey);
     if (running) return running;
-    const task = this.verifyNow(userId, provider).finally(() => { this.inFlight.delete(flightKey); });
+    const task = this.verifyNow(userId, provider).finally(() => { this.inFlight.delete(flightKey); this.lastChecked.set(key, Date.now()); });
     this.inFlight.set(flightKey, task);
     return task;
   }
@@ -146,26 +192,47 @@ export class SubscriptionService {
     return this.recordAccount(userId, provider, reported, existing.status !== "connected");
   }
 
-  /** Every recorded connection, re-verified when its last check is older than an hour. */
+  /** Every recorded connection, re-verified when its last check is older than an hour, once the checks have ended. */
   async listVerified(userId: string): Promise<SubscriptionsResponse> {
     this.assertUser(userId);
-    if (!this.available) return this.list(userId);
-    for (const provider of SUBSCRIPTION_PROVIDERS) {
+    for (const provider of this.dueForCheck(userId)) await this.verify(userId, provider);
+    return this.list(userId);
+  }
+
+  /** The providers whose recorded connection (or pending sign-in) a verified read checks now. */
+  private dueForCheck(userId: string): SubscriptionProvider[] {
+    if (!this.available) return [];
+    return SUBSCRIPTION_PROVIDERS.filter((provider) => {
+      if (this.links?.linkFor(userId, provider)) return false;
       const row = this.connections.find(userId, provider);
       const pending = this.pendingLogins.has(this.pendingKey(userId, provider));
-      if (!row && !pending) continue;
+      if (!row && !pending) return false;
       // Connected rows are re-checked hourly; any other recorded row is checked
       // on every verified read (cheap: the runner answers without spawning
       // anything for a user who has no credential home).
       const age = row?.status === "connected" && row.verifiedAt ? Date.now() - Date.parse(row.verifiedAt) : Number.POSITIVE_INFINITY;
-      if (pending || !Number.isFinite(age) || age > VERIFY_MAX_AGE_MS) await this.verify(userId, provider);
-    }
-    return this.list(userId);
+      return pending || !Number.isFinite(age) || age > VERIFY_MAX_AGE_MS;
+    });
+  }
+
+  /** Starts the runner's check of the sign-in without waiting for it; a check already running is the one. */
+  private startVerify(userId: string, provider: SubscriptionProvider) {
+    if (!this.available || this.links?.linkFor(userId, provider)) return;
+    void this.verify(userId, provider).catch((error: unknown) => {
+      logger.warn({ userId, provider, reason: error instanceof Error ? error.message : String(error) }, "subscription check in the background failed");
+    });
+  }
+
+  /** The status, marked `verifying` while the current sign-in attempt's check runs. */
+  private withVerifying(userId: string, status: SubscriptionStatus): SubscriptionStatus {
+    const key = this.pendingKey(userId, status.provider);
+    return { ...status, verifying: this.inFlight.has(`${key}#${this.attempts.get(key) ?? 0}`) };
   }
 
   async startLogin(userId: string, provider: SubscriptionProvider, method?: string): Promise<SubscriptionLoginStartResponse> {
     this.assertUser(userId);
     this.assertAvailable();
+    this.assertNotLinked(userId, provider);
     // A connected row refuses a new sign-in. Neither
     // card offers Connect on one, so this is a stale card, another device or a
     // direct call. The row used to stay connected, so that card's poll ended at
@@ -178,8 +245,7 @@ export class SubscriptionService {
     this.pendingLogins.set(this.pendingKey(userId, provider), { loginId: started.loginId, expiresAt: Date.parse(started.expiresAt) || Date.now() + 10 * 60_000 });
     // A new sign-in replaces a lapsed one: an expired row reads "disconnected"
     // from here on, so a client polling the pending sign-in never takes the old
-    // expiry for its result (the web card and Android 1.2.0 stopped on it
-    // and dropped the device code). A connected row never gets here.
+    // expiry for its result and drops the device code. A connected row never gets here.
     this.connections.upsert(userId, provider, { status: "disconnected", lastError: null }, this.now());
     return {
       provider,
@@ -194,6 +260,9 @@ export class SubscriptionService {
   async completeLogin(userId: string, provider: SubscriptionProvider, loginId: string, code?: string): Promise<SubscriptionStatus> {
     this.assertUser(userId);
     this.assertAvailable();
+    // A login id is the account's own only when it is the one its latest start returned. With no record (the API
+    // restarted mid-sign-in) the runner's own owner check decides.
+    if (this.isOtherLogin(userId, provider, loginId)) throw new HttpError(404, "No sign-in with that id is waiting. Start again.");
     // A completion that lands after a logout or a newer attempt answers the current status and writes
     // nothing: its error or outcome belongs to a sign-in the user has left.
     const stale = this.staleSince(userId, provider);
@@ -218,6 +287,8 @@ export class SubscriptionService {
 
   async cancelLogin(userId: string, provider: SubscriptionProvider, loginId: string): Promise<SubscriptionStatus> {
     this.assertUser(userId);
+    // A cancel naming a login that is not the account's latest leaves the waiting sign-in alone.
+    if (this.isOtherLogin(userId, provider, loginId)) return this.status(userId, provider);
     this.bumpAttempt(userId, provider);
     this.pendingLogins.delete(this.pendingKey(userId, provider));
     if (this.available) {
@@ -227,9 +298,15 @@ export class SubscriptionService {
     return this.status(userId, provider);
   }
 
+  private isOtherLogin(userId: string, provider: SubscriptionProvider, loginId: string): boolean {
+    const pending = this.pendingLogins.get(this.pendingKey(userId, provider));
+    return Boolean(pending && pending.loginId !== loginId);
+  }
+
   /** The provider's own logout (revokes) through the runner, then the record goes. */
   async logout(userId: string, provider: SubscriptionProvider): Promise<SubscriptionStatus> {
     this.assertUser(userId);
+    this.assertNotLinked(userId, provider);
     this.pendingLogins.delete(this.pendingKey(userId, provider));
     if (this.available) await this.runner.logout(userId, provider);
     this.connections.delete(userId, provider);
@@ -263,7 +340,7 @@ export class SubscriptionService {
     if (removed > 0) {
       recordSystemEvent({
         userId: "__system__", source: "provider_keys", severity: "info",
-        message: `removed the Claude and ChatGPT sign-ins of ${removed} deleted account${removed === 1 ? "" : "s"} from the subscription runner`,
+        message: `removed the subscription sign-ins of ${removed} deleted account${removed === 1 ? "" : "s"} from the subscription runner`,
       });
     }
     return removed;
@@ -280,7 +357,7 @@ export class SubscriptionService {
         logger.warn({ userId, provider, reason }, "subscription sign-out of a deleted account failed");
         recordSystemEvent({
           userId: "__system__", source: "provider_keys", severity: "error",
-          message: `the ${provider === "claude" ? "Claude" : "ChatGPT"} sign-in of a deleted account could not be removed from the subscription runner (${reason.slice(0, 160)}); the API retries at its next start`,
+          message: `the ${SUBSCRIPTION_LABEL[provider]} sign-in of a deleted account could not be removed from the subscription runner (${reason.slice(0, 160)}); the API retries at its next start`,
           details: { deletedUserId: userId, provider },
         });
       }
@@ -335,7 +412,19 @@ export class SubscriptionService {
     if (!this.available) throw new HttpError(503, "Subscription sign-in is not available on this server");
   }
 
+  /** A linked provider is the source account's sign-in: this account neither signs in to it nor out of it. */
+  private assertNotLinked(userId: string, provider: SubscriptionProvider) {
+    const link = this.links?.linkFor(userId, provider);
+    if (link) throw new HttpError(409, `This account uses ${link.sourceUsername}'s ${SUBSCRIPTION_LABEL[provider]} sign-in. An administrator can change that.`);
+  }
+
   private assertUser(userId: string) {
     if (!this.users.findById(userId)) throw new HttpError(401, "user not found");
   }
+}
+
+/** One turn of the event loop: a check that needed no runner call (no recorded row, a linked sign-in) has ended by
+ *  then, so its status does not read `verifying`. */
+function settleMoment(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }

@@ -51,11 +51,8 @@ const modelIdDial = <S extends z.ZodTypeAny>(schema: S) => z.preprocess(blankIsI
 // Admin: Server settings → New sessions (servers that predate the change keep 1 and 0 there).
 export const contextSettingsSchema = z.object({
   mode: contextModeSchema.default("hybrid"),
-  // Ceiling raised 50k -> 200k (2026-07-31). The old 50,000 had no
-  // basis: it entered in the V3 scaffolding commit d770ba9 (2026-05-01) against a
-  // plan that specified a "token slider, 0–8000" with a default of 4,000, and was
-  // never revisited while one campaign's lorebook grew to 822 entries / 325k tokens.
-  // At that size a 32k budget covers ~10% of the lorebook per turn, and the model
+  // The ceiling is 200,000 so that a large lorebook can be covered: a 32k budget
+  // covers about a tenth of a 325k-token lorebook per turn, and the model then
   // starts inventing causes for conditions it can see in the transcript but cannot
   // explain from context.
   //
@@ -72,20 +69,30 @@ export const contextSettingsSchema = z.object({
   // tail, which is never trimmed — on a long campaign that tail alone can be half
   // the context. Measure input+cache_read+cache_write per turn before raising it.
   //
-  // 16,000 is THE default (2026-09-02). It was two-valued for four months: this
-  // schema said 4,000 while contextEngine.buildDefaults() resolved 16,000, so
-  // the web Engine panel and Android displayed a quarter of the reservation the
-  // server actually made. The Zod defaults are now the single source — see
+  // 42,000 is the default since 2026-10-02 (16,000 before it; migration 0092
+  // kept that value in every existing session). It was two-valued for four
+  // months before 2026-09-02: this schema said 4,000 while
+  // contextEngine.buildDefaults() resolved 16,000, so the web Engine panel and
+  // Android displayed a quarter of the reservation the server actually made. The
+  // Zod defaults are now the single source — see
   // CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS below, which the engine spreads.
   retrievalBudgetTokens: z.number().int().min(0).max(200000).default(42000),
-  // Thread guarantee is a TOKEN cap, not a count (2026-09-25). An activated
+  // Thread guarantee is a TOKEN cap, not a count. An activated
   // thread entry is guaranteed at full size, but only while the promoted set
   // stays under this many estimator tokens; the rest compete for the budget
-  // like everything else. The old cap was "8 entries"; on one long campaign the eight
-  // largest thread entries summed to 47,675 tokens against a 42,000 budget, so
-  // one crowded turn could starve every scored entry. 6,000 ≈ five or six
+  // like everything else. A count would not bound the size: a handful of large
+  // thread entries can exceed the whole retrieval budget, and one crowded turn
+  // would starve every scored entry. 6,000 ≈ five or six
   // threads at the tracker's field caps (~1,100 tokens each).
   threadGuaranteeTokens: z.number().int().min(0).max(50000).default(6000),
+  // The present-character guarantee as a TOKEN cap. 0, the default, guarantees every present
+  // character's entries at full size. Above 0, when the present characters' entries
+  // come to more than this, they are ranked by how much the next reply needs them (the researcher's order, or a
+  // mention-based one when it is off or gives none) and guaranteed in that order while they fit, the first-ranked
+  // always; the rest compete for the retrieval budget at the sticky level (900), behind every semantic hit and the
+  // keyword hits whose matched keys, fresh mention and recency add up to more. In a crowded scene the
+  // guaranteed entries can take more than half of the retrieval budget, which is what the cap is for.
+  scenePresentGuaranteeTokens: z.number().int().min(0).max(200000).default(0),
   semanticTopK: z.number().int().min(1).max(50).default(20),
   semanticThreshold: z.number().min(0).max(1).default(0.25),
   // Effective minimum 1 (2026-09-02): the engine's global scan buffer was built
@@ -110,7 +117,7 @@ export const contextSettingsSchema = z.object({
   // outside the contract and the Engine dialog
   // ever read them, so the switch and the cadence changed nothing. Diffs enqueue
   // on pipelineAutoEnabled and rollingDiffCharThreshold, and "All workers" is how
-  // to stop them. The web stopped reading them in f4b9ca57 and Android 1.1.8 stops
+  // to stop them. The web no longer reads them and Android 1.1.8 stops
   // sending them; 1.1.7 still sends both, and unknown keys are stripped, so its
   // saves stay valid. Stored rows keep the dead keys; no reader looks at them.
   rollingModel: modelIdDial(z.string().default("claude-haiku-4-5-bridge")),
@@ -126,11 +133,12 @@ export const contextSettingsSchema = z.object({
   npcAgendaEnabled: z.boolean().default(true),
   npcInitiative: z.enum(["subtle", "normal", "assertive"]).default("normal"),
   driveModel: modelIdDial(z.string().default("claude-sonnet-4-6-bridge")),
-  // Phase 2 — world tick (manual offscreen simulation). autoApply skips review.
+  // World tick (offscreen simulation), run by hand or on the Dramatist's cadence. worldTickAutoApply applies a
+  // hand-run tick without review; an automatic tick applies itself whenever its canon check completes.
   worldTickModel: modelIdDial(z.string().default("claude-sonnet-4-6-bridge")),
   worldTickAutoApply: z.boolean().default(true),
-  // Dramatist automation is opt-in for existing campaigns. Wizard approval
-  // explicitly stamps true for new campaigns; a missing legacy key stays off.
+  // Dramatist automation, on by default. Migration 0092 wrote the earlier default (off) into every session
+  // saved without this key, so sessions from before it keep the setting they ran with.
   dramatistEnabled: z.boolean().default(true),
   dramatistModel: modelIdDial(z.string().default("claude-sonnet-4-6-bridge")),
   tickEveryNthRollingDiff: z.number().int().min(1).max(20).default(4),
@@ -138,10 +146,12 @@ export const contextSettingsSchema = z.object({
   // Reasoning effort for EVERY passive pipeline worker call (rolling diff,
   // tracker, drives, ticks/Dramatist, consolidation, archival, recap, audits,
   // rulings, sysprompt reviewer). "model-max" = the top rung of whichever
-  // model each worker uses, the max-reasoning default. Applies to
-  // effort-ladder providers (CodexBridge/OpenAI/xAI); Claude-bridge workers
-  // are governed by their thinkingMode conventions and toggle-thinking
-  // providers by their on/off toggle — see workerEffortFor in model-catalog.
+  // model each worker uses, the max-reasoning default. Applies to every
+  // model with an effort ladder (CodexBridge, OpenAI, xAI, Google's Gemini
+  // 3.x, Kimi K3, GLM and the rest) except Anthropic's models and the Claude
+  // bridges, which are sent no effort and think at their own default, and
+  // toggle-thinking models, which their on/off toggle governs; see
+  // workerEffortFor in model-catalog.
   workerEffort: z.enum(["model-max", "xhigh", "high", "medium", "low"]).default("model-max"),
   pipelineAutoEnabled: z.boolean().default(true),
   rollingDiffCharThreshold: z.number().int().min(1000).max(200000).default(17000),
@@ -156,6 +166,9 @@ export const contextSettingsSchema = z.object({
   // entry-change cadence, auto FULL on a rare one.
   auditModel: modelIdDial(z.string().default("claude-opus-4-6-bridge")),
   auditAutoEnabled: z.boolean().default(true),
+  // Automatic FULL audits have their own switch, off by default: a first full audit of a long
+  // campaign reads its whole transcript one window at a time, hours at max effort.
+  auditAutoFullEnabled: z.boolean().default(false),
   auditQuickEveryNChanges: z.number().int().min(10).max(1000).default(50),
   auditFullEveryNChanges: z.number().int().min(50).max(5000).default(300),
   // `previewEnabled` (a dial with no reader) was removed 2026-09-02 once the
@@ -163,6 +176,10 @@ export const contextSettingsSchema = z.object({
   // campaign turn regardless. Unknown keys from older clients are stripped.
   disabledEntryIds: z.array(z.string()).default([]),
   playerCharacterKeys: z.array(z.string()).default([]),
+  // Perspective switching: the player plays one of the campaign's characters at a time and changes character from the
+  // composer, where a button names the character played and opens the switch. Off by default; the wizard turns it on at
+  // approval when the conversation has the player play more than one character. The web reads it; the engine does not.
+  perspectiveSwitching: z.boolean().default(false),
   // ── Grit contract ──────────────────────────────────────────────────────────
   // Two ORTHOGONAL dials. Conflating them loses control: an antagonist can decide
   // to do something terrible (stance) while the prose still fades to black
@@ -211,14 +228,13 @@ export const contextSettingsSchema = z.object({
   //   relaxed  a segment every other tick — long quiet stretches
   //   chaotic  0-3 segments, decoupled from the cycle
   storytellerPacing: z.enum(["steady", "relaxed", "chaotic"]).default("steady"),
-  // ─── Phase 7 producers ─────────────────────────────────────────────────────
-  // Phases 3-6 shipped with every CONSUMER wired and no producer, so the state
-  // tables could only ever be empty: threats were burned but never armed,
-  // consequences read but never written, clocks advanced but never created. These
-  // dials own the writers. All THREE are gated on worldStance >= 2 in code, so
-  // they stay inert at the shipped default exactly like the rest of the system —
-  // defaulting them ON is what makes them real the moment the owner dials up,
-  // instead of being one more thing that silently does nothing.
+  // ─── Adversarial state producers ───────────────────────────────────────────
+  // The writers of the adversarial state tables: without them threats are burned
+  // but never armed, consequences read but never written, clocks advanced but
+  // never created. All THREE are gated on worldStance >= 2 in code: inert at
+  // stances 0 and 1, live at the default stance of 4. Defaulting them ON is what makes
+  // them real wherever the stance allows, instead of being one more thing that
+  // silently does nothing.
   //
   // Reads the finished turn and writes threats, consequences and grudges. Deaths
   // pass an adversarial refute gate first; nothing here ever raises trust,
@@ -239,7 +255,7 @@ export const contextSettingsSchema = z.object({
   // (2026-09-09): the Agent SDK can take fastMode as a session
   // setting, but it bills usage credits at the direct fast rate and only exists
   // on Opus 4.8/5. OpenAI models are governed by openaiFastModeEnabled below.
-  // Default OFF on every new session per project policy.
+  // Default OFF on every new session.
   fastModeEnabled: z.boolean().default(false),
   // OpenAI fast mode (2026-09-09). ONE switch for every OpenAI channel: the composer, the per-turn
   // helpers (HyDE, researcher, scene validator, presence, world-state,
@@ -253,7 +269,7 @@ export const contextSettingsSchema = z.object({
   // is outside this dial (it runs before any session exists). Default ON since 2026-10-02 (head of this schema);
   // sessions that predate it were pinned to their old value.
   openaiFastModeEnabled: z.boolean().default(true),
-  // ── Character Engine (2026-08-30, mined from the Realistic Frankenstein 2.0 preset) ──────────────
+  // ── Character Engine (adapted from the SillyTavern preset "Realistic Frankenstein 2.0") ─────────
   // Unlike the grit dials these default ON. They target two problems: bland interchangeable character
   // voices and AI-slop prose.
   //
@@ -269,14 +285,13 @@ export const contextSettingsSchema = z.object({
   // NEUTRAL legitimizes the quiet turn; settled work (contests, beats,
   // antagonist decisions) floors it to STEADY in code.
   sceneTempoEnabled: z.boolean().default(true),
-  // ── Content Honesty / decensor stack (2026-08-30, same Realistic Frankenstein source preset) ──────
-  // The refusal-prevention layer for the models that need it: consent/scope
-  // system section + a synthetic first-person assistant consent turn (the
-  // mechanism is the ROLE — system-text-only scored 0/8 in the battery) + a
-  // recency-end scope reminder. Default ON like the other 2026-08-30 additions,
-  // but structurally GATED (contentHonestyApplies): fires only on Google and
-  // Kimi-K3 composers — Anthropic sessions never see it. Validated at 95%
-  // pooled (38/40) on the battery's hardest classes.
+  // ── Content Honesty (adapted from the same preset) ──────────────────────────────────────────────
+  // The refusal-prevention stack for the models that need it: a system section
+  // that states the fiction's scope, a first-person block in the assistant role
+  // (the role is the mechanism: the same wording as system text alone does not
+  // work) and a scope reminder at the recency end. Default ON, but GATED in code
+  // (contentHonestyApplies): it fires only on Google and Kimi K3 composers, and
+  // Anthropic sessions never see it.
   contentHonestyEnabled: z.boolean().default(true),
 });
 export type ContextSettings = z.infer<typeof contextSettingsSchema>;
@@ -292,6 +307,37 @@ export const CONTEXT_ADMIN_ONLY_DIALS = [
   "worldStateExtractionEnabled", "worldStateModel", "contestedOutcomesEnabled",
 ] as const satisfies readonly (keyof ContextSettings)[];
 export type ContextAdminOnlyDial = (typeof CONTEXT_ADMIN_ONLY_DIALS)[number];
+
+/** The dials that bound what the composer sends in one turn. Neither can usefully exceed what the session's model
+ *  takes in a turn, so the Engine dialog holds them under it and the API caps a saved value at it. */
+export const MODEL_WINDOW_DIALS = ["contextBudgetTokens", "retrievalBudgetTokens"] as const satisfies readonly (keyof ContextSettings)[];
+export type ModelWindowDial = (typeof MODEL_WINDOW_DIALS)[number];
+
+/** What a model takes in one turn: its window less its longest reply, the composer's own rule for fitting a turn
+ *  (`windowConversation`), or null when the model's window is unknown. Catalog models name the reply `maxOutputTokens`,
+ *  custom-endpoint models and the API's resolved config `maxOut`. */
+export function modelTurnBudget(model: { ctx?: number | null; maxOutputTokens?: number | null; maxOut?: number | null } | null | undefined): number | null {
+  const ctx = model?.ctx;
+  if (!ctx || ctx <= 0) return null;
+  const budget = ctx - (model?.maxOutputTokens ?? model?.maxOut ?? 0);
+  return budget > 0 ? budget : null;
+}
+
+/** A dial value as the model can honor it: at most the model's turn budget. */
+export function effectiveWindowDial(value: number, turnBudget: number | null): number {
+  return turnBudget == null ? value : Math.min(value, turnBudget);
+}
+
+/** A settings patch with each model-window dial it carries at most the model's turn budget. */
+export function capModelWindowDials<T extends Record<string, unknown>>(patch: T, turnBudget: number | null): T {
+  if (turnBudget == null) return patch;
+  const capped: Record<string, unknown> = { ...patch };
+  for (const dial of MODEL_WINDOW_DIALS) {
+    const value = capped[dial];
+    if (typeof value === "number" && value > turnBudget) capped[dial] = turnBudget;
+  }
+  return capped as T;
+}
 
 // The EFFECTIVE per-session defaults — what a session with no override actually
 // runs at. Single-sourced from the Zod `.default()` values above (2026-09-02):
@@ -313,7 +359,15 @@ export const CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS: Readonly<ContextSettings> = Ob
 // `.partial()` alone a blank would have pinned the shipped default instead.
 const inheritOnUpdate = z.preprocess(blankIsInherit, z.string().optional());
 const updateModelDials = Object.fromEntries(CONTEXT_MODEL_ID_DIALS.map((dial) => [dial, inheritOnUpdate])) as Record<ContextModelIdDial, typeof inheritOnUpdate>;
-export const contextSettingsUpdateSchema = contextSettingsSchema.partial().extend(updateModelDials);
+// The two window dials take null on the update path the same way: the key survives as `undefined` and the stored
+// override is cleared, so the dial follows the default (the API keeps a retrieval budget the model cannot take at the
+// model's limit). No other number dial accepts null.
+const clearOnNull = (dial: z.ZodNumber) => z.preprocess((value) => (value === null ? undefined : value), dial.optional());
+const updateWindowDials = {
+  contextBudgetTokens: clearOnNull(contextSettingsSchema.shape.contextBudgetTokens.removeDefault()),
+  retrievalBudgetTokens: clearOnNull(contextSettingsSchema.shape.retrievalBudgetTokens.removeDefault()),
+} satisfies Record<ModelWindowDial, unknown>;
+export const contextSettingsUpdateSchema = contextSettingsSchema.partial().extend(updateModelDials).extend(updateWindowDials);
 export type ContextSettingsUpdate = z.infer<typeof contextSettingsUpdateSchema>;
 
 export const contextPreviewEntrySchema = z.object({
@@ -329,6 +383,10 @@ export const contextPreviewEntrySchema = z.object({
   score: z.number(),
   tokenCost: z.number().int(),
   included: z.boolean(),
+  // Set on the present characters' rows when the present-character cap applied that turn (2026-10-09): true for an
+  // entry the cap guaranteed, false for one that competed for the retrieval budget. Absent on every other row and
+  // turn, so a client that does not know it reads the rows as before.
+  presentGuaranteed: z.boolean().optional(),
 });
 export type ContextPreviewEntry = z.infer<typeof contextPreviewEntrySchema>;
 
@@ -400,7 +458,7 @@ export const embeddingRebuildRequestSchema = z.object({
 });
 export type EmbeddingRebuildRequest = z.infer<typeof embeddingRebuildRequestSchema>;
 
-/** Response of `/api/context/embeddings/rebuild`. */
+/** Result of the `embeddings` API job started by `POST /api/context/embeddings/rebuild-jobs`. */
 export const embeddingRebuildResponseSchema = z.object({ indexed: z.number().int(), total: z.number().int() });
 export type EmbeddingRebuildResponse = z.infer<typeof embeddingRebuildResponseSchema>;
 

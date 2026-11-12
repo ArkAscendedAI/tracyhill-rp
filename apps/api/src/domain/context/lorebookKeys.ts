@@ -15,7 +15,7 @@ import { LOREBOOK_KEY_MAX_CHARS, LOREBOOK_MAX_KEYS } from "@tracyhill-rp/contrac
  * Case: keys are deduplicated case-insensitively, keeping the first spelling.
  * The matcher lowercases both sides unless an entry opts into case-sensitive
  * matching, and scoring counts distinct lowercased keys, so for every entry
- * that matches case-insensitively (all of production on 2026-09-29) dropping a
+ * that matches case-insensitively (the default) dropping a
  * case-duplicate changes nothing a turn sees.
  */
 

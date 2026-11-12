@@ -51,19 +51,55 @@ export function lorebookTagOptions(tags: string[] | undefined, tagFilter: string
 //                  (the canon marker) and keep their edits.
 //   stale        — unsaved edits AND a newer row: leave the draft, tell them.
 //   none         — nothing changed, or no row is loaded.
-// `listTexts` is the text each list field was seeded with: an update sends a list only when its text
-// differs from it.
-export type EditorSeed = { id: string; updatedAt: string; comment: string | null; fieldsFingerprint: string; listTexts: SeededListTexts };
+// `listTexts` is the text each list field was seeded with, and `fields` every field as seeded: an update sends only
+// the fields whose value differs from the seeded one, with `updatedAt` as its precondition.
+export type EditorSeed = { id: string; updatedAt: string; comment: string | null; fieldsFingerprint: string; listTexts: SeededListTexts; fields: EditorFieldValues };
 export type EditorResyncPlan = "seed" | "reseed" | "comment-only" | "stale" | "none";
 
 type EditorRow = Pick<LorebookEntry, "id" | "updatedAt" | "comment"> & Partial<LorebookEntry>;
 function fieldsFingerprint(entry: EditorRow): string {
   return JSON.stringify([entry.name, entry.content, entry.keys, entry.keysSecondary, entry.tag, entry.position,
-    entry.insertionOrder, entry.scanDepth, entry.selectiveLogic, entry.probability, entry.isConstant, entry.isEnabled,
+    entry.insertionOrder, entry.scanDepth, entry.scanDepthOverride, entry.selectiveLogic, entry.probability, entry.isConstant, entry.isEnabled,
     entry.sticky, entry.cooldown, entry.delay, entry.excludeRecursion, entry.preventRecursion, entry.delayUntilRecursion, entry.knownBy, entry.matchOptions]);
 }
 export function makeEditorSeed(entry: EditorRow): EditorSeed {
-  return { id: entry.id, updatedAt: entry.updatedAt, comment: entry.comment, fieldsFingerprint: fieldsFingerprint(entry), listTexts: listTextsOf(entry) };
+  return { id: entry.id, updatedAt: entry.updatedAt, comment: entry.comment, fieldsFingerprint: fieldsFingerprint(entry), listTexts: listTextsOf(entry), fields: editorFieldsOf(entry) };
+}
+
+/** The editor's fields for a new entry (the contract's defaults). */
+export const NEW_ENTRY_FIELDS: EditorFieldValues = {
+  name: "", content: "", tag: "", comment: "", keys: "", keysSecondary: "",
+  position: "before_main", insertionOrder: 100, scanDepth: 4, scanDepthOverride: false, selectiveLogic: "and_any", probability: 100,
+  isConstant: false, isEnabled: true, sticky: 0, cooldown: 0, delay: 0,
+  excludeRecursion: false, preventRecursion: false, delayUntilRecursion: false, knownBy: "",
+};
+
+/** The editor's fields as seeded from a stored row (each list as the text the editor shows). */
+export function editorFieldsOf(entry: Partial<LorebookEntry>): EditorFieldValues {
+  const lists = listTextsOf(entry);
+  const d = NEW_ENTRY_FIELDS;
+  return {
+    name: entry.name ?? d.name, content: entry.content ?? d.content, tag: entry.tag ?? "", comment: entry.comment ?? "",
+    keys: lists.keys, keysSecondary: lists.keysSecondary, position: entry.position ?? d.position,
+    insertionOrder: entry.insertionOrder ?? d.insertionOrder, scanDepth: entry.scanDepth ?? d.scanDepth,
+    scanDepthOverride: entry.scanDepthOverride ?? d.scanDepthOverride, selectiveLogic: entry.selectiveLogic ?? d.selectiveLogic,
+    probability: entry.probability ?? d.probability, isConstant: entry.isConstant ?? d.isConstant, isEnabled: entry.isEnabled ?? d.isEnabled,
+    sticky: entry.sticky ?? d.sticky, cooldown: entry.cooldown ?? d.cooldown, delay: entry.delay ?? d.delay,
+    excludeRecursion: entry.excludeRecursion ?? d.excludeRecursion, preventRecursion: entry.preventRecursion ?? d.preventRecursion,
+    delayUntilRecursion: entry.delayUntilRecursion ?? d.delayUntilRecursion, knownBy: lists.knownBy,
+  };
+}
+
+/**
+ * The person's edits carried onto a newer row: every field they changed from the seed keeps their value, every other
+ * field takes the newer row's. Seeded from that row, the next save then sends only their changes.
+ */
+export function rebaseEdits(fields: EditorFieldValues, seed: EditorSeed, row: Partial<LorebookEntry>): EditorFieldValues {
+  const next: Record<string, unknown> = { ...editorFieldsOf(row) };
+  for (const key of Object.keys(fields) as Array<keyof EditorFieldValues>) {
+    if (fields[key] !== seed.fields[key]) next[key] = fields[key];
+  }
+  return next as EditorFieldValues;
 }
 
 export function planEditorResync(
@@ -97,9 +133,15 @@ export function bulkKeysProblem(keys: readonly string[]): string | null {
 // campaign A's ids — and the server applied them (its own half of the fix
 // scopes the route by campaign). Ids the current list does not contain are
 // reported, never sent.
-export function effectiveBulkSelection(selected: ReadonlySet<string>, loaded: ReadonlyArray<{ id: string }>): { ids: string[]; hidden: number } {
-  const ids = loaded.filter((entry) => selected.has(entry.id)).map((entry) => entry.id);
-  return { ids, hidden: selected.size - ids.length };
+export function effectiveBulkSelection(
+  selected: ReadonlySet<string>,
+  loaded: ReadonlyArray<{ id: string; name?: string; tag?: string | null; isConstant?: boolean }>,
+): { ids: string[]; hidden: number; trackerOwned: number } {
+  const onScreen = loaded.filter((entry) => selected.has(entry.id));
+  // The thread tracker's entries are left out: it rewrites them from its ledger, and the server leaves them alone too.
+  const owned = new Set(onScreen.filter((entry) => entry.name !== undefined && trackerOwnership({ name: entry.name, tag: entry.tag ?? null, isConstant: entry.isConstant ?? false }) !== null).map((entry) => entry.id));
+  const ids = onScreen.filter((entry) => !owned.has(entry.id)).map((entry) => entry.id);
+  return { ids, hidden: selected.size - onScreen.length, trackerOwned: owned.size };
 }
 
 /**
@@ -181,10 +223,10 @@ export function knownBySurvivesTextEdit(knownBy: ReadonlyArray<string> | null | 
 
 /**
  * Whether the thread tracker owns an entry: "index" for the
- * constant Thread Index, whose comment holds the tracker's whole ledger (64k to 182k characters
- * on production) and whose text is re-rendered from it on every run; "thread" for a per-thread
- * entry the tracker rewrites when that thread changes. The editor shows both read-only: a save
- * of the index failed on the comment cap, and any edit would be overwritten by the next run.
+ * constant Thread Index, whose comment holds the tracker's whole ledger (far longer than an editor's
+ * comment may be on a long campaign) and whose text is re-rendered from it on every run; "thread" for a
+ * per-thread entry the tracker rewrites when that thread changes. The editor shows both read-only: the
+ * next run would overwrite any edit.
  */
 export function trackerOwnership(entry: Pick<LorebookEntry, "name" | "tag" | "isConstant">): "index" | "thread" | null {
   if (entry.isConstant && entry.name === THREAD_INDEX_ENTRY_NAME) return "index";
@@ -196,7 +238,7 @@ export function trackerOwnership(entry: Pick<LorebookEntry, "name" | "tag" | "is
 /** The editor's field state, as typed (text fields raw, before trimming and splitting). */
 export type EditorFieldValues = {
   name: string; content: string; tag: string; comment: string; keys: string; keysSecondary: string;
-  position: string; insertionOrder: number; scanDepth: number; selectiveLogic: string; probability: number;
+  position: string; insertionOrder: number; scanDepth: number; scanDepthOverride: boolean; selectiveLogic: string; probability: number;
   isConstant: boolean; isEnabled: boolean; sticky: number; cooldown: number; delay: number;
   excludeRecursion: boolean; preventRecursion: boolean; delayUntilRecursion: boolean; knownBy: string;
 };
@@ -208,24 +250,20 @@ export type EditorFieldValues = {
  * unchanged, so a save never rewrites it.
  *
  * Without a seed (a new entry) every field is sent. With the seed of the entry being
- * edited, the update leaves out each list (keys, secondary keys, known-by) whose text
- * is still the text it was seeded with, so the stored list stays exactly as it is:
- * the text cannot carry a key or name that holds a comma, or a leading-"/" literal,
- * and re-splitting it on an untouched save rewrote them. An edited
- * list is sent split as typed.
+ * edited, the update carries only the fields whose value differs from the seeded one, and the seeded row's
+ * `updatedAt` as `expectedUpdatedAt`: a field the person did not touch never goes back over a newer stored value, and
+ * a row that moved since is refused (409). An untouched list (keys, secondary keys, known-by) is therefore left out,
+ * so the stored list stays exactly as it is (its text cannot carry a key or name that holds a comma, or a
+ * leading-"/" literal); an edited list is sent split as typed.
  */
 export function buildEntryPayload(f: EditorFieldValues): ReturnType<typeof fullEntryPayload>;
 export function buildEntryPayload(f: EditorFieldValues, seed: EditorSeed | null): UpdateLorebookEntryRequest;
 export function buildEntryPayload(f: EditorFieldValues, seed?: EditorSeed | null): ReturnType<typeof fullEntryPayload> | UpdateLorebookEntryRequest {
   const payload = fullEntryPayload(f);
   if (!seed) return payload;
-  const { keys, keysSecondary, knownBy, ...rest } = payload;
-  return {
-    ...rest,
-    ...(f.keys !== seed.listTexts.keys ? { keys } : {}),
-    ...(f.keysSecondary !== seed.listTexts.keysSecondary ? { keysSecondary } : {}),
-    ...(f.knownBy !== seed.listTexts.knownBy ? { knownBy } : {}),
-  };
+  const base = fullEntryPayload(seed.fields) as Record<string, unknown>;
+  const changed = Object.fromEntries(Object.entries(payload).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(base[key])));
+  return { ...changed, expectedUpdatedAt: seed.updatedAt } as UpdateLorebookEntryRequest;
 }
 
 function fullEntryPayload(f: EditorFieldValues) {
@@ -239,6 +277,7 @@ function fullEntryPayload(f: EditorFieldValues) {
     position: f.position as LorebookPosition,
     insertionOrder: f.insertionOrder,
     scanDepth: f.scanDepth,
+    scanDepthOverride: f.scanDepthOverride,
     selectiveLogic: f.selectiveLogic as SelectiveLogic,
     probability: f.probability,
     isConstant: f.isConstant,
@@ -295,8 +334,12 @@ export function describeShortLoad(loaded: number, total: number): string | null 
   return `Loaded ${loaded} of ${total} entries. Some rows were missed while the list loaded; reload to get them all.`;
 }
 
-/** The line the panel shows when a rebuild returns `{ indexed, total }`. */
-export function describeRebuildResult(result: { indexed: number; total: number }, staleOnly: boolean, campaignName: string): string {
+/** The line the panel shows when a rebuild returns `{ indexed, total }`; `staleOnly` null for a rebuild started in another
+ *  tab or on another device, whose choice the page does not know. */
+export function describeRebuildResult(result: { indexed: number; total: number }, staleOnly: boolean | null, campaignName: string): string {
+  if (staleOnly === null) {
+    return `Embeddings for ${campaignName} rebuilt: ${result.indexed} entr${result.indexed === 1 ? "y" : "ies"} embedded; ${result.total} enabled in all.`;
+  }
   if (staleOnly) {
     return `Embeddings for ${campaignName}, stale and missing only: ${result.indexed} entr${result.indexed === 1 ? "y" : "ies"} embedded; ${result.total} enabled in all.`;
   }

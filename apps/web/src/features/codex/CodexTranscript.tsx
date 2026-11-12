@@ -291,6 +291,7 @@ function CodexQuestionCard({ sessionId, pending, onAnswered, drafts }: { session
   const [answers, updateAnswers] = useState<Record<string, string>>(() => drafts?.questionAnswers.get(key) ?? {});
   const setAnswers = (update: (current: Record<string, string>) => Record<string, string>) => updateAnswers(current => { const next = update(current); drafts?.questionAnswers.set(key, next); return next; });
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: () => answerCodexQuestion(sessionId, { requestId: pending.requestId, answers }),
     onSuccess: () => { drafts?.answeredQuestions.add(key); drafts?.questionAnswers.delete(key); onAnswered(); },
   });

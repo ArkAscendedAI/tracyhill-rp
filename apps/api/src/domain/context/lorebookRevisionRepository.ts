@@ -23,23 +23,24 @@ export class LorebookRevisionRepository {
   /**
    * Snapshot the CURRENT row of an entry as a new revision, BEFORE a destructive
    * mutation overwrites it. isConstant entries are skipped (the thread-tracker
-   * index is rewritten every run — capturing it is wasteful churn). Returns the
-   * id of the captured revision, or null if nothing was captured.
+   * index is rewritten every run — capturing it is wasteful churn) unless
+   * `includeConstants` is set: a delete takes it, because the pre-delete snapshot
+   * is the only copy a restore can use. Returns the id of the captured revision,
+   * or null if nothing was captured.
    *
    * `userId` scopes the read so a caller can't snapshot another user's entry.
    */
-  captureCurrent(userId: string, entryId: string, ctx: RevisionWriteContext): string | null {
+  captureCurrent(userId: string, entryId: string, ctx: RevisionWriteContext, opts?: { includeConstants?: boolean }): string | null {
     const row = this.db.select().from(lorebookEntries)
       .where(and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, entryId)))
       .get();
     if (!row) return null;
-    if (row.isConstant === 1) return null; // EXCLUDE constants from capture
-    return this.captureRow(row, ctx);
+    return this.captureRow(row, ctx, opts);
   }
 
-  /** Snapshot a row object directly (caller already loaded it). Skips constants. */
-  captureRow(row: typeof lorebookEntries.$inferSelect, ctx: RevisionWriteContext): string | null {
-    if (row.isConstant === 1) return null;
+  /** Snapshot a row object directly (caller already loaded it). Skips constants unless `includeConstants`. */
+  captureRow(row: typeof lorebookEntries.$inferSelect, ctx: RevisionWriteContext, opts?: { includeConstants?: boolean }): string | null {
+    if (row.isConstant === 1 && !opts?.includeConstants) return null;
     const id = createId();
     // MAX → INSERT → prune in ONE write transaction: the API and the worker
     // share this DB, and an owner edit racing a rolling-diff rewrite could mint
@@ -69,6 +70,7 @@ export class LorebookRevisionRepository {
         // 0084: every dial, so a revert is a full restore.
         selectiveLogic: row.selectiveLogic,
         scanDepth: row.scanDepth,
+        scanDepthOverride: row.scanDepthOverride,
         position: row.position,
         insertionOrder: row.insertionOrder,
         probability: row.probability,

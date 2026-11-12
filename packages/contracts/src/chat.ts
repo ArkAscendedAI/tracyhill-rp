@@ -1,10 +1,11 @@
 import { z } from "zod";
 
 import { campaignSchema } from "./campaigns";
+import { messageRoleSchema } from "./common";
 import { contextPreviewEntrySchema, contextAssemblyDebugSchema, type ContextAssemblyDebug, type ContextPreviewEntry } from "./context";
 import { sessionSummarySchema } from "./workspace";
 
-export const chatRoleSchema = z.enum(["user", "assistant", "cold-start"]);
+export const chatRoleSchema = messageRoleSchema;
 export type ChatRole = z.infer<typeof chatRoleSchema>;
 export const attachmentContentModeSchema = z.enum(["text", "base64"]);
 export type AttachmentContentMode = z.infer<typeof attachmentContentModeSchema>;
@@ -119,14 +120,6 @@ export const chatMessageSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   attachments: z.array(attachmentSchema).default([]),
-  generatedImages: z.array(z.object({
-    id: z.string(),
-    messageId: z.string(),
-    prompt: z.string(),
-    mimeType: z.string(),
-    url: z.string(),
-    createdAt: z.string(),
-  })).default([]),
   // True when the server holds this reply's
   // context snapshot (GET /api/chat/sessions/:sessionId/messages/:messageId/context).
   // Optional and additive: absent reads as "no snapshot"; Android 1.1.7 ignores it.
@@ -217,6 +210,9 @@ const overheadUsageSchema = z.object({
   modelId: z.string(),
   inputTokens: z.number().int(),
   outputTokens: z.number().int(),
+  // When the call ran (a rolling diff's completion), for the rates in force then. Optional: an
+  // older server sends none, and a client prices such an entry at today's rates.
+  at: z.string().optional(),
 });
 
 // Transcript windowing. The default GET returns only the most-recent
@@ -249,6 +245,12 @@ export const sessionStatsSchema = z.object({
   reasoningTokens: z.number().int().nonnegative(),
   // Σ per-message cost at the session's cache TTL; null when no message had usable rates.
   messageCost: z.number().nullable(),
+  // Replies with usage whose model has no rates anywhere (neither the catalog nor its retired-pricing list), so
+  // messageCost leaves them out; a custom endpoint's model is unpriced by design and not counted. Optional: absent
+  // (an older server) reads as 0.
+  unpricedTurnCount: z.number().int().nonnegative().optional(),
+  // The same for helper calls (per-message overhead and the rolling diff).
+  unpricedHelperCallCount: z.number().int().nonnegative().optional(),
   // Σ message-level overhead entries (researcher/HyDE/validator…); rolling-diff
   // overhead stays in rollingDiffOverhead, which is still returned in full.
   // Every overhead figure is priced by model-catalog estimateHelperOverheadUsd:
@@ -416,8 +418,8 @@ export const updateChatMessageRequestSchema = z.object({
 export type UpdateChatMessageRequest = z.infer<typeof updateChatMessageRequestSchema>;
 
 // A cut that removes more than this many messages needs the person's confirmed count and the last message the client
-// has (on 2026-10-02 a tab open since two days earlier resent an old message and cut the 199 newer ones it had
-// never loaded). Editing or resending the latest exchange stays under it.
+// has: a tab left open for days can resend an old message and would cut every newer one it never loaded. Editing or
+// resending the latest exchange stays under it.
 export const TRUNCATE_UNCONFIRMED_LIMIT = 2;
 
 export const truncateChatMessagesRequestSchema = z.object({
@@ -484,6 +486,12 @@ export const editAndRegenerateRequestSchema = z.object({
   // Owner roll override: an ARMED composer 🎲 covers the edited turn's re-run
   // (stamped onto the edited user message; set-only).
   rollOverride: z.boolean().optional(),
+  // The edit removes every message after the edited turn, so it takes the same guards as a cut
+  // (truncateChatMessagesRequestSchema): the row after it, the last message the client has, and the person's confirmed
+  // count when more than TRUNCATE_UNCONFIRMED_LIMIT messages would go.
+  expectNextMessageId: z.string().min(1).optional(),
+  expectLastMessageId: z.string().min(1).optional(),
+  confirmDeleteCount: z.number().int().nonnegative().optional(),
 });
 export type EditAndRegenerateRequest = z.infer<typeof editAndRegenerateRequestSchema>;
 
@@ -517,13 +525,6 @@ export const sceneOutlineResponseSchema = z.object({
 
 export type SceneOutlineResponse = z.infer<typeof sceneOutlineResponseSchema>;
 
-export const generateImageRequestSchema = z.object({
-  prompt: z.string().trim().min(1).max(32000),
-  modelId: z.string().min(1).default("gpt-image-2"),
-});
-
-export type GenerateImageRequest = z.infer<typeof generateImageRequestSchema>;
-
 export const chatStreamEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("response.started"),
@@ -536,6 +537,11 @@ export const chatStreamEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("response.thinking.delta"),
     delta: z.string(),
+  }),
+  // The model answered again from the start after a dropped stream: the reply text streamed so far is discarded and
+  // the deltas that follow are the whole reply.
+  z.object({
+    type: z.literal("response.reset"),
   }),
   z.object({
     type: z.literal("response.completed"),

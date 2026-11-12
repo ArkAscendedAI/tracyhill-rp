@@ -14,18 +14,19 @@ export class ErrorBoundary extends Component<Props, State> {
     console.error("ErrorBoundary caught:", error, info.componentStack);
   }
 
+  // Theme variables, with their values as fallbacks so the screen still reads if the stylesheets failed.
   render() {
     if (this.state.hasError) {
       return (
-        <main style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "100vh", padding: 24, background: "#0d1117", color: "#c9d1d9" }}>
-          <h1 style={{ color: "#f85149", marginBottom: 8 }}>Something went wrong</h1>
-          <p style={{ color: "#8b949e", marginBottom: 16, maxWidth: 480, textAlign: "center" }}>
+        <main style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "100vh", padding: 24, background: "var(--bg, #0d1117)", color: "var(--text, #e6edf3)" }}>
+          <h1 style={{ color: "var(--danger, #f85149)", marginBottom: 8 }}>Something went wrong</h1>
+          <p style={{ color: "var(--muted, #8b949e)", marginBottom: 16, maxWidth: 480, textAlign: "center" }}>
             An unexpected error occurred. Try reloading the page.
           </p>
-          <pre style={{ fontSize: 12, color: "#8b949e", maxWidth: 600, overflow: "auto", whiteSpace: "pre-wrap", marginBottom: 16 }}>
+          <pre style={{ fontSize: 12, color: "var(--muted, #8b949e)", maxWidth: 600, overflow: "auto", whiteSpace: "pre-wrap", marginBottom: 16 }}>
             {this.state.error?.message}
           </pre>
-          <button onClick={() => window.location.reload()} style={{ background: "#21262d", color: "#c9d1d9", border: "1px solid #30363d", padding: "8px 16px", borderRadius: 6, cursor: "pointer" }}>
+          <button onClick={() => window.location.reload()} style={{ background: "var(--surface, #161b22)", color: "var(--text, #e6edf3)", border: "1px solid var(--surface-border, #30363d)", padding: "8px 16px", borderRadius: 6, cursor: "pointer" }}>
             Reload Page
           </button>
         </main>

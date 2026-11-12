@@ -1,7 +1,8 @@
 import type { RequestHandler } from "express";
 
-import { createLorebookEntryRequestSchema, updateLorebookEntryRequestSchema, lorebookBulkActionSchema, lorebookListQuerySchema, lorebookExportQuerySchema, lorebookRevertRequestSchema, characterCardImportRequestSchema, lorebookDeletedListQuerySchema } from "@tracyhill-rp/contracts";
+import { LOREBOOK_ENTRY_CHANGED_CODE, type LorebookEntryConflict, createLorebookEntryRequestSchema, updateLorebookEntryRequestSchema, lorebookBulkActionSchema, lorebookListQuerySchema, lorebookExportQuerySchema, lorebookRevertRequestSchema, characterCardImportRequestSchema, lorebookDeletedListQuerySchema } from "@tracyhill-rp/contracts";
 
+import { LorebookEntryChangedError } from "../../domain/context/lorebookRepository";
 import type { LorebookService } from "../../domain/context/lorebookService";
 import { extractCardFromPng } from "../../domain/context/characterCardImporter";
 import { describeIssues } from "../describeIssues";
@@ -52,7 +53,18 @@ export function createLorebookController(lorebook: LorebookService) {
       const parsed = updateLorebookEntryRequestSchema.safeParse(req.body);
       if (!parsed.success) { res.status(400).json({ error: `invalid lorebook entry update: ${describeIssues(parsed.error)}` }); return; }
       res.json(lorebook.update(req.session.userId!, String(req.params.entryId), parsed.data));
-    } catch (error) { next(error); }
+    } catch (error) {
+      // A save onto a version the client did not load: the current entry goes back, so the client can show it beside
+      // the person's edits. The code tells it apart from the tracker-owned 409, which is never editable.
+      if (error instanceof LorebookEntryChangedError) {
+        try {
+          const conflict: LorebookEntryConflict = { error: error.message, code: LOREBOOK_ENTRY_CHANGED_CODE, entry: lorebook.get(req.session.userId!, error.entryId) };
+          res.status(409).json(conflict);
+        } catch (inner) { next(inner); }
+        return;
+      }
+      next(error);
+    }
   };
 
   const remove: RequestHandler = (req, res, next) => {

@@ -7,8 +7,7 @@
  * engine replaces it with the full cold rows (its own synopsis is never
  * injected), and the cold rows' keys and vectors remap to it. A disabled
  * trigger therefore strands its cold rows: disabled rows nobody points at, no
- * keyword remap, no inflation, no signal (measured 2026-09-28: 43 disabled
- * triggers stranding 157 cold rows on one campaign).
+ * keyword remap, no inflation, no signal.
  *
  * Rule for every worker: no writer disables or merges away an archive
  * trigger unless its cold rows are re-parented onto a surviving trigger in the

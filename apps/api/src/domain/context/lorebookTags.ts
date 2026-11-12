@@ -12,7 +12,8 @@ import { ARCHIVED_TAG, LOREBOOK_TAG_MAX_CHARS, THREADS_TAG } from "@tracyhill-rp
  * enforced it (`sanitizeCreateTag` in rollingDiffWorker.ts); every machine or
  * import CREATE path now runs through `sanitizeCreateTag` below: the rolling
  * diff, the campaign audit and its ruling executor, the wizard and the lorebook
- * importer. Manual creates through the editor keep the owner's tag as typed.
+ * importer. Manual creates and edits keep the tag as typed, except `threads`,
+ * which the service refuses (trackerOwnership.ts).
  */
 export const RESERVED_CREATE_TAGS: ReadonlySet<string> = new Set([THREADS_TAG, ARCHIVED_TAG]);
 

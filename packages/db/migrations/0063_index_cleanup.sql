@@ -19,8 +19,6 @@ DROP INDEX IF EXISTS idx_lorebook_activation_state_pk;
 --     `DELETE WHERE created_at < cutoff` at every boot over the largest-blob table.
 --   campaign_versions(campaign_id): version history is listed per campaign.
 --   wizard_runs(user_id): wizard runs are listed per user.
---   generated_images(user_id): image library + per-user FK cascade deletes.
 CREATE INDEX IF NOT EXISTS idx_pipeline_run_artifacts_created_at ON pipeline_run_artifacts(created_at);
 CREATE INDEX IF NOT EXISTS idx_campaign_versions_campaign ON campaign_versions(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_wizard_runs_user ON wizard_runs(user_id);
-CREATE INDEX IF NOT EXISTS idx_generated_images_user ON generated_images(user_id);

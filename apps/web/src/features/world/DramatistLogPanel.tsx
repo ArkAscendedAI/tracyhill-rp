@@ -133,9 +133,8 @@ function Metric({ label, value }: { label: string; value: string | number }) {
 
 /**
  * Adversarial world state, and the ONLY window onto what its producers
- * have written. They once sat inert for two days partly because there was nowhere
- * to look: no surface listed threats, consequences or clocks, so an empty table
- * looked exactly like a working one.
+ * have written. Without a surface that lists threats, consequences and clocks,
+ * an empty table looks exactly like a working one.
  *
  * The Dismiss control is not a convenience. A consequence is authoritative and
  * self-reinforcing — it is re-injected as settled fact, so the next regenerated

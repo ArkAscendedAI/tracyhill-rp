@@ -31,11 +31,11 @@ export const pipelineRunsResponseSchema = z.object({
 
 export type PipelineRunsResponse = z.infer<typeof pipelineRunsResponseSchema>;
 
-// Optional filters on GET /api/pipeline/campaigns/:campaignId/runs (2026-09-30, additive). Without them the
-// route lists every run of the campaign, newest first, exactly as before. `limit` keeps the newest N;
+// Optional filters on GET /api/pipeline/campaigns/:campaignId/runs. Without them the
+// route lists every run of the campaign, newest first. `limit` keeps the newest N;
 // `runId` returns only that run (an empty list when it is not this campaign's). The web's Runs view shows
-// only the latest run and its run drawer watches one run, yet both polled the whole history every 2-3 s
-// while a run was live: 1,183 runs, about 480 KB a poll, on a large campaign.
+// only the latest run and its run drawer watches one run, so neither polls the whole history while a
+// run is live.
 export const pipelineRunsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).optional(),
   runId: z.string().min(1).max(200).optional(),
@@ -71,6 +71,8 @@ export const enqueueRecapResponseSchema = z.object({
 });
 export type EnqueueRecapResponse = z.infer<typeof enqueueRecapResponseSchema>;
 
+/** The newest recap run's status, and the text of the newest recap that completed (a newer canceled or failed run
+ *  does not hide it). */
 export const recapStatusResponseSchema = z.object({
   runId: z.string().nullable(),
   status: pipelineRunStatusSchema.nullable(),
@@ -78,6 +80,9 @@ export const recapStatusResponseSchema = z.object({
   error: z.string().nullable(),
   requestedAt: z.string().nullable(),
   completedAt: z.string().nullable(),
+  /** When the recap in `recap` was written: the newest completed recap run, which may be older than the run whose
+   *  status this is. Absent from an older server. */
+  recapCompletedAt: z.string().nullable().optional(),
 });
 export type RecapStatusResponse = z.infer<typeof recapStatusResponseSchema>;
 
@@ -125,14 +130,17 @@ export const campaignAuditReportSchema = z.object({
     findings: z.number().int(),
     phase1Chunks: z.number().int(),
     phase2Clusters: z.number().int(),
+    // The reduce grouped by entity (2026-10-06): its calls, and the ledger claims the map wrote.
+    reduceShards: z.number().int().default(0),
+    ledgerClaims: z.number().int().default(0),
     messagesRead: z.number().int(),
     entriesRead: z.number().int(),
     // Offscreen-coherence pass (2026-07-17): provisional entries reconciled
     // against the offscreen timeline (superseded/merged). Default keeps old
     // reports parseable.
     offscreenReconciled: z.number().int().default(0),
-    // Transcript-evidence search cost (2026-09-27): the synchronous FTS search
-    // once froze the worker loop for 8 minutes; the report makes it visible.
+    // Transcript-evidence search cost: the FTS search is synchronous and can
+    // hold the worker loop, so the report makes its time visible.
     evidenceSearches: z.number().int().default(0),
     evidenceMs: z.number().int().default(0),
     evidenceMaxMs: z.number().int().default(0),

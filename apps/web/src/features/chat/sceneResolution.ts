@@ -34,8 +34,8 @@ export type AutoRegenTarget =
  * Decide whether the resolved reply may be auto-regenerated. `detail` is the
  * server's post-resolution session detail — the newest window with
  * `pagination.hasNewer === false` — so "last row of the window" means "live
- * tail of the session". Any later row (a newer turn, a generated-image message,
- * a dangling user turn) makes the reply an older reply.
+ * tail of the session". Any later row (a newer turn, a dangling user turn)
+ * makes the reply an older reply.
  */
 export function resolveAutoRegenTarget(
   detail: Pick<SessionDetailResponse, "messages" | "pagination">,
@@ -110,3 +110,31 @@ export function autoRegenReplay(userMessage: ChatMessage): AutoRegenReplay {
 export function describeUnreadableSpotlightReplay(): string {
   return "Scene resolution saved. This reply answered a spotlight hand-off that could not be read back, so it was not regenerated automatically. Use Regenerate on the reply to write it again.";
 }
+
+/** How long after a scene resolution ended its missed regenerate is still offered. */
+export const SCENE_RESOLVE_PICK_UP_MS = 10 * 60_000;
+
+export type SceneResolvePickUp = { messageId: string; correctedScene: { location: string; present: string[]; presentUnaware: string[] } };
+
+/**
+ * A scene resolution that ended while nobody was following it (the page was left or reloaded), whose regenerate
+ * therefore did not run: the newest one done in the last ten minutes, for a reply that is still the live tail, that
+ * the person resolved against the reply (the validator's or their own list) with Auto-regen on. Null otherwise.
+ */
+export function sceneResolvePickUp(
+  jobs: ReadonlyArray<{ state: string; endedAt: string | null; target: { messageId: string }; result: { correctedScene: SceneResolvePickUp["correctedScene"] } | null }>,
+  messages: ReadonlyArray<Pick<ChatMessage, "id" | "sceneResolution">>,
+  autoRegen: boolean,
+  now: number,
+): SceneResolvePickUp | null {
+  if (!autoRegen) return null;
+  const tail = messages[messages.length - 1];
+  if (!tail || (tail.sceneResolution !== "validator" && tail.sceneResolution !== "user")) return null;
+  const ended = jobs
+    .filter((job) => job.state === "done" && job.result && job.endedAt && job.target.messageId === tail.id && now - Date.parse(job.endedAt) <= SCENE_RESOLVE_PICK_UP_MS)
+    .sort((a, b) => Date.parse(b.endedAt!) - Date.parse(a.endedAt!));
+  const job = ended[0];
+  return job?.result ? { messageId: tail.id, correctedScene: job.result.correctedScene } : null;
+}
+
+export const SCENE_RESOLVE_PICK_UP_TEXT = "The scene correction finished while this page was away, so the reply was not regenerated.";

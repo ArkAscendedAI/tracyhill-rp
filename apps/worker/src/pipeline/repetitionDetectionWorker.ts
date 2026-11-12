@@ -89,11 +89,12 @@ export class RepetitionDetectionWorker {
 
       let responseText = "";
       let inputTokens = 0, outputTokens = 0;
+      let ended: { outputTruncated: boolean; stopReason: string | null } | null = null;
       this.runs.heartbeat(run.id);
       // Workers' dial convention: thinking off
       // with the explicit ladder effort, no cache — like every sibling worker.
       // This call used to send thinkingMode "adaptive" at effort "max" with no
-      // cacheTtl (a 2026-05-06 shape that predates the convention), billing
+      // cacheTtl (a shape that predates the convention), billing
       // thinking tokens on direct keys and running max-effort reasoning on the
       // bridges for a 50,000-char scan.
       await withDeadline(WORKER_LLM_DEADLINE_MS, "repetition-detection model call", (dl) => withRetry(() => runtime.streamChat({
@@ -110,12 +111,25 @@ export class RepetitionDetectionWorker {
       }, {
         onStart: () => {},
         onDelta: (delta) => { responseText += delta; },
+        onReset: () => { responseText = ""; },
         onThinkingDelta: () => {},
         onComplete: (result) => {
           inputTokens = result.usage.inputTokens ?? 0;
           outputTokens = result.usage.outputTokens ?? 0;
+          ended = { outputTruncated: result.outputTruncated, stopReason: result.stopReason };
         },
       }), () => { responseText = ""; }, signal), signal);
+
+      // A reply the model declined or cut off is no ruleset, whatever text it holds.
+      const endedAs = ended as { outputTruncated: boolean; stopReason: string | null } | null;
+      if (endedAs?.stopReason === "refusal") {
+        this.runs.markFailed(run.id, new Date().toISOString(), "repetition detection: the model declined the request", null);
+        return;
+      }
+      if (endedAs?.outputTruncated || endedAs?.stopReason === "max_tokens") {
+        this.runs.markFailed(run.id, new Date().toISOString(), "repetition detection: the reply was cut off before it finished", null);
+        return;
+      }
 
       // No-silent-failures: withRetry retries only transient API
       // errors — it does NOT retry an empty response. A stream that ends with
@@ -126,15 +140,20 @@ export class RepetitionDetectionWorker {
         this.runs.markFailed(run.id, new Date().toISOString(), `repetition detection model returned empty output (${modelId})`, null);
         return;
       }
-      const rawRules = this.parseRules(responseText);
+      const parsedRules = this.parseRules(responseText);
+      const rawRules = parsedRules ?? [];
       let carriedForward = 0;
       let retiredCount = 0;
-      // A non-empty response that still parses to zero rules is a parse failure.
-      if (rawRules.length === 0) {
+      const doneAt = new Date().toISOString();
+      const summary = () => `Processed ${rawRules.length} anti-repetition rules${carriedForward ? `, ${carriedForward} carried forward (omitted by the model)` : ""}${retiredCount ? `, ${retiredCount} retired` : ""}`;
+      const completedDetails = () => JSON.stringify({ rules: rawRules.length, carriedForward, retired: retiredCount, usage: { modelId, inputTokens, outputTokens } });
+      let completed = false;
+      // A non-empty response that holds no rule list is a parse failure; an empty list is an answer.
+      if (parsedRules === null) {
         recordSystemEvent({
           userId: run.userId, source: "repetition_detection", severity: "warn",
           campaignId: run.campaignId, sessionId: run.sessionId,
-          message: "repetition detection produced 0 rules from a non-empty model response — likely a parse failure",
+          message: "repetition detection's reply held no list of rules (likely a parse failure); the rules were left as they were",
           details: { responseLen: responseText.length, head: responseText.slice(0, 200) },
         });
       }
@@ -161,9 +180,16 @@ export class RepetitionDetectionWorker {
         const { active, archived: newlyArchived } = archiveExpired(tracked, archiveAfter);
         const { kept, overflow } = enforceCap(active, maxRules);
         const fullArchive = mergeRuleArchive(previousArchive, [...newlyArchived, ...overflow, ...reconciled.retired], MAX_ARCHIVED_RULES);
-        this.campaigns.transact(() => { assertSource(); this.applyRulesWithArchive(run.userId, run.campaignId, kept, fullArchive); });
         carriedForward = reconciled.carried.length;
         retiredCount = reconciled.retired.length;
+        // The run completes in the same transaction as the write: a run canceled after the model answered writes no
+        // rules.
+        this.campaigns.transact(() => {
+          assertSource();
+          this.applyRulesWithArchive(run.userId, run.campaignId, kept, fullArchive);
+          if (!this.runs.markCompleted(run.id, doneAt, summary(), completedDetails())) throw new DOMException("repetition detection canceled before its rules were written", "AbortError");
+        });
+        completed = true;
         this.logger.info({ raw: rawRules.length, carried: reconciled.carried.length, retired: reconciled.retired.length, deduped: deduped.length, active: kept.length, archived: newlyArchived.length + overflow.length }, "post-processed anti-repetition rules");
         if (reconciled.carried.length > 0) {
           recordSystemEvent({
@@ -188,12 +214,8 @@ export class RepetitionDetectionWorker {
         // cap-evicted rule stops being visible to the model and never returns unless
         // it happens to be re-derived from scratch. And enforceCap ranks by frequency,
         // so the tail it drops is the LOW-frequency, most SPECIFIC rules: exactly the
-        // ones doing the sharpest work.
-        //
-        // Not hypothetical. When 0077 made maxAntiRepetitionRules live, one campaign's
-        // long-inert dial of 20 took effect and quietly shed live rules every run for
-        // four days (233 total) before anyone noticed the prose getting worse.
-        // Nothing logged it. Now it does.
+        // ones doing the sharpest work. A low cap would otherwise shed live rules
+        // on every run with nothing to show it, so the eviction is logged.
         const evictedLive = overflow.filter((r) => (r.frequency ?? 0) > 0);
         if (evictedLive.length > 0) {
           recordSystemEvent({
@@ -208,9 +230,8 @@ export class RepetitionDetectionWorker {
         }
       }
 
-      const doneAt = new Date().toISOString();
-      this.runs.markCompleted(run.id, doneAt, `Processed ${rawRules.length} anti-repetition rules${carriedForward ? `, ${carriedForward} carried forward (omitted by the model)` : ""}${retiredCount ? `, ${retiredCount} retired` : ""}`, JSON.stringify({ rules: rawRules.length, carriedForward, retired: retiredCount, usage: { modelId, inputTokens, outputTokens } }));
-      this.runs.updateRun(run.id, { approvedAt: doneAt });
+      if (!completed) completed = this.runs.markCompleted(run.id, doneAt, summary(), completedDetails());
+      if (completed) this.runs.updateRun(run.id, { approvedAt: doneAt });
     } catch (error) {
       if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
         this.runs.markCanceled(run.id, new Date().toISOString(), "pipeline run canceled", null);
@@ -245,7 +266,7 @@ export class RepetitionDetectionWorker {
     return Array.isArray(archived) ? archived : [];
   }
 
-  private parseRules(text: string): any[] { // LLM-generated JSON
+  private parseRules(text: string): any[] | null { // LLM-generated JSON
     return parseRuleArray(text);
   }
 
@@ -308,10 +329,11 @@ export function reconcileRuleCarryForward(raw: any[], previous: any[]): { rules:
 
 /** The rule array from the model's text via the shared extractor:
  *  the greedy first-`[`-to-last-`]` regex parsed to zero rules whenever a note
- *  containing `]` followed the array. Exported for tests. */
-export function parseRuleArray(text: string): any[] { // LLM-generated JSON
+ *  containing `]` followed the array. Null when the text holds no array, so an
+ *  empty list (no rules) is told apart from an unreadable reply. Exported for tests. */
+export function parseRuleArray(text: string): any[] | null { // LLM-generated JSON
   const parsed = parseFirstJson<unknown>(text, "[");
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) return null;
   return parsed.filter((r: any) => r && typeof r.pattern === "string" && typeof r.replacement_guidance === "string");
 }
 
@@ -389,7 +411,7 @@ function trackZeroStreak(rules: any[], previous: any[]): any[] { // LLM-generate
 // set: "dormant" is the designed retirement (it stopped firing for `threshold`
 // consecutive runs and has earned its exit), while "cap_overflow" is a live rule
 // pushed out by the ceiling. Without the tag the archive conflates them and the
-// second class is invisible — which is how a 75% cap cut hid for four days.
+// second class is invisible.
 export function archiveExpired(rules: any[], threshold: number): { active: any[]; archived: any[] } { // LLM-generated JSON
   const active: any[] = []; // LLM-generated JSON
   const archived: any[] = []; // LLM-generated JSON

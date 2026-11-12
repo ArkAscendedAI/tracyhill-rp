@@ -16,12 +16,11 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 3010,
     proxy: {
-      // Dev/e2e only (prod serves the SPA from the API itself). The string
-      // shorthand implies changeOrigin: true, which rewrote Host to :4010 while
-      // the browser's Origin stayed :3010 — the API's CSRF Origin/Host check then
-      // answered every login "cross-origin request blocked", which is why the
-      // rewritten Playwright suite had never been seen green: preserve
-      // the browser's Host so the same-origin check holds through the proxy.
+      // Development only (production serves the SPA from the API itself). The
+      // string shorthand implies changeOrigin: true, which rewrites Host to :4010
+      // while the browser's Origin stays :3010, and the API's CSRF Origin/Host
+      // check then answers every login "cross-origin request blocked". Keeping
+      // the browser's Host lets the same-origin check hold through the proxy.
       "/api": { target: "http://127.0.0.1:4010", changeOrigin: false },
     },
   },

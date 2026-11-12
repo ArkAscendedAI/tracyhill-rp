@@ -20,7 +20,7 @@ export type CatalogInvariantResult = { errors: string[]; warnings: string[] };
  * only the wire model string. We still surface the asymmetry (claude-haiku-4-5-bridge
  * strips to claude-haiku-4-5, which is not a catalog id — the direct entry is
  * claude-haiku-4-5-20251001) because it was a real footgun before that change.
- * The error-level invariants (2)-(14) catch data inconsistencies that would
+ * The error-level invariants (2)-(16) catch data inconsistencies that would
  * break a runtime branch or a consumer's arithmetic (cost tiers, the transcript
  * window).
  */
@@ -47,7 +47,7 @@ export function checkCatalogInvariants(models: ChatModel[] = CHAT_MODELS): Catal
       if (!m.id.endsWith(CODEX_BRIDGE_SUFFIX)) errors.push(`${m.id}: CodexBridge ids must end with ${CODEX_BRIDGE_SUFFIX}`);
       else {
         // The live App Server model list is the wire-model authority — the
-        // sidecar validates ids against it at call time, so the catalog no
+        // composer in the subscription runner validates ids against it at call time, so the catalog no
         // longer mirrors that list here (a hardcoded mirror meant adding a
         // model took three synchronized edits). Shape-check only.
         const wireModel = m.id.slice(0, -CODEX_BRIDGE_SUFFIX.length);
@@ -151,6 +151,32 @@ export function checkCatalogInvariants(models: ChatModel[] = CHAT_MODELS): Catal
     if (m.temperatureWhileThinking) {
       if (!m.supportsToggleThinking) errors.push(`${m.id}: temperatureWhileThinking requires supportsToggleThinking`);
       if (m.supportsTemperature === false) errors.push(`${m.id}: temperatureWhileThinking contradicts supportsTemperature false`);
+    }
+
+    // (16) priceChanges — each change names a real UTC day (YYYY-MM-DD) later than the
+    //      one before it and carries at least one rate. A long-context or fast rate in a
+    //      change needs the tier on the entry itself, or the change would add a tier
+    //      partway through the model's life that the cost math never reads.
+    if (m.priceChanges) {
+      let previous = "";
+      for (const change of m.priceChanges) {
+        const { from, ...rates } = change;
+        const day = /^\d{4}-\d{2}-\d{2}$/.test(from) ? new Date(`${from}T00:00:00Z`) : null;
+        if (!day || Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== from) errors.push(`${m.id}: price change "from" must be a real date as YYYY-MM-DD (got "${from}")`);
+        else if (from <= previous) errors.push(`${m.id}: price changes must be in date order with no repeated day ("${from}" after "${previous}")`);
+        previous = from;
+        const set = Object.entries(rates).filter(([, value]) => value != null);
+        if (!set.length) errors.push(`${m.id}: the price change from ${from} lists no rate`);
+        for (const [key, value] of set) {
+          if (typeof value !== "number" || !Number.isFinite(value) || value < 0) errors.push(`${m.id}: price change ${from} ${key} must be a non-negative number`);
+        }
+        if ((rates.longContextInputCostPerMillionTokens != null || rates.longContextOutputCostPerMillionTokens != null || rates.longContextCacheReadCostPerMillionTokens != null) && m.longContextThresholdTokens == null) {
+          errors.push(`${m.id}: the price change from ${from} sets a long-context rate on an entry without a long-context tier`);
+        }
+        if ((rates.fastModeInputCostPerMillionTokens != null || rates.fastModeOutputCostPerMillionTokens != null) && m.fastModeInputCostPerMillionTokens == null) {
+          errors.push(`${m.id}: the price change from ${from} sets a fast-mode rate on an entry without fast pricing`);
+        }
+      }
     }
 
     // (13) maxOutputTokens < ctx — windowConversation budgets the transcript at

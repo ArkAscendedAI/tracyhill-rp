@@ -3,9 +3,9 @@ import { useState } from "react";
 import type { IconName } from "../../../shared/ui/iconSprite";
 import { Icon } from "../../../shared/ui/Icon";
 
-// In-place todo checklist (replaces the raw-JSON TodoWrite dump / the old
-// "77/86 wall"): collapsible, height-clamped with internal scroll, summary
-// header. In-progress lists default open; completed lists collapse to the line.
+// In-place todo checklist, shown instead of the raw TodoWrite JSON: collapsible,
+// height-clamped with internal scroll, summary header. In-progress lists default
+// open; completed lists collapse to the line.
 
 type TodoStatus = "pending" | "in_progress" | "completed";
 type TodoItem = { content: string; status: TodoStatus };

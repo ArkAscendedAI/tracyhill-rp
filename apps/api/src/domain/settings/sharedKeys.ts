@@ -8,7 +8,7 @@ import type { ProviderRuntimeDefaults } from "../providerKeys/providerKeyService
 
 // Server-wide API keys: every account on the server can use them, and the server owner
 // pays. They enter key resolution where the environment's server keys always have (resolveProviderRuntimeKeys:
-// an account's own key, else the server's), so the API and the worker, the composer, images, workers and embeddings
+// an account's own key, else the server's), so the API and the worker, the composer, workers and embeddings
 // all see them. A key set in the environment wins over one set in Admin: Server settings.
 
 export type ProviderKeyField = "anthropicApiKey" | "deepseekApiKey" | "fireworksApiKey" | "gmicloudApiKey" | "googleApiKey" | "moonshotApiKey" | "openaiApiKey" | "xaiApiKey" | "xiaomiApiKey" | "zaiApiKey";

@@ -2,6 +2,8 @@ x-tracyhill-common: &tracyhill-common
   build:
     context: .
     target: runtime
+    args:
+      GIT_COMMIT: ${GIT_COMMIT:-}
   restart: unless-stopped
   # Optional since 2026-10-01: `docker compose up -d` works on a fresh clone with no .env at all
   # (every variable has a working default). Copy .env.example to .env to change anything.
@@ -27,7 +29,7 @@ services:
   # deployment's own random session secret on first boot when SESSION_SECRET is unset (kept in
   # data/v2/session.secret, never replaced), and writes the runner its derived secret on the small
   # `secrets` volume, so the runner never holds the session secret. An operator's SESSION_SECRET or
-  # RUNNER_SECRET always wins. No container_name: two instances on one host must not collide.
+  # RUNNER_SECRET always wins. No container_name: Compose names this short-lived container after the project.
   tracyhill-rp-init:
     <<: *tracyhill-common
     restart: "no"
@@ -58,7 +60,6 @@ services:
       NODE_ENV: production
       PORT: ${PORT:-3000}
       DB_FILE: ${DB_FILE:-/app/data/v2/tracyhill-rp-v2.sqlite}
-      IMAGE_DIR: ${IMAGE_DIR:-/app/data/v2/images}
       WEB_DIST_DIR: ${WEB_DIST_DIR:-/app/apps/web/dist}
       # Blank = the deployment's own secret, generated on first boot by the init service (2026-10-01).
       SESSION_SECRET: ${SESSION_SECRET:-}
@@ -76,16 +77,28 @@ services:
       # Blank unless set: email is configured in Admin: Server settings, and a value here wins and shows locked there.
       EMAIL_FROM: ${EMAIL_FROM:-}
       EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-}
+      # The coding panels' connection to the coding-agent service (tools/coding-agent-service), which runs outside
+      # Docker. Blank = the panels are not set up. A panel whose own _HOST is set below uses its own settings instead.
+      CODING_AGENT_HOST: ${CODING_AGENT_HOST:-}
+      CODING_AGENT_PORT: ${CODING_AGENT_PORT:-7702}
+      CODING_AGENT_SECRET: ${CODING_AGENT_SECRET:-}
+      CODING_AGENT_CA_PATH: ${CODING_AGENT_CA_PATH:-}
+      CODING_AGENT_SERVERNAME: ${CODING_AGENT_SERVERNAME:-coding-agent}
       CLAUDE_CODE_HOST: ${CLAUDE_CODE_HOST:-}
-      CLAUDE_CODE_PORT: ${CLAUDE_CODE_PORT:-7702}
+      CLAUDE_CODE_PORT: ${CLAUDE_CODE_PORT:-}
       CLAUDE_CODE_SECRET: ${CLAUDE_CODE_SECRET:-}
       CLAUDE_CODE_CA_PATH: ${CLAUDE_CODE_CA_PATH:-}
-      CLAUDE_CODE_SERVERNAME: ${CLAUDE_CODE_SERVERNAME:-claude-agent}
+      CLAUDE_CODE_SERVERNAME: ${CLAUDE_CODE_SERVERNAME:-}
+      KIMI_CODE_HOST: ${KIMI_CODE_HOST:-}
+      KIMI_CODE_PORT: ${KIMI_CODE_PORT:-}
+      KIMI_CODE_SECRET: ${KIMI_CODE_SECRET:-}
+      KIMI_CODE_CA_PATH: ${KIMI_CODE_CA_PATH:-}
+      KIMI_CODE_SERVERNAME: ${KIMI_CODE_SERVERNAME:-}
       CODEX_HOST: ${CODEX_HOST:-}
-      CODEX_PORT: ${CODEX_PORT:-7701}
+      CODEX_PORT: ${CODEX_PORT:-}
       CODEX_SECRET: ${CODEX_SECRET:-}
       CODEX_CA_PATH: ${CODEX_CA_PATH:-}
-      CODEX_SERVERNAME: ${CODEX_SERVERNAME:-codex-agent}
+      CODEX_SERVERNAME: ${CODEX_SERVERNAME:-}
       # Subscription runner (the tracyhill-rp-runner service below): the secret is
       # derived from SESSION_SECRET on both sides unless RUNNER_SECRET is set.
       RUNNER_URL: ${RUNNER_URL:-http://tracyhill-rp-runner:7710}
@@ -115,7 +128,6 @@ services:
     environment:
       NODE_ENV: production
       DB_FILE: ${DB_FILE:-/app/data/v2/tracyhill-rp-v2.sqlite}
-      IMAGE_DIR: ${IMAGE_DIR:-/app/data/v2/images}
       # Blank = the deployment's stored secret (data/v2/session.secret, written by the init service). Listed so a
       # SESSION_SECRET exported in the shell reaches the worker as it reaches the API and the runner.
       SESSION_SECRET: ${SESSION_SECRET:-}
@@ -130,7 +142,7 @@ services:
       RUNNER_URL: ${RUNNER_URL:-http://tracyhill-rp-runner:7710}
       RUNNER_SECRET: ${RUNNER_SECRET:-}
       MOCK_PROVIDER: ${MOCK_PROVIDER:-0}
-      # The panel variables (CLAUDE_CODE_*, CODEX_*, KIMI_CODE_*) are API-only; since
+      # The panel variables (CODING_AGENT_*, CLAUDE_CODE_*, CODEX_*, KIMI_CODE_*) are API-only; since
       # 2026-09-25 the worker's subscription paths go through the runner above, so
       # nothing panel-related is listed here.
     # Liveness healthcheck: the worker
@@ -157,6 +169,8 @@ services:
     build:
       context: .
       target: runner
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-}
     container_name: tracyhill-rp-runner
     restart: unless-stopped
     depends_on:

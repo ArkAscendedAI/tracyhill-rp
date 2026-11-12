@@ -1,33 +1,31 @@
 // Scan index — the regex-free whole-word matcher behind keyword activation.
 //
-// Until 2026-09-21 every lorebook key was matched by compiling a fresh Unicode
-// lookbehind regex (`(?<![\p{L}\p{N}_])key(?![\p{L}\p{N}_])`, flags `iu`) and
-// running it over the whole scan buffer — per key, per entry, per recursion
-// pass, per turn. Compiling those regexes dominated context assembly: ~5 s of
-// synchronous CPU on a 386-entry / 5,900-key campaign, during which the API's
-// single event loop served nothing (the "app locks while assembling context"
-// report). The regex was replaced, not cached, because the cost was in the
-// compile: a cached regex still scans the full buffer per key.
+// The plain way to match a lorebook key whole-word is a Unicode lookbehind
+// regex (`(?<![\p{L}\p{N}_])key(?![\p{L}\p{N}_])`, flags `iu`) compiled and
+// run over the whole scan buffer — per key, per entry, per recursion
+// pass, per turn. That dominates context assembly: seconds of synchronous CPU
+// on a campaign with thousands of keys, during which the API's single event
+// loop serves nothing. A cache of compiled regexes is not enough, since each
+// still scans the full buffer per key.
 //
-// Semantics preserved exactly, by construction:
-//   • a "word character" is `\p{L}`, `\p{N}` or `_` (the class the old regex used —
+// The semantics are that regex's, by construction:
+//   • a "word character" is `\p{L}`, `\p{N}` or `_` (the class the regex uses —
 //     Unicode-aware, so accented and CJK names have boundaries);
 //   • a literal key matches whole-word when it occurs in the buffer with a
 //     non-word character (or the string edge) on both sides;
 //   • case-insensitive matching lowercases BOTH the buffer and the key with
-//     `toLowerCase()` — the old code did the same before applying its `i` regex.
-//     The residual differences, both pinned by unit tests and absent
-//     from the measured corpora (2026-09-21 snapshot): the `i` flag treated
+//     `toLowerCase()`, where the regex applies its `i` flag.
+//     The two residual differences, both pinned by unit tests: the `i` flag treats
 //     simple case-fold pairs that `toLowerCase()` keeps distinct as equal
 //     (ſ ↔ s, ς ↔ σ incl. a Final_Sigma Σ, µ ↔ μ, ϐ ↔ β, ϑ ↔ θ, ϱ ↔ ρ, ϰ ↔ κ,
 //     ẛ ↔ ṡ, U+0345/U+1FBE ↔ ι — NOT the Kelvin sign, which lowercases to k on
-//     both sides); and under `iu` the boundary class itself was closed under
-//     folding, so U+0345 (combining ypogegrammeni, folds to ι) counted as a
+//     both sides); and under `iu` the boundary class itself is closed under
+//     folding, so U+0345 (combining ypogegrammeni, folds to ι) counts as a
 //     letter there while here every combining mark is a boundary, uniformly.
 //   • matches are code-point matches: a key that carries an unpaired surrogate
 //     (reachable through a JSON `\ud83d` escape) can never match half of a
-//     surrogate pair in the window — `indexOf`/`startsWith` would, the retired
-//     `u`-flag regex did not.
+//     surrogate pair in the window — `indexOf`/`startsWith` would, the
+//     `u`-flag regex does not.
 //
 // How it works: the buffer is tokenized ONCE into maximal runs of word
 // characters (token → start offsets). A key that is itself a single token is a

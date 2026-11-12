@@ -3,12 +3,15 @@
 
 import { customEndpointInputSchema, customEndpointModelSchema, updateProviderKeysRequestSchema } from "@tracyhill-rp/contracts";
 
+import { newIdempotencyKey } from "../../shared/api/jobs";
 import { arrayMaxLength, stringMaxLength } from "../lorebook/contractBounds";
 
 // The contract's limits: a save past one came back as a bare "invalid provider key
 // request". The text inputs stop at theirs; the two counts are named before saving (Android 1.3.0's sentences).
 export const CUSTOM_ENDPOINT_TEXT_MAX = {
   name: stringMaxLength(customEndpointInputSchema.shape.name),
+  baseUrl: stringMaxLength(customEndpointInputSchema.shape.baseUrl),
+  apiKey: stringMaxLength(customEndpointInputSchema.shape.apiKey),
   modelId: stringMaxLength(customEndpointModelSchema.shape.id),
   modelLabel: stringMaxLength(customEndpointModelSchema.shape.label),
 };
@@ -53,4 +56,15 @@ function baseUrlProblem(name: string, baseUrl: string): string | null {
     return `Custom endpoint "${name}" has a user name or password in its base URL. Put the key in the API Key field instead.`;
   }
   return null;
+}
+
+/** A new endpoint's id in the contract's form (`ep_` and ten letters or digits), on secure and plain-http pages alike. */
+export function newEndpointDraftId(): string {
+  return `ep_${newIdempotencyKey().replace(/-/g, "").slice(0, 10)}`;
+}
+
+/** A model's max output or context as the contract takes it: a whole number inside the bounds. */
+export function tokenCountForSave(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(Math.round(value), max));
 }

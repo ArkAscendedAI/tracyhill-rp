@@ -2,8 +2,8 @@ import { openaiFastModeFor, workerEffortFor } from "@tracyhill-rp/model-catalog"
 import type { ChatRuntime } from "@tracyhill-rp/provider-runtime";
 
 /**
- * World-state extraction — the PRODUCER for phases 3-5.
- * Adversarial World phase 7.
+ * World-state extraction — the PRODUCER of the Adversarial World's threats,
+ * consequences and standings.
  *
  * ─── WHY A MODEL IS IN THIS LOOP AT ALL ──────────────────────────────────────
  *
@@ -168,22 +168,6 @@ export function buildExtractionInput(input: {
   ].join("\n");
 }
 
-/**
- * Locate and parse the first COMPLETE JSON object in a model reply.
- *
- * Balanced-brace scan, replacing the greedy `\{[\s\S]*\}` (2026-09-02). The
- * greedy match ran from the first `{` to the LAST `}`, so a reply truncated by
- * the output cap after any nested `}`, valid JSON followed by prose containing
- * a brace, or two objects in one reply all "matched" and then failed
- * JSON.parse — and the caller, which tested the same regex to decide whether
- * the response was a failure, saw braces and reported a quiet turn. The result
- * is tagged so "no JSON at all" and "JSON that did not parse" are both visible
- * as degradations; neither may look like nothing happened.
- *
- * A balanced span that fails to parse (prose braces before the JSON) is skipped
- * and the scan resumes at the next `{`; a span that never closes is a
- * truncated reply.
- */
 type JsonScan =
   | { status: "parsed"; value: unknown }
   | { status: "none" }
@@ -211,6 +195,22 @@ function balancedEnd(text: string, start: number): number {
   return -1;
 }
 
+/**
+ * Locate and parse the first COMPLETE JSON object in a model reply.
+ *
+ * A balanced-brace scan, not a greedy `\{[\s\S]*\}`: the greedy match runs
+ * from the first `{` to the LAST `}`, so a reply truncated by
+ * the output cap after any nested `}`, valid JSON followed by prose containing
+ * a brace, or two objects in one reply all "match" and then fail
+ * JSON.parse, and a caller that tests the same regex to decide whether
+ * the response was a failure sees braces and reports a quiet turn. The result
+ * is tagged so "no JSON at all" and "JSON that did not parse" are both visible
+ * as degradations; neither may look like nothing happened.
+ *
+ * A balanced span that fails to parse (prose braces before the JSON) is skipped
+ * and the scan resumes at the next `{`; a span that never closes is a
+ * truncated reply.
+ */
 export function scanJsonObject(text: string): JsonScan {
   let start = text.indexOf("{");
   if (start < 0) return { status: "none" };
@@ -325,10 +325,9 @@ export function parseExtraction(text: string, cast: string[]): Omit<WorldStateEx
 
 /**
  * Read the turn. Never throws: a failed extraction degrades to "nothing
- * happened", which is the same as the pre-phase-7 behaviour. The failure string
- * is returned rather than swallowed so the caller can raise a system_event —
- * silent degradation in a passive subsystem is the thing this codebase has been
- * burned by repeatedly.
+ * happened". The failure string
+ * is returned rather than swallowed so the caller can raise a system_event:
+ * a passive subsystem must not degrade silently.
  */
 export async function extractWorldState(input: {
   runtime: ChatRuntime | null;
@@ -377,6 +376,7 @@ export async function extractWorldState(input: {
     }, {
       onStart: () => {},
       onDelta: (delta) => { responseText += delta; },
+      onReset: () => { responseText = ""; },
       onThinkingDelta: () => {},
       onComplete: (result) => {
         usage = { modelId, inputTokens: result.usage.inputTokens ?? 0, outputTokens: result.usage.outputTokens ?? 0 };
@@ -466,6 +466,7 @@ export async function refuteDeath(input: {
     }, {
       onStart: () => {},
       onDelta: (delta) => { text += delta; },
+      onReset: () => { text = ""; },
       onThinkingDelta: () => {},
       onComplete: () => {},
     });

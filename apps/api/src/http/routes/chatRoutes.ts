@@ -2,12 +2,13 @@ import { Router } from "express";
 
 import type { ChatService } from "../../domain/chat/chatService";
 import type { MessageContextSnapshotRepository } from "../../domain/chat/messageContextSnapshotRepository";
+import type { ApiJobs } from "../../domain/jobs/apiJobs";
 import { createChatController } from "../controllers/chatController";
 import type { UserRepository } from "../../domain/users/userRepository";
 import type { SessionRepository } from "../../domain/workspace/sessionRepository";
 import { createRequireAuth } from "../middleware/requireAuth";
 
-export function createChatRoutes(chat: ChatService, users: UserRepository, deps: { contextSnapshots: MessageContextSnapshotRepository; sessions: SessionRepository }) {
+export function createChatRoutes(chat: ChatService, users: UserRepository, deps: { contextSnapshots: MessageContextSnapshotRepository; sessions: SessionRepository; jobs: ApiJobs }) {
   const router = Router();
   const controller = createChatController(chat, deps);
   router.use(createRequireAuth(users));
@@ -20,7 +21,7 @@ export function createChatRoutes(chat: ChatService, users: UserRepository, deps:
   router.delete("/sessions/:sessionId/messages/:messageId", controller.deleteMessage);
   router.post("/sessions/:sessionId/messages/truncate", controller.truncateMessages);
   router.post("/sessions/:sessionId/stream/stop", controller.stopSessionResponse);
-  router.post("/sessions/:sessionId/messages/:messageId/scene-resolve", controller.resolveSceneValidation);
+  router.post("/sessions/:sessionId/messages/:messageId/scene-resolve-jobs", controller.resolveSceneValidationJob);
   router.patch("/sessions/:sessionId/messages/:messageId/scene-edit", controller.editSceneMetadata);
   // Per-reply context snapshot: what the engine
   // assembled for that reply's turn, kept for the newest 50 replies per session.

@@ -1,8 +1,14 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
-import { getAdminStorage, purgeAdminImages } from "./adminApi";
+import { adminStorageResponseSchema, type AdminStorageResponse } from "@tracyhill-rp/contracts";
+
+import { getAdminStorage } from "./adminApi";
 import { Dialog } from "../../shared/ui/Dialog";
+
+/** The storage figures, read through their contract. */
+export async function readStorage(): Promise<AdminStorageResponse> {
+  return adminStorageResponseSchema.parse(await getAdminStorage());
+}
 
 type AdminStorageDialogProps = {
   open: boolean;
@@ -10,28 +16,19 @@ type AdminStorageDialogProps = {
 };
 
 export function AdminStorageDialog({ open, onClose }: AdminStorageDialogProps) {
-  const queryClient = useQueryClient();
-  const [confirmingPurge, setConfirmingPurge] = useState(false);
   const storageQuery = useQuery({
     queryKey: ["admin-storage"],
-    queryFn: getAdminStorage,
+    queryFn: readStorage,
     enabled: open,
-  });
-  const purgeMutation = useMutation({
-    mutationFn: purgeAdminImages,
-    onSuccess: async () => {
-      setConfirmingPurge(false);
-      await queryClient.invalidateQueries({ queryKey: ["admin-storage"] });
-      await queryClient.invalidateQueries({ queryKey: ["session-detail"] });
-      await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
-    },
   });
 
   if (!open) return null;
 
-  const busy = storageQuery.isLoading || purgeMutation.isPending;
+  const busy = storageQuery.isLoading;
   const data = storageQuery.data;
   const lowSpace = data ? data.diskTotal > 0 && data.diskFree / data.diskTotal < 0.1 : false;
+  // A server that could not read the disk says so (`diskRead: false`) and sends zeros; older servers send no flag.
+  const diskUnread = (data as { diskRead?: unknown } | undefined)?.diskRead === false;
 
   return (
     <Dialog open onClose={onClose} label="Storage" eyebrow="Admin" title="Storage" icon="database" size="md" closeDisabled={busy}>
@@ -41,35 +38,19 @@ export function AdminStorageDialog({ open, onClose }: AdminStorageDialogProps) {
           {data ? (
             <div className="stack stack-tight">
               <div className="stack stack-tight" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}>
-                <div className="section-head"><span className="muted">Disk Total</span><span>{formatGiB(data.diskTotal)}</span></div>
-                <div className="section-head"><span className="muted">Disk Used</span><span style={{ color: lowSpace ? "var(--red)" : undefined }}>{formatGiB(data.diskUsed)} ({formatPercent(data.diskUsed, data.diskTotal)})</span></div>
-                <div className="section-head"><span className="muted">Disk Free</span><span style={{ color: lowSpace ? "var(--red)" : "var(--green)" }}>{formatGiB(data.diskFree)}</span></div>
-                <div className="section-head"><span className="muted">Images</span><span>{data.dataDir.imageCount} files ({formatMiB(data.dataDir.images)})</span></div>
+                {diskUnread ? <p className="error small-copy">Disk figures could not be read.</p> : <>
+                  <div className="section-head"><span className="muted">Disk Total</span><span>{formatGiB(data.diskTotal)}</span></div>
+                  <div className="section-head"><span className="muted">Disk Used</span><span style={{ color: lowSpace ? "var(--red)" : undefined }}>{formatGiB(data.diskUsed)} ({formatPercent(data.diskUsed, data.diskTotal)})</span></div>
+                  <div className="section-head"><span className="muted">Disk Free</span><span style={{ color: lowSpace ? "var(--red)" : "var(--green)" }}>{formatGiB(data.diskFree)}</span></div>
+                </>}
                 <div className="section-head"><span className="muted">User Data</span><span>{formatMiB(data.dataDir.users)}</span></div>
                 <div className="section-head"><span className="muted">Data Total</span><span>{formatMiB(data.dataDir.total)}</span></div>
               </div>
-              {confirmingPurge ? (
-                <div className="stack stack-tight">
-                  <p className="error">Purge all generated images across all users? This cannot be undone.</p>
-                  <div className="row gap-sm end">
-                    <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmingPurge(false)}>
-                      Cancel
-                    </button>
-                    <button type="button" className="danger-button" disabled={busy} onClick={() => purgeMutation.mutate()}>
-                      {purgeMutation.isPending ? "Purging..." : "Confirm Purge Images"}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
             </div>
           ) : null}
-          {purgeMutation.error ? <p className="error">{purgeMutation.error.message}</p> : null}
           <div className="row gap-sm end wrap-row">
             <button type="button" className="secondary-button" disabled={busy} onClick={() => storageQuery.refetch()}>
               Refresh
-            </button>
-            <button type="button" className="danger-button" disabled={busy || !data?.dataDir.imageCount || confirmingPurge} onClick={() => setConfirmingPurge(true)}>
-              Purge Images
             </button>
             <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
               Close

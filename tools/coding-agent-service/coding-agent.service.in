@@ -1,0 +1,42 @@
+# The coding-agent service as a systemd unit: one instance per user, and an
+# optional test tier with the same text under another name.
+#
+#   sudo install -m 644 coding-agent.service.in /etc/systemd/system/coding-agent@.service
+#   sudo install -m 644 coding-agent.service.in /etc/systemd/system/coding-agent-test@.service   (optional)
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now coding-agent@alice
+#
+# The instance name is the user the agents run as: coding-agent@alice runs as
+# alice, from /home/alice/.local/share/coding-agent (the unit's name before the
+# @ names the folder, so coding-agent-test@alice uses .../coding-agent-test).
+# That folder holds `current` (a release installed by bin/release.sh), data/,
+# certs/ (agent-cert.pem, agent-key.pem) and agent.env (owner-only: the shared
+# secret, the port, the allowed addresses, the panels; see ENVIRONMENT.md).
+
+[Unit]
+Description=Coding-agent service for TracyHill RP's coding panels (%p, user %i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+WorkingDirectory=/home/%i/.local/share/%p/current
+Environment=DATA_DIR=/home/%i/.local/share/%p/data
+Environment=CERT_DIR=/home/%i/.local/share/%p/certs
+EnvironmentFile=/home/%i/.local/share/%p/agent.env
+ExecStart=/usr/bin/node --max-old-space-size=2048 server.js
+Restart=always
+RestartSec=5
+# Memory: no throttling below the ceiling, a ceiling under the host's memory, a
+# small swap allowance, and an out-of-memory kill takes the offending process
+# only (normally a runaway command an agent started), so the service and its
+# other sessions keep running.
+MemoryHigh=infinity
+MemoryMax=13G
+MemorySwapMax=2G
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target

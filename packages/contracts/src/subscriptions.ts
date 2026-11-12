@@ -6,10 +6,16 @@ import { z } from "zod";
 // inside the runner service. The app never sees a token — these shapes carry
 // state and account identity only.
 
-export const subscriptionProviderSchema = z.enum(["claude", "chatgpt"]);
+export const subscriptionProviderSchema = z.enum([
+  "claude",
+  "chatgpt",
+]);
 export type SubscriptionProvider = z.infer<typeof subscriptionProviderSchema>;
 
-export const SUBSCRIPTION_PROVIDERS = ["claude", "chatgpt"] as const satisfies readonly SubscriptionProvider[];
+export const SUBSCRIPTION_PROVIDERS = [
+  "claude",
+  "chatgpt",
+] as const satisfies readonly SubscriptionProvider[];
 
 // Which catalog provider each subscription unlocks. The bridge model ids keep
 // their `-bridge` / `-codex-bridge` suffixes; gating rides the existing
@@ -34,6 +40,12 @@ export const subscriptionStatusSchema = z.object({
   // false when this deployment has no reachable runner (the feature is then
   // shown as unavailable instead of as a broken connection).
   available: z.boolean(),
+  // The account whose sign-in serves this one for the provider, when an operator linked them: the fields above are
+  // then that account's connection, and this account cannot sign in or out of it. Absent when there is no link.
+  linkedFrom: z.string().nullable().optional(),
+  // True while the server checks the sign-in with the runner in the background (a verified read answers the stored
+  // status at once and starts the check): read again until it is false.
+  verifying: z.boolean(),
 });
 export type SubscriptionStatus = z.infer<typeof subscriptionStatusSchema>;
 
@@ -94,5 +106,6 @@ export function emptySubscriptionStatus(provider: SubscriptionProvider, availabl
     verifiedAt: null,
     lastError: null,
     available,
+    verifying: false,
   };
 }

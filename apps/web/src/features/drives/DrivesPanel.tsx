@@ -139,6 +139,7 @@ export function DrivesPanel({ open, onClose, initialCampaignId, initialCharacter
 
   const cacheUserQuery = createUserScopedCacheWriter(queryClient);
   const saveMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (input: DriveSaveInput) => saveDriveSheetChecked(input, {
       getDrives, updateDrive: (c, n, sheet) => updateDrive(c, n, sheet),
       adopt: (c, fresh) => { cacheUserQuery(["drives", c], fresh); },
@@ -160,11 +161,13 @@ export function DrivesPanel({ open, onClose, initialCampaignId, initialCharacter
     onError: (e: Error) => setError(e.message),
   });
   const deleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (name: string) => deleteDrive(campaignId!, name),
     onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["drives", campaignId] }); setSelected(null); setConfirmDelete(false); },
     onError: (e: Error) => setError(e.message),
   });
   const revertMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: (historyId: string) => revertDrive(campaignId!, selected!, historyId),
     onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["drives", campaignId] }); queryClient.invalidateQueries({ queryKey: ["drive-history", campaignId, selected] }); setShowHistory(false); },
     onError: (e: Error) => setError(e.message),
@@ -227,7 +230,7 @@ export function DrivesPanel({ open, onClose, initialCampaignId, initialCharacter
           <aside className="drives-list">
             <QueryError query={drivesQuery} label="Unable to load drive sheets" />
             {drivesQuery.isLoading ? <p className="muted small-copy">Loading drive sheets…</p> : null}
-            {drivesQuery.isSuccess && names.length === 0 && <p className="muted small-copy">No drive sheets yet. Seed via the wizard, the backfill tool, or create one below.</p>}
+            {drivesQuery.isSuccess && names.length === 0 && <p className="muted small-copy">No drive sheets yet. The wizard writes them for a new campaign, or create one below.</p>}
             {names.map((name) => (
               <button key={name} className={`drives-list-row ${selected === name ? "is-selected" : ""}`} onClick={() => { if (name !== selected) guardDirty(() => setSelected(name)); }}>
                 <span className="drives-list-name"><Icon name="masks" size={13} /> {name}{playerKeySet.has(name.toLocaleLowerCase()) ? " · Player (reference)" : ""}</span>

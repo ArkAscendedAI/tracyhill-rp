@@ -28,12 +28,11 @@ export interface EmbeddingCoverageDeps {
 const REMIND_MS = 7 * 24 * 60 * 60 * 1000;
 const lastReported = new Map<string, { missing: number; stale: number; total: number; at: number }>();
 
-// A campaign nobody has played for two weeks is dormant (2026-09-27): its gap
+// A campaign nobody has played for two weeks is dormant: its gap
 // degrades nothing until someone opens it again, and then the next check
-// reports it. Two dormant campaigns of one account re-warned after every API
-// restart (the in-process memory above resets per deploy), a drumbeat that
-// became alert fatigue. The persistent check against system_events below
-// keeps a known gap quiet across restarts too.
+// reports it. Otherwise a dormant campaign would warn again after every API
+// restart (the in-process memory above resets with the process). The persistent
+// check against system_events below keeps a known gap quiet across restarts too.
 export const COVERAGE_ACTIVE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**

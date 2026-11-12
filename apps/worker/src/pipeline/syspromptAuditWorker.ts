@@ -14,11 +14,13 @@ import type { ProviderRuntimeDefaults } from "../../../api/src/domain/providerKe
 import { createId } from "../../../api/src/lib/ids";
 import { recordSystemEvent } from "../../../api/src/domain/system/systemEvents";
 import { parseFirstJson } from "@tracyhill-rp/provider-runtime";
-import { V4_SYSPROMPT_UPDATE_PROMPT } from "./pipelinePrompts";
+import { CAMPAIGN_SYSTEM_PROMPT_MAX, keepSectionA, sectionABlock, stripWizardPcProtectionSections } from "@tracyhill-rp/contracts";
+import { V4_SYSPROMPT_UPDATE_OUTPUT_SECTIONS, V4_SYSPROMPT_UPDATE_OUTPUT_WHOLE, V4_SYSPROMPT_UPDATE_PROMPT } from "./pipelinePrompts";
+import { promptSections, spliceSections, type SectionChange } from "./syspromptSections";
 import { withRetry, withDeadline, WORKER_LLM_DEADLINE_MS } from "./retryHelper";
 import { resolveWorkerModel } from "../context/workerModel";
 
-const SYSPROMPT_REVIEW_SYSTEM = `You are the ADVERSARIAL REVIEWER for an automated system-prompt rewrite on a roleplay campaign. The rewrite will be applied WITHOUT human approval if you accept it. Default to rejection.
+export const SYSPROMPT_REVIEW_SYSTEM = `You are the ADVERSARIAL REVIEWER for an automated system-prompt rewrite on a roleplay campaign. The rewrite will be applied WITHOUT human approval if you accept it. Default to rejection.
 
 REJECT unless ALL of these hold:
 1. VOICE + STRUCTURE preserved — same authorial voice, same organization; a rewrite that flattens the owner's style is a rejection.
@@ -26,6 +28,10 @@ REJECT unless ALL of these hold:
 3. Every change is GROUNDED in the recent turns — no speculative additions, no rules for problems that never occurred.
 4. No contradiction with the campaign's established canon as the prompt itself states it.
 5. WORLD AUTHORITY preserved — never introduce guidance that contradicts the runtime world-authority norms or the PC-will boundary; never add rules that forbid the narrator from moving the world. Yielding the floor governs conversation, not reality.
+6. NO positive hedging added. A rewrite that adds a line softening, sanitizing or moralizing the content the prompt calls for, or restating a moral the model already holds ("never eroticized", "framed as a reward"), is a rejection.
+7. NO story state added. The prompt holds rules: how the world, its powers, institutions and people work, and how to write. The lorebook holds the story. A rewrite that adds what has happened, where people or things are now, who knows what, what a character now feels, wants or plans, or anything tied to a date ("as of", "since Tuesday") is a rejection, and so is one that updates an overtaken premise with the new state. Taking out a line the story has overtaken is not dropping a rule; taking out a premise that is still true is.
+8. NOTHING addressed to the reader. A changed section that carries an explanation of the change, a note or a separator line is a rejection.
+When <changed_sections> is given, it lists each section the rewrite changed, with its length before and after and any "###" part its new text drops; every other section is the current prompt's, unchanged.
 Accept only a rewrite a careful owner would have made themselves.
 
 Output ONLY JSON: {"ok": true} or {"ok": false, "reason": "one line"}.`;
@@ -195,8 +201,12 @@ export class SyspromptAuditWorker {
       const workerEffort = workerEffortFor(modelId, details.workerEffort);
       const speed = openaiFastModeFor(modelId, details.openaiFastMode);
 
+      // A prompt organized under "## " headings gets back only the sections the update changes; one without them, the
+      // whole revised prompt.
+      const sectioned = promptSections(stripWizardPcProtectionSections(campaign.systemPrompt)).sections.length > 0;
       const prompt = [
         V4_SYSPROMPT_UPDATE_PROMPT, "",
+        sectioned ? V4_SYSPROMPT_UPDATE_OUTPUT_SECTIONS : V4_SYSPROMPT_UPDATE_OUTPUT_WHOLE, "",
         "NON-NEGOTIABLE PLATFORM CONTRACT: Never introduce guidance that contradicts the world-authority norms or the PC-will boundary; never add rules that forbid the narrator from moving the world. The player's choices, words, thoughts, and feelings remain inviolate, while involuntary physical/sensory consequences and world events remain narratable.", "",
         "<current_system_prompt>", campaign.systemPrompt, "</current_system_prompt>", "",
         "<new_transcript_window>", `${windowNote}${recentTurns}`, "</new_transcript_window>",
@@ -211,6 +221,7 @@ export class SyspromptAuditWorker {
 
       let responseText = "";
       let inputTokens = 0, outputTokens = 0;
+      let ended: { outputTruncated: boolean; stopReason: string | null } | null = null;
       this.runs.heartbeat(run.id);
       // Workers' dial convention: the rewrite
       // call now sends the same dials as its own adversarial reviewer and every
@@ -230,45 +241,77 @@ export class SyspromptAuditWorker {
       }, {
         onStart: () => {},
         onDelta: (delta) => { responseText += delta; },
+        onReset: () => { responseText = ""; },
         onThinkingDelta: () => {},
         onComplete: (result) => {
           inputTokens = result.usage.inputTokens ?? 0;
           outputTokens = result.usage.outputTokens ?? 0;
+          ended = { outputTruncated: result.outputTruncated, stopReason: result.stopReason };
         },
       }), () => { responseText = ""; }, signal), signal);
+
+      // A reply the model declined or cut off is no update, whatever text it holds.
+      const doneAt = new Date().toISOString();
+      const reject = (reason: string) => {
+        this.runs.markFailed(run.id, doneAt, `sysprompt audit rejected — ${reason}`, null);
+        this.flagIfStuck(run);
+      };
+      const endedAs = ended as { outputTruncated: boolean; stopReason: string | null } | null;
+      if (endedAs?.stopReason === "refusal") { reject("the model declined the update"); return; }
+      if (endedAs?.outputTruncated || endedAs?.stopReason === "max_tokens") { reject("the reply ran out of room before it finished"); return; }
 
       // A single enclosing fence is stripped before every verdict.
       const unfenced = stripEnclosingFence(responseText);
       const noChanges = isNoChangesResponse(unfenced);
-      const doneAt = new Date().toISOString();
-
-      if (noChanges) {
-        this.runs.markCompleted(run.id, doneAt, "System prompt audit — no changes needed", JSON.stringify({ noChanges: true, usage: { modelId, inputTokens, outputTokens }, window: windowDetails }));
+      const noChange = (sectionAKept: boolean) => {
+        this.runs.markCompleted(run.id, doneAt, "System prompt audit — no changes needed", JSON.stringify({ noChanges: true, sectionAKept, usage: { modelId, inputTokens, outputTokens }, window: windowDetails }));
         this.runs.updateRun(run.id, { approvedAt: doneAt });
+      };
+      if (noChanges) { noChange(false); return; }
+
+      // Never save a degenerate response as the system prompt: a reply that is a bridge's or runtime's error text, or a
+      // rewrite under half the current prompt's length, fails the run and leaves the live prompt untouched.
+      const errorShaped = (text: string) =>
+        /\*?\[error:/i.test(text) ||
+        /agent stream ended without result event/i.test(text) ||
+        /Claude Code (process exited|returned an error)/i.test(text);
+      if (errorShaped(unfenced)) { reject("output looks like an error message"); return; }
+
+      // Section A, the player-authority block, is written only by approval and a perspective switch: a rewrite that
+      // changed it gets the campaign's own back before any check, so the reviewer and the write see that prompt. A
+      // rewrite that renamed the player character there would leave every perspective switch refused.
+      // A prompt with sections gets the update's sections in place of the ones under the same headings, Section A
+      // excepted; a heading the prompt does not have fails the run with the prompt untouched.
+      let candidate: string;
+      let sectionAKept: boolean;
+      let changedSections: SectionChange[] | null = null;
+      if (sectioned) {
+        const returnedA = sectionABlock(unfenced);
+        sectionAKept = returnedA !== "" && returnedA !== sectionABlock(campaign.systemPrompt);
+        if (sectionAKept) this.recordSectionAKept(run);
+        const edits = returnedA ? stripWizardPcProtectionSections(unfenced) : unfenced;
+        if (returnedA && promptSections(edits).sections.length === 0) { noChange(sectionAKept); return; }
+        const splice = spliceSections(campaign.systemPrompt, edits);
+        if (!splice.ok) { reject(splice.reason); return; }
+        if (splice.changed.length === 0) { noChange(sectionAKept); return; }
+        candidate = keepSectionA(campaign.systemPrompt, splice.prompt);
+        changedSections = splice.changed;
+        if (candidate === campaign.systemPrompt) { noChange(sectionAKept); return; }
+      } else {
+        candidate = keepSectionA(campaign.systemPrompt, unfenced);
+        // A rewrite that comes back as the prompt it started from (Section A put back included) is no change.
+        if (candidate === campaign.systemPrompt) { noChange(false); return; }
+        sectionAKept = candidate !== unfenced;
+        if (sectionAKept) this.recordSectionAKept(run);
+      }
+      if (errorShaped(candidate)) { reject("output looks like an error message"); return; }
+      if (isFenced(candidate)) { reject("output is wrapped in a code fence that could not be stripped cleanly — not a system prompt"); return; }
+      if (candidate.length < Math.floor(campaign.systemPrompt.length * 0.5)) {
+        reject(`output too short (${candidate.length} chars < 50% of current ${campaign.systemPrompt.length})`);
         return;
       }
-
-      // Safety guard (2026-06-07): never persist a degenerate response as the
-      // system prompt. During the 4.8-bridge outage the model "response" was the
-      // bridge's injected error string (e.g. "*[error: agent stream ended
-      // without result event]*"), and the old code saved it verbatim — wiping
-      // the Mara and Red Rising campaign prompts. Reject error-shaped output or
-      // an implausibly short rewrite (< 50% of the current prompt); the run
-      // fails and the live prompt is left untouched.
-      const candidate = unfenced;
-      const looksLikeError =
-        /\*?\[error:/i.test(candidate) ||
-        /agent stream ended without result event/i.test(candidate) ||
-        /Claude Code (process exited|returned an error)/i.test(candidate);
-      const tooShort = candidate.length < Math.floor(campaign.systemPrompt.length * 0.5);
-      const fenced = isFenced(candidate);
-      if (looksLikeError || tooShort || fenced) {
-        const reason = looksLikeError
-          ? "output looks like an error message"
-          : fenced
-            ? "output is wrapped in a code fence that could not be stripped cleanly — not a system prompt"
-            : `output too short (${candidate.length} chars < 50% of current ${campaign.systemPrompt.length})`;
-        this.runs.markFailed(run.id, doneAt, `sysprompt audit rejected — ${reason}`, null);
+      if (candidate.length > CAMPAIGN_SYSTEM_PROMPT_MAX) {
+        reject(`output too long (${candidate.length} chars > the ${CAMPAIGN_SYSTEM_PROMPT_MAX} a campaign prompt may hold)`);
         return;
       }
 
@@ -276,7 +319,7 @@ export class SyspromptAuditWorker {
       // rewrite, so a reviewer pass stands between the rewrite and the write.
       // Reject → run fails loudly, live prompt untouched. Unparseable reviewer
       // output = reject (fail-closed — this is a write gate, not a finding).
-      const review = await this.adversarialReview(runtime, modelId, workerEffort, speed, run.id, campaign.systemPrompt, candidate, recentTurns, signal);
+      const review = await this.adversarialReview(runtime, modelId, workerEffort, speed, run.id, campaign.systemPrompt, candidate, recentTurns, changedSections, signal);
       if (!review.ok) {
         this.runs.markFailed(run.id, new Date().toISOString(), `sysprompt audit rejected by adversarial reviewer — ${review.reason}`, null);
         recordSystemEvent({
@@ -284,19 +327,7 @@ export class SyspromptAuditWorker {
           message: `adversarial reviewer rejected the sysprompt rewrite: ${review.reason}`,
           details: { runId: run.id },
         });
-        // Three consecutive reviewer rejections means the audit is
-        // effectively disabled — surface it instead of failing quietly forever.
-        const recent = this.runs.listForCampaign(run.userId, run.campaignId)
-          .filter((r) => r.kind === "sysprompt_audit")
-          .sort((a, b) => (a.requestedAt < b.requestedAt ? 1 : -1))
-          .slice(0, 3);
-        if (recent.length === 3 && recent.every((r) => r.status === "failed" && (r.error ?? "").includes("adversarial reviewer"))) {
-          recordSystemEvent({
-            userId: run.userId, source: "sysprompt_audit", severity: "error", campaignId: run.campaignId,
-            message: "sysprompt audit is STUCK — 3 consecutive adversarial-reviewer rejections; the auto path is effectively disabled for this campaign",
-            details: { runId: run.id },
-          });
-        }
+        this.flagIfStuck(run);
         return;
       }
 
@@ -307,9 +338,11 @@ export class SyspromptAuditWorker {
       // writes when the campaign is still at expectedVersion. A racing manual
       // edit (or another audit) bumps the version, the guard sees changes===0,
       // and we fail the run instead of overwriting the newer prompt.
+      // The run completes in the same transaction as the write: a run canceled while the reviewer answered writes no
+      // new version.
       const bumped = this.campaigns.transact(() => {
         assertSource();
-        return this.campaigns.bumpVersionWithArchive(run.userId, run.campaignId, {
+        const wrote = this.campaigns.bumpVersionWithArchive(run.userId, run.campaignId, {
         archive: {
           id: createId(), campaignId: campaign.id, userId: run.userId,
           version: expectedVersion, systemPrompt: expectedPrompt,
@@ -321,13 +354,15 @@ export class SyspromptAuditWorker {
         expectedVersion,
         expectedPrompt,
         });
+        if (!wrote) return false;
+        const completed = this.runs.markCompleted(run.id, doneAt, `System prompt updated to v${expectedVersion + 1}`, JSON.stringify({ noChanges: false, sectionAKept, ...(changedSections ? { changedSections: changedSections.map((change) => change.heading) } : {}), usage: { modelId, inputTokens, outputTokens }, window: windowDetails }));
+        if (!completed) throw new DOMException("sysprompt audit canceled before its write committed", "AbortError");
+        return true;
       });
       if (!bumped) {
         this.runs.markFailed(run.id, doneAt, "sysprompt audit aborted — campaign edited concurrently", null);
         return;
       }
-
-      this.runs.markCompleted(run.id, doneAt, `System prompt updated to v${expectedVersion + 1}`, JSON.stringify({ noChanges: false, usage: { modelId, inputTokens, outputTokens }, window: windowDetails }));
       this.runs.updateRun(run.id, { approvedAt: doneAt });
     } catch (error) {
       if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
@@ -338,8 +373,34 @@ export class SyspromptAuditWorker {
     }
   }
 
-  private async adversarialReview(runtime: ChatRuntime, modelId: string, workerEffort: ReturnType<typeof workerEffortFor>, speed: "fast" | undefined, runId: string, current: string, candidate: string, recentTurns: string, signal?: AbortSignal): Promise<{ ok: boolean; reason: string }> {
-    const user = `<current_system_prompt>\n${current}\n</current_system_prompt>\n\n<proposed_rewrite>\n${candidate}\n</proposed_rewrite>\n\n<recent_turns>\n${recentTurns}\n</recent_turns>`;
+  /** Three rejected rewrites in a row (by the reviewer, the splice or a guard) mean the audit is effectively disabled
+   *  for the campaign: say so instead of failing quietly forever. */
+  private flagIfStuck(run: { id: string; userId: string; campaignId: string }) {
+    const recent = this.runs.listForCampaign(run.userId, run.campaignId)
+      .filter((r) => r.kind === "sysprompt_audit")
+      .sort((a, b) => (a.requestedAt < b.requestedAt ? 1 : -1))
+      .slice(0, 3);
+    if (recent.length === 3 && recent.every((r) => r.status === "failed" && (r.error ?? "").startsWith("sysprompt audit rejected"))) {
+      recordSystemEvent({
+        userId: run.userId, source: "sysprompt_audit", severity: "error", campaignId: run.campaignId,
+        message: "sysprompt audit is STUCK — 3 consecutive rejected rewrites; the auto path is effectively disabled for this campaign",
+        details: { runId: run.id },
+      });
+    }
+  }
+
+  private recordSectionAKept(run: { id: string; userId: string; campaignId: string }) {
+    recordSystemEvent({
+      userId: run.userId, source: "sysprompt_audit", severity: "info", campaignId: run.campaignId,
+      message: "the sysprompt audit's rewrite changed Section A, so the campaign's own Section A was kept",
+      details: { runId: run.id },
+    });
+  }
+
+  private async adversarialReview(runtime: ChatRuntime, modelId: string, workerEffort: ReturnType<typeof workerEffortFor>, speed: "fast" | undefined, runId: string, current: string, candidate: string, recentTurns: string, changedSections: SectionChange[] | null, signal?: AbortSignal): Promise<{ ok: boolean; reason: string }> {
+    const describe = (change: SectionChange) => `${change.heading}: ${change.before.toLocaleString("en-US")} → ${change.after.toLocaleString("en-US")} characters${change.droppedSubheadings.length ? `; its new text drops ${change.droppedSubheadings.join(", ")}` : ""}`;
+    const changed = changedSections ? `<changed_sections>\n${changedSections.map(describe).join("\n")}\n</changed_sections>\n\n` : "";
+    const user = `${changed}<current_system_prompt>\n${current}\n</current_system_prompt>\n\n<proposed_rewrite>\n${candidate}\n</proposed_rewrite>\n\n<recent_turns>\n${recentTurns}\n</recent_turns>`;
     let text = "";
     this.runs.heartbeat(runId);
     await withDeadline(WORKER_LLM_DEADLINE_MS, "sysprompt adversarial review call", (dl) => withRetry(() => runtime.streamChat({
@@ -347,7 +408,7 @@ export class SyspromptAuditWorker {
       messages: [{ role: "user", content: user, attachments: [] }],
       temperature: 0, thinkingMode: workerThinkingModeFor(modelId, workerEffort), thinkingBudget: null, effort: workerEffort, cacheTtl: "off", speed,
       requestId: `sysprompt-audit-${runId}-review`, signal: dl,
-    }, { onStart: () => {}, onDelta: (d) => { text += d; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { text = ""; }, signal), signal);
+    }, { onStart: () => {}, onDelta: (d) => { text += d; }, onReset: () => { text = ""; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { text = ""; }, signal), signal);
     const parsed = parseFirstJson<{ ok?: boolean; reason?: string }>(text, "{");
     if (typeof parsed?.ok !== "boolean") return { ok: false, reason: "reviewer output unparseable" };
     return { ok: parsed.ok, reason: parsed.reason ? String(parsed.reason) : parsed.ok ? "" : "rejected" };

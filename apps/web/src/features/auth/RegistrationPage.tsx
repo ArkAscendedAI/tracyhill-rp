@@ -20,6 +20,7 @@ export function RegistrationPage({ registrationOpen = true, termsRequired = true
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [localError, setLocalError] = useState("");
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: register,
     onSuccess: async (response) => {
       setPassword("");

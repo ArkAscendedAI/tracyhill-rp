@@ -1,6 +1,7 @@
 import type { RequestHandler } from "express";
 
 import type { UserRepository } from "../../domain/users/userRepository";
+import { setAccountRole } from "../auditContext";
 
 export function createRequireAuth(users: UserRepository): RequestHandler {
   return (req, res, next) => {
@@ -14,6 +15,7 @@ export function createRequireAuth(users: UserRepository): RequestHandler {
       res.status(401).json({ error: "authentication required" });
       return;
     }
+    setAccountRole(res, user.role);
     next();
   };
 }

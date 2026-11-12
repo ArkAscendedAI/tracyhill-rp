@@ -10,6 +10,8 @@ export const users = sqliteTable("users", {
   trustedDevices: text("trusted_devices").notNull().default("[]"),
   role: text("role").notNull(),
   passwordHash: text("password_hash").notNull(),
+  // The model this account's new sessions start on (0097); null follows the server's rule.
+  defaultModelId: text("default_model_id"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => ({

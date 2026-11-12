@@ -6,26 +6,21 @@ import { Readable } from "node:stream";
 import { readSseEvents, stripCacheSentinels, type ChatRuntime, foldEffortToLadder } from "@tracyhill-rp/provider-runtime";
 import { getChatModel } from "@tracyhill-rp/model-catalog";
 
-
 const CODEX_BRIDGE_SUFFIX = "-codex-bridge";
 // Dead-stream backstop ABOVE the shared reader's 10-min per-read inactivity
 // gate — NOT the working-call governor. It must clear the campaign audit's
 // 120-min max-effort per-call deadline so long calls abort via withDeadline
 // (classified resumable, checkpoint preserved) instead of a raw request
-// destroy — the 2026-07-13 "EPIPE at the 35-min ceiling" failure class.
+// destroy, which fails the call with an EPIPE.
 const CODEX_STREAM_TIMEOUT_MS = 130 * 60_000;
 
 /**
  * The App Server effort for a composer/worker call. An explicit session effort
  * folds onto the model's ladder exactly like the direct Responses path
  * (`foldEffortToLadder`: an exact rung passes, a level above the top folds
- * DOWN to the nearest rung, a level below the floor folds UP to the floor).
- * It used to fold any out-of-ladder value UP to the catalog default — the
- * model's max — so a stale "none"/"minimal" PATCH ran at max on the bridge
- * while the same value ran at low/none on the direct twin. A null
- * effort keeps the catalog default (= the model's max under the max-defaults
- * rule; the hidden "medium" worker tier that once lived here is GONE since
- * 2026-07-14).
+ * DOWN to the nearest rung, a level below the floor folds UP to the floor),
+ * so one value runs at the same level on the bridge and on the direct twin.
+ * A null effort keeps the catalog default, the model's highest level.
  */
 export function resolveCodexBridgeEffort(model: { effortOptions?: readonly string[]; defaultEffort?: string }, effort: string | null | undefined): string {
   if (effort && model.effortOptions?.length) return foldEffortToLadder(effort as Parameters<typeof foldEffortToLadder>[0], model.effortOptions);
@@ -69,12 +64,10 @@ export function createCodexBridgeChatRuntime(connection: CodexBridgeConnection |
       const model = getChatModel(input.modelId);
       if (model?.provider !== "codex-bridge" || !input.modelId.endsWith(CODEX_BRIDGE_SUFFIX)) throw new Error("unsupported CodexBridge model");
       const wireModel = input.modelId.slice(0, -CODEX_BRIDGE_SUFFIX.length);
-      // Explicit effort wins; the fallback is the catalog default (= the
-      // model's max under the max-defaults rule). The short-lived hidden
-      // "medium" worker tier that used to live here is GONE
-      // (2026-07-14): it silently regressed the audit's refute judgment, and
+      // Explicit effort wins; the fallback is the catalog default (the
+      // model's highest level). No tier is chosen here:
       // reasoning depth must be visible and dialable, never tiered in a
-      // runtime. Workers now pass explicit effort resolved from the Engine
+      // runtime. Workers pass explicit effort resolved from the Engine
       // panel's workerEffort dial (workerEffortFor, model-catalog); chat
       // requests always carried explicit effort from the ladder UI. The
       // deadline problem that motivated the tier is solved where it belonged:
@@ -145,6 +138,9 @@ export function createCodexBridgeChatRuntime(connection: CodexBridgeConnection |
               else if (event.name === "text_delta") {
                 const data = parseEvent<{ delta?: string }>(event.data);
                 if (data.delta) callbacks.onDelta(data.delta);
+              } else if (event.name === "text_reset") {
+                if (!callbacks.onReset) throw new Error(CODEX_REPLY_RESTARTED);
+                callbacks.onReset();
               } else if (event.name === "thinking_delta") {
                 const data = parseEvent<{ delta?: string }>(event.data);
                 if (data.delta) callbacks.onThinkingDelta(data.delta);
@@ -172,6 +168,9 @@ export function createCodexBridgeChatRuntime(connection: CodexBridgeConnection |
     },
   };
 }
+
+// The error a caller without onReset gets when the reply restarts; the worker retry helper treats it as transient.
+export const CODEX_REPLY_RESTARTED = "CodexBridge reply restarted after a dropped stream, and this caller cannot take back the text it already received";
 
 function parseEvent<T>(raw: string): T {
   try { return JSON.parse(raw) as T; }

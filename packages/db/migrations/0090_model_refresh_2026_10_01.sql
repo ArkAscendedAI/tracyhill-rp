@@ -5,11 +5,8 @@
 --   mimo-v2.5                        -> mimo-v2.6-flash           (same; V2.6 Flash is V2.5's price point)
 --   gpt-5.3-codex-spark-codex-bridge -> gpt-6-luna-codex-bridge   (Codex retired Spark 2026-09-14)
 --   gpt-5.5-codex-bridge             -> gpt-6.1-sol-codex-bridge  (GPT-5.5 leaves Codex 2026-10-14)
--- Measured before writing (a copy of a live database, 2026-10-01): no session, pending
--- reply, wizard run, session dial or pipeline run references any of them; only 22
--- historical messages do, and messages keep their original model_id on purpose
--- (0060/0073/0080 pattern). So this is the safety net for anything written between
--- the measurement and the deploy. Every statement is idempotent (`WHERE … IN (…)`).
+-- Messages keep their original model_id on purpose (0060/0073/0080 pattern).
+-- Every statement is idempotent (`WHERE … IN (…)`).
 -- Key lists: the sessions' Engine model dials (packages/contracts context.ts, minus
 -- embeddingModel) and every model key the run-details writers store
 -- (pipelineQueueService + pipelineService recapModel; 0082/0087's lesson).

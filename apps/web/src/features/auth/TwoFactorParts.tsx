@@ -2,6 +2,8 @@ import { useState } from "react";
 
 import type { TotpSetup } from "@tracyhill-rp/contracts";
 
+import { copyText } from "../../shared/ui/copyText";
+
 // The parts of authenticator setup the sign-in setup page and the account dialog share.
 
 /** The QR code, the key to type, and on a phone a link that opens the authenticator app. */
@@ -20,7 +22,7 @@ export function TotpSetupBlock({ setup }: { setup: TotpSetup }) {
 
 /** Recovery codes, shown once, with a copy button; the caller decides what "done" does. */
 export function RecoveryCodesBlock({ codes, onDone, doneLabel }: { codes: string[]; onDone: () => void; doneLabel: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"no" | "copied" | "failed">("no");
   return (
     <div className="stack stack-tight">
       <p className="small-copy">Save these recovery codes somewhere safe, such as a password manager or a printed page. Each one signs you in once if you lose your phone. They are not shown again.</p>
@@ -31,12 +33,13 @@ export function RecoveryCodesBlock({ codes, onDone, doneLabel }: { codes: string
         <button
           type="button"
           className="secondary-button"
-          onClick={() => { void navigator.clipboard?.writeText(codes.join("\n")).then(() => setCopied(true), () => setCopied(false)); }}
+          onClick={() => { void copyText(codes.join("\n")).then((done) => setCopied(done ? "copied" : "failed")); }}
         >
-          {copied ? "Copied" : "Copy codes"}
+          {copied === "copied" ? "Copied" : "Copy codes"}
         </button>
         <button type="button" onClick={onDone}>{doneLabel}</button>
       </div>
+      {copied === "failed" ? <p className="error small-copy" role="alert">Copy failed: select the codes and copy them.</p> : null}
     </div>
   );
 }

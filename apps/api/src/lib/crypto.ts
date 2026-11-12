@@ -5,14 +5,27 @@ const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 const PREFIX = "enc:";
 
+/**
+ * Finds the stored encrypted values in a text, wherever they sit (a whole column, or a string inside stored JSON): what
+ * encryptValue() writes. A new expression each call, since a global one keeps its position between uses.
+ */
+export function encryptedValuePattern(): RegExp {
+  return /enc:[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+/g;
+}
+
 let derivedKey: Buffer | null = null;
+
+/** The 256-bit encryption key a session secret gives (HKDF). */
+export function deriveEncryptionKey(sessionSecret: string): Buffer {
+  return Buffer.from(crypto.hkdfSync("sha256", sessionSecret, "tracyhill-rp-provider-keys", "aes-256-gcm-key", 32));
+}
 
 /**
  * Derive a 256-bit encryption key from the session secret via HKDF.
  * Called once at startup.
  */
 export function initEncryptionKey(sessionSecret: string) {
-  derivedKey = Buffer.from(crypto.hkdfSync("sha256", sessionSecret, "tracyhill-rp-provider-keys", "aes-256-gcm-key", 32));
+  derivedKey = deriveEncryptionKey(sessionSecret);
 }
 
 function getKey(): Buffer {
@@ -25,9 +38,20 @@ function getKey(): Buffer {
  * Returns empty string for empty/whitespace-only input.
  */
 export function encryptValue(plaintext: string): string {
+  return encryptUnder(getKey, plaintext);
+}
+
+/** encryptValue() under a given key instead of this process's own. */
+export function encryptValueWith(key: Buffer, plaintext: string): string {
+  return encryptUnder(() => key, plaintext);
+}
+
+// The key is asked for only when there is something to encrypt or decrypt: an empty value and legacy plaintext need
+// none, so they work before initEncryptionKey().
+function encryptUnder(key: () => Buffer, plaintext: string): string {
   if (!plaintext.trim()) return "";
   const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv(ALGORITHM, getKey(), iv);
+  const cipher = crypto.createCipheriv(ALGORITHM, key(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${PREFIX}${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
@@ -39,6 +63,15 @@ export function encryptValue(plaintext: string): string {
  * (enables transparent migration of existing unencrypted keys).
  */
 export function decryptValue(stored: string): string {
+  return decryptUnder(getKey, stored);
+}
+
+/** decryptValue() under a given key instead of this process's own. */
+export function decryptValueWith(key: Buffer, stored: string): string {
+  return decryptUnder(() => key, stored);
+}
+
+function decryptUnder(key: () => Buffer, stored: string): string {
   if (!stored.trim()) return "";
   if (!stored.startsWith(PREFIX)) return stored; // legacy plaintext — transparent migration
   const parts = stored.slice(PREFIX.length).split(":");
@@ -54,7 +87,7 @@ export function decryptValue(stored: string): string {
   const tag = Buffer.from(tagHex!, "hex");
   const ciphertext = Buffer.from(ciphertextHex!, "hex");
   if (iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) throw new Error("malformed encrypted value");
-  const decipher = crypto.createDecipheriv(ALGORITHM, getKey(), iv);
+  const decipher = crypto.createDecipheriv(ALGORITHM, key(), iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
 }

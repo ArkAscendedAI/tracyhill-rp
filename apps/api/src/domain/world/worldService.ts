@@ -1,3 +1,4 @@
+import { CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS } from "@tracyhill-rp/contracts";
 import {
   dramatistStateSchema,
   dramatistTelemetrySchema,
@@ -27,6 +28,7 @@ import type { ContextEngine } from "../context/contextEngine";
 import { canTransitionBeat, type ScheduledBeatRepository, type BeatRow, type BeatStatus } from "./scheduledBeatRepository";
 import { confirmOffscreenEntry } from "./offscreen";
 import { applyWorldEvents } from "./worldApply";
+import { SceneWideKeyNotes, SceneWideKeys } from "../context/sceneWideKeys";
 import { embedModelFromOverrides, resolveCampaignEmbedModel } from "../context/embedModelResolver";
 import { latestSceneDate, parseInWorldDate, parseWorldClock, serializeWorldClock } from "./worldClock";
 
@@ -67,10 +69,12 @@ export class WorldService {
     private readonly contextEngine: ContextEngine | null,
     private readonly embedding: EmbeddingService | null,
     private readonly kick: (() => void) | null,
-    /** Phase 7: carried through to applyWorldEvents so a manually-applied tick
+    /** Carried through to applyWorldEvents so a manually-applied tick
      *  moves trust exactly like an auto-applied one. Without it the review path
      *  would silently diverge from the worker path. */
     private readonly adversarialWorld: AdversarialWorldRepository | null = null,
+    /** Embeds a reviewed tick's new entries as a job of the API, so the apply answers once its canon commits. */
+    private readonly embedApplied: ((input: { userId: string; campaignId: string; runId: string; entries: Array<{ id: string; userId: string; content: string }>; modelId: string }) => void) | null = null,
   ) {}
 
   private requireCampaign(userId: string, campaignId: string) {
@@ -125,7 +129,7 @@ export class WorldService {
   }
 
   /**
-   * Read what the phase-7 producers have written. Admin-only, same as the
+   * Read what the world-state producers have written. Admin-only, same as the
    * Dramatist log: threats, consequences, clocks and standings are all
    * spoiler-bearing.
    */
@@ -281,18 +285,18 @@ export class WorldService {
       toInWorld: toLabel,
       guidance: req.guidance?.trim() || null,
       worldTickModel: settings?.worldTickModel ?? getConfiguredDefaultModelId() ?? "claude-sonnet-4-6-bridge",
-      autoApply: settings?.worldTickAutoApply ?? false,
+      autoApply: settings?.worldTickAutoApply ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.worldTickAutoApply,
       // A tick without a session embeds its applied events under the campaign's
       // newest session's dial, the rule every session-less path uses;
       // it used to take the contract's shipped id.
       embeddingModel: session
         ? settings?.embeddingModel ?? embedModelFromOverrides(session.contextOverridesJson)
         : resolveCampaignEmbedModel(this.sessions, userId, campaignId),
-      dramatistEnabled: settings?.dramatistEnabled ?? false,
+      dramatistEnabled: settings?.dramatistEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.dramatistEnabled,
       dramatistModel: settings?.dramatistModel ?? getConfiguredDefaultModelId() ?? "claude-sonnet-4-6-bridge",
-      dramatistIntensity: settings?.dramatistIntensity ?? "restrained",
+      dramatistIntensity: settings?.dramatistIntensity ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.dramatistIntensity,
       workerEffort: settings?.workerEffort ?? "model-max",
-      openaiFastMode: settings?.openaiFastModeEnabled ?? false,
+      openaiFastMode: settings?.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled,
       appliedAt: null,
     };
     const now = new Date().toISOString();
@@ -312,10 +316,17 @@ export class WorldService {
     if (run.status !== "completed") throw new HttpError(400, `run is ${run.status} — only a completed tick can be applied`);
     const details = safeDetails(run.detailsJson);
     if (!details) throw new HttpError(422, "run details unreadable");
-    if (details.appliedAt) throw new HttpError(409, "this tick was already applied");
+    // A second apply (a retry after a dropped answer, a second press) answers with the status the first one left.
+    if (details.appliedAt) return this.status(userId, campaignId);
 
-    await applyWorldEvents(
-      { lorebook: this.lorebook, beats: this.beats, campaigns: this.campaigns, embedding: this.embedding, drives: this.drives, adversarialWorld: this.adversarialWorld },
+    // Each applied event is a record: never keyed on a word every current scene contains.
+    const sceneWide = new SceneWideKeyNotes(SceneWideKeys.forCampaign({ messages: this.messages, sessions: this.sessions }, userId, campaignId, run.sessionId));
+    const embedApplied = this.embedApplied;
+    const applying = applyWorldEvents(
+      {
+        lorebook: this.lorebook, beats: this.beats, campaigns: this.campaigns, embedding: this.embedding, drives: this.drives, adversarialWorld: this.adversarialWorld, sceneWide,
+        embedInBackground: embedApplied ? (entries, modelId) => embedApplied({ userId, campaignId, runId, entries, modelId }) : null,
+      },
       {
         userId, campaignId, tickRunId: runId, events,
         windowFrom: details.fromInWorld, windowTo: details.toInWorld,
@@ -329,6 +340,9 @@ export class WorldService {
           // watermark after the initial read. Recheck the run under the same
           // write transaction; throwing here rolls back its duplicate canon.
           const current = this.runs.findById(userId, runId);
+          // Applied meanwhile by a request that raced this one: this one's canon rolls back, and it answers as a
+          // second apply does.
+          if (current && current.detailsJson !== run.detailsJson && safeDetails(current.detailsJson)?.appliedAt) throw new AlreadyApplied();
           if (!current || current.kind !== "world_tick" || current.campaignId !== campaignId || current.status !== "completed" || current.detailsJson !== run.detailsJson) {
             throw new HttpError(409, "this tick changed or was already applied — reload before applying events");
           }
@@ -345,12 +359,17 @@ export class WorldService {
           }
           const appliedAt = new Date().toISOString();
           this.runs.updateRun(runId, {
-            detailsJson: JSON.stringify({ ...details, appliedAt, appliedCount: result.created }),
+            detailsJson: JSON.stringify({ ...details, appliedAt, appliedCount: result.created, ...(result.sceneWideKeys ? { sceneWideKeys: result.sceneWideKeys } : {}), ...(result.skippedDriveEffects?.length ? { skippedDriveEffects: result.skippedDriveEffects } : {}) }),
             updatedAt: appliedAt,
           });
         },
       },
     );
+    try {
+      await applying;
+    } catch (error) {
+      if (!(error instanceof AlreadyApplied)) throw error;
+    }
     return this.status(userId, campaignId);
   }
 
@@ -457,4 +476,12 @@ function safeObject(json: string | null): Record<string, unknown> | null {
     const parsed: unknown = JSON.parse(json);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
   } catch { return null; }
+}
+
+/** A tick applied by a request that raced this one: thrown inside the apply's transaction to roll its canon back. */
+class AlreadyApplied extends Error {
+  constructor() {
+    super("this tick was already applied");
+    this.name = "AlreadyApplied";
+  }
 }

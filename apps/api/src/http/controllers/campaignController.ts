@@ -1,11 +1,22 @@
 import type { RequestHandler } from "express";
 
-import { createCampaignRequestSchema, restoreCampaignVersionRequestSchema, updateCampaignRequestSchema } from "@tracyhill-rp/contracts";
+import { createCampaignRequestSchema, restoreCampaignVersionRequestSchema, switchPerspectiveRequestSchema, updateCampaignRequestSchema } from "@tracyhill-rp/contracts";
 
-import type { CampaignService } from "../../domain/campaigns/campaignService";
+import { CampaignPromptChangedError, type CampaignService } from "../../domain/campaigns/campaignService";
 import { describeIssues } from "../describeIssues";
 
+/** The body's `code` when a save or a restore is refused because the stored prompt is no longer the one the editor
+ *  loaded. The current campaign comes with it, so the editor can show the newer prompt beside the person's text. */
+export const CAMPAIGN_PROMPT_CHANGED_CODE = "campaign_prompt_changed";
+
 export function createCampaignController(campaigns: CampaignService) {
+  const answerPromptChanged = (error: unknown, userId: string, res: Parameters<RequestHandler>[1]) => {
+    if (!(error instanceof CampaignPromptChangedError)) return false;
+    const campaign = campaigns.list(userId).campaigns.find((row) => row.id === error.campaignId) ?? null;
+    res.status(409).json({ error: error.message, code: CAMPAIGN_PROMPT_CHANGED_CODE, campaign });
+    return true;
+  };
+
   const list: RequestHandler = (req, res, next) => {
     try {
       res.json(campaigns.list(req.session.userId!));
@@ -38,6 +49,12 @@ export function createCampaignController(campaigns: CampaignService) {
       }
       res.json(campaigns.update(req.session.userId!, String(req.params.campaignId), parsed.data));
     } catch (error) {
+      try {
+        if (answerPromptChanged(error, req.session.userId!, res)) return;
+      } catch (inner) {
+        next(inner);
+        return;
+      }
       next(error);
     }
   };
@@ -58,6 +75,32 @@ export function createCampaignController(campaigns: CampaignService) {
     }
   };
 
+  const getPerspective: RequestHandler = (req, res, next) => {
+    try {
+      const sessionId = typeof req.query.sessionId === "string" ? req.query.sessionId.trim() : "";
+      if (!sessionId) {
+        res.status(400).json({ error: `invalid perspective request: ${describeIssues({ issues: [{ path: ["sessionId"], message: "Required" }] })}` });
+        return;
+      }
+      res.json(campaigns.getPerspective(req.session.userId!, String(req.params.campaignId), sessionId));
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  const switchPerspective: RequestHandler = (req, res, next) => {
+    try {
+      const parsed = switchPerspectiveRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: `invalid perspective request: ${describeIssues(parsed.error)}` });
+        return;
+      }
+      res.json(campaigns.switchPerspective(req.session.userId!, String(req.params.campaignId), parsed.data));
+    } catch (error) {
+      next(error);
+    }
+  };
+
   const restoreVersion: RequestHandler = (req, res, next) => {
     try {
       const version = Number.parseInt(String(req.params.version), 10);
@@ -73,11 +116,17 @@ export function createCampaignController(campaigns: CampaignService) {
         res.status(400).json({ error: `invalid restore request: ${describeIssues(body.error)}` });
         return;
       }
-      res.json(campaigns.restoreVersion(req.session.userId!, String(req.params.campaignId), version, body.data.archiveId));
+      res.json(campaigns.restoreVersion(req.session.userId!, String(req.params.campaignId), version, body.data.archiveId, body.data.expectedSystemPromptHash));
     } catch (error) {
+      try {
+        if (answerPromptChanged(error, req.session.userId!, res)) return;
+      } catch (inner) {
+        next(inner);
+        return;
+      }
       next(error);
     }
   };
 
-  return { list, create, update, remove, listVersions, restoreVersion };
+  return { list, create, update, remove, listVersions, restoreVersion, getPerspective, switchPerspective };
 }

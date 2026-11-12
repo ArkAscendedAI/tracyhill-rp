@@ -1,6 +1,5 @@
 // Pipeline prompts for the periodic auto kinds (sysprompt audit, repetition
-// detection). The "V4" names date from the campaign-review era; the review
-// monolith is retired and these two prompts are the only consumers left.
+// detection).
 
 export const V4_SYSPROMPT_UPDATE_PROMPT = `You are reviewing and updating a collaborative fiction campaign's system prompt as part of a periodic automated review.
 
@@ -10,22 +9,39 @@ You will receive:
 
 ## Your Task
 
-The system prompt is DURABLE behavioral firmware. Most reviews produce ZERO changes. Only update if the narrative has evolved in ways that change invariant rules:
+The system prompt is DURABLE behavioral firmware: the rules of the world and of the writing. Most reviews produce ZERO changes. Only update if the turns show a rule that is missing, wrong or being broken:
 - Character voice/firmware changes (appearance, baseline, registers)
-- World-state constants (factions, locations, technology)
+- Standing rules of the world: how a power, an institution, a faction, a place or a technology works
 - Style or response economy observations
 - New constraints or rule violations that need addressing
 
-## Output
+## Story state stays out
 
-If no changes needed, return EXACTLY: NO_CHANGES_NEEDED
-
-Otherwise, return the COMPLETE revised system prompt as a full markdown document. This replaces the previous version entirely.
+The campaign's lorebook records the story, and the platform brings it up to date every several turns. Story state is what has happened, where people and things are now, who knows what, what a character now feels, wants or plans, and anything tied to a date. Never add it: no list of who knows what, no "as of" date, no summary of recent events, no account of a character's current situation. A line the story has overtaken (a premise that is no longer true) comes out, or is rewritten as the standing rule it was there to carry; it is never updated with the new state. A premise that is still true stays until the story overtakes it.
 
 ## Rules
 - NEVER write "same as before" or deferred references
 - Preserve all existing content that is still accurate
-- When in doubt, make no change
+- Keep Section A, the player character authority block, exactly as written. The platform owns it and puts it back when a rewrite changes it, and the player changes the character they play with Switch perspective.
+- Add no positive hedging: no line that softens, sanitizes or moralizes the content the prompt calls for, or restates a moral the model already holds ("never eroticized", "framed as a reward", "handled with care"). Rules that ask for content faithful to the source stay as written, and so does every rule about minors.
+- When in doubt, make no change`;
+
+/** The update's output contract for a prompt organized under "## " headings: only the sections it changes, each in
+ *  full, which the worker puts in place of the sections under the same headings. */
+export const V4_SYSPROMPT_UPDATE_OUTPUT_SECTIONS = `## Output
+
+If no changes are needed, return EXACTLY: NO_CHANGES_NEEDED
+
+Otherwise return only the sections you change. A section runs from its "## " heading line to the next "## " heading and includes every "###" part under it: return all of it, with the heading line exactly as it stands in the current prompt. Leave out every section you don't change: each section you return replaces the section under the same heading, and the rest of the prompt stays as it is. Separate the sections you return with a blank line and nothing else. The text above the first "## " heading can't be changed this way. Add no new sections and remove none: a section the story has overtaken comes back with the standing rule it carries.
+
+Output ONLY the changed sections OR NO_CHANGES_NEEDED. No commentary.`;
+
+/** The update's output contract for a prompt with no "## " headings: the complete revised prompt. */
+export const V4_SYSPROMPT_UPDATE_OUTPUT_WHOLE = `## Output
+
+If no changes are needed, return EXACTLY: NO_CHANGES_NEEDED
+
+Otherwise, return the COMPLETE revised system prompt as a full markdown document. This replaces the previous version entirely.
 
 Output ONLY the complete system prompt OR NO_CHANGES_NEEDED. No commentary.`;
 

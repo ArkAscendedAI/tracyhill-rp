@@ -4,6 +4,8 @@ import { NumericInput } from "../../shared/ui/NumericInput";
 export type AdvancedEntryValues = {
   insertionOrder: number;
   scanDepth: number;
+  /** Whether the entry scans its own `scanDepth`; off, it follows the session's Scan depth dial. */
+  scanDepthOverride: boolean;
   selectiveLogic: string;
   probability: number;
   sticky: number;
@@ -30,7 +32,8 @@ type Props = {
  * The lorebook editor's advanced block. There is no Position control:
  * context assembly never reads an entry's position, so the field only
  * suggested a placement that does not happen. The stored value still round-trips on save
- * (`buildEntryPayload`), and import/export keep it.
+ * (`buildEntryPayload`), and import/export keep it. Scan depth is a switch: an entry follows
+ * the session's dial until it is given its own depth.
  */
 export function LorebookAdvancedFields({ values, bounds, onChange, readOnly = false }: Props) {
   return (
@@ -40,10 +43,16 @@ export function LorebookAdvancedFields({ values, bounds, onChange, readOnly = fa
           <span className="lorebook-field-label">Insertion order</span>
           <NumericInput value={values.insertionOrder} onChange={(v) => onChange({ insertionOrder: v })} {...bounds.insertionOrder} disabled={readOnly} />
         </label>
-        <label>
+        <div className="lorebook-scan-depth">
           <span className="lorebook-field-label">Scan depth</span>
-          <NumericInput value={values.scanDepth} onChange={(v) => onChange({ scanDepth: v })} {...bounds.scanDepth} disabled={readOnly} />
-        </label>
+          <label className="lorebook-toggle">
+            <input type="checkbox" checked={values.scanDepthOverride} onChange={(e) => onChange({ scanDepthOverride: e.target.checked })} disabled={readOnly} />
+            <span>This entry's own</span>
+          </label>
+          {values.scanDepthOverride
+            ? <NumericInput value={values.scanDepth} onChange={(v) => onChange({ scanDepth: v })} {...bounds.scanDepth} disabled={readOnly} aria-label="Scan depth" />
+            : <span className="muted">Follows the session's Scan depth.</span>}
+        </div>
         <label>
           <span className="lorebook-field-label">Selective logic</span>
           <select value={values.selectiveLogic} onChange={(e) => onChange({ selectiveLogic: e.target.value })} disabled={readOnly}>

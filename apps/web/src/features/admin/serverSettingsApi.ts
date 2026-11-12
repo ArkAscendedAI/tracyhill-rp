@@ -37,7 +37,7 @@ export function sendTestEmail(payload: SendTestEmailRequest) {
 const SHARED_SUBSCRIPTIONS = "/api/admin/settings/subscriptions";
 export const SERVER_SUBSCRIPTION_CALLS: SubscriptionCalls = {
   queryKey: ["server-subscriptions"],
-  list: () => apiFetch<SubscriptionsResponse>(`${SHARED_SUBSCRIPTIONS}?verify=1`, { method: "GET" }),
+  list: (options) => apiFetch<SubscriptionsResponse>(`${SHARED_SUBSCRIPTIONS}${options?.verify ? "?verify=1" : ""}`, { method: "GET" }),
   start: (provider) => apiFetch<SubscriptionLoginStartResponse>(`${SHARED_SUBSCRIPTIONS}/${provider}/login/start`, { method: "POST" }),
   complete: (provider, payload) => apiFetch<SubscriptionStatus>(`${SHARED_SUBSCRIPTIONS}/${provider}/login/complete`, { method: "POST", body: JSON.stringify(payload) }),
   cancel: (provider, payload) => apiFetch<SubscriptionStatus>(`${SHARED_SUBSCRIPTIONS}/${provider}/login/cancel`, { method: "POST", body: JSON.stringify(payload) }),

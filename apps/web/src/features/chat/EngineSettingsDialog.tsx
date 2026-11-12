@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
-import { CONTEXT_ADMIN_ONLY_DIALS, type ContextSettings, type PromptFragment, type ProviderKeyListResponse } from "@tracyhill-rp/contracts";
+import { CONTEXT_ADMIN_ONLY_DIALS, modelTurnBudget, type ContextSettings, type ModelWindowDial, type PromptFragment, type ProviderKeyListResponse } from "@tracyhill-rp/contracts";
 import { EMBEDDING_MODELS, openaiFastModeSupportedModels } from "@tracyhill-rp/model-catalog";
 
 import { getSavedChatModel, type AvailableChatModel } from "../auth/providerKeyApi";
@@ -13,15 +13,12 @@ import { ModelDialOptions } from "./modelDialOptions";
 import { fetchPromptFragments } from "./promptFragmentsApi";
 
 /**
- * The Context Engine settings (2026-09-24: the same dials as the 460 px popover this
- * replaced, none added, removed or re-meaning). Five pages, one row per dial: a plain-words label, its explanation visible, the
- * control on the right; switches for booleans. The rows are a table (`ROWS`) so the search box
- * can look across every page and jump to the row. Every `aria-label` is the one the popover
- * used, every save is the same `contextOverrides` write, and every show/hide rule is preserved
- * (`when`); a hidden row still turns up in search, with the rule that reveals it.
- * Since then: the Rolling diff switch and its Cadence row were removed (2026-09-29:
- * nothing read either one; "Automatic workers" is the way to stop the diff), and the
- * seven adversarial-world rows are read-only for non-admins.
+ * The Context Engine settings of a session. Five pages, one row per dial: a plain-words label, its explanation
+ * visible, the control on the right; switches for booleans. The rows are a table (`ROWS`) so the search box can look
+ * across every page and jump to the row. Every change is one `contextOverrides` write of the changed field; a row with
+ * a show/hide rule (`when`) still turns up in search, with the rule that reveals it; a row's `note` says when the
+ * session's other settings keep it from running. The seven adversarial-world rows are read-only for non-admins, and a
+ * failed save is reported at the top of the dialog with the fields showing the stored values again.
  */
 type Page = "context" | "scene" | "world" | "workers" | "audit";
 
@@ -30,7 +27,7 @@ const PAGES: Array<{ id: Page; label: string; icon: IconName; blurb: string }> =
   { id: "scene", label: "Scene & craft", icon: "eye", blurb: "Per-turn checks on each reply (presence, attire) and the craft layer that governs voice, pacing and refusal-prevention." },
   { id: "world", label: "World", icon: "globe", blurb: "Agendas inject present NPC wants. World tick simulates offscreen activity on demand. The Dramatist periodically arms grounded complications from live campaign state." },
   { id: "workers", label: "Workers", icon: "wrench", blurb: "The background writers that keep canon: when they run, how hard they think, and which model each uses." },
-  { id: "audit", label: "Audit", icon: "scale", blurb: "Reconciles the lorebook against the full story — no watermarks. Run it by hand from Campaign Audit next to the campaign chip." },
+  { id: "audit", label: "Audit", icon: "scale", blurb: "Finds lorebook entries that are wrong, contradictory or out of date. Run either kind by hand from Campaign Audit next to the campaign chip." },
 ];
 const pageLabel = (id: Page) => PAGES.find((p) => p.id === id)!.label;
 
@@ -47,6 +44,9 @@ type Ctx = {
   openText: (rowId: string | null) => void;
   /** The signed-in user's role is admin (the shell's `user.role`); gates the admin-only rows. */
   isAdmin: boolean;
+  /** What the session's model takes in one turn (its window less its longest reply), and its name; null when unknown. */
+  turnBudget: number | null;
+  modelName: string | null;
 };
 
 type RowDef = {
@@ -65,6 +65,8 @@ type RowDef = {
   /** The row to flash when a hidden row is navigated to (its parent toggle). */
   parent?: string;
   control: (ctx: Ctx) => ReactNode;
+  /** A line under the hint that depends on the session (the model's limit on the row's value, a switch that stops it). */
+  note?: (ctx: Ctx) => ReactNode;
 };
 
 /**
@@ -118,6 +120,27 @@ function Choice({ ctx, field, aria, options, numeric }: { ctx: Ctx; field: keyof
   );
 }
 
+/** The highest value a model-window dial takes: its own maximum, or less when the session's model takes less a turn. */
+const windowMax = (ctx: Ctx, max: number) => (ctx.turnBudget == null ? max : Math.min(max, ctx.turnBudget));
+
+/** The session model's limit on a model-window dial; said always for the transcript budget, and for any dial whose saved
+ *  value is above it (saved under a larger model), with what turns use instead. */
+function WindowNote({ ctx, field, always }: { ctx: Ctx; field: ModelWindowDial; always: boolean }) {
+  if (ctx.turnBudget == null) return null;
+  const limit = ctx.turnBudget.toLocaleString("en-US");
+  const model = ctx.modelName ?? "This model";
+  if ((ctx.s[field] as number) > ctx.turnBudget) {
+    return <span className="eng-hint eng-over"><Icon name="alert" size={11} /> More than {model} takes in a turn: turns use {limit}.</span>;
+  }
+  return always ? <span className="eng-hint">{model} takes up to {limit} tokens a turn.</span> : null;
+}
+
+/** Said on a row whose job runs only from the automatic workers, or from NPC agendas too, while one of them is off. */
+function StoppedNote({ ctx, needsAgendas = false }: { ctx: Ctx; needsAgendas?: boolean }) {
+  const off = !ctx.s.pipelineAutoEnabled ? "Automatic workers" : needsAgendas && !ctx.s.npcAgendaEnabled ? "NPC agendas" : null;
+  return off ? <span className="eng-hint eng-over"><Icon name="alert" size={11} /> {off} is off, so this does not run.</span> : null;
+}
+
 const semantic = (ctx: Ctx) => ctx.s.mode === "semantic" || ctx.s.mode === "hybrid";
 /** A model id's label: the keyed picker list first (custom endpoints live there), then the saved-model lookup, then the id. */
 const modelLabel = (ctx: Ctx, id: string) => ctx.models.find((m) => m.id === id)?.label ?? getSavedChatModel(id, ctx.config)?.label ?? id;
@@ -137,14 +160,18 @@ const ROWS: RowDef[] = [
     control: (ctx) => <Num ctx={ctx} field="semanticTopK" aria="Semantic Top-K" min={1} max={50} width={56} /> },
   { id: "semanticThreshold", page: "context", group: "Retrieval", label: "Similarity threshold", hint: "Minimum cosine similarity for a semantic match, 0 to 1.", aria: "Semantic threshold", when: semantic, requires: "Retrieval mode is Semantic or Hybrid", parent: "mode",
     control: (ctx) => <Num ctx={ctx} field="semanticThreshold" aria="Semantic threshold" min={0} max={1} step={0.05} width={64} /> },
-  { id: "scanDepth", page: "context", group: "Retrieval", label: "Scan depth", hint: "Recent turns scanned for trigger keywords.", keywords: "scan turns", aria: "Scan depth",
+  { id: "scanDepth", page: "context", group: "Retrieval", label: "Scan depth", hint: "Recent turns scanned for an entry's keys. An entry set to its own scan depth keeps it.", keywords: "scan turns", aria: "Scan depth",
     control: (ctx) => <Num ctx={ctx} field="scanDepth" aria="Scan depth" min={1} max={100} width={56} unit="turns" /> },
-  { id: "retrievalBudgetTokens", page: "context", group: "Retrieval", label: "Retrieval budget", hint: "Tokens of lorebook context delivered per turn; guaranteed entries are not counted.", keywords: "budget tok tokens lorebook", aria: "Retrieval budget tokens",
-    control: (ctx) => <Num ctx={ctx} field="retrievalBudgetTokens" aria="Retrieval budget tokens" min={0} max={200000} step={500} width={84} unit="tokens" /> },
+  { id: "retrievalBudgetTokens", page: "context", group: "Retrieval", label: "Retrieval budget", hint: "Tokens of lorebook entries per turn. Always-on entries and the guaranteed present-character and thread entries come out of it first and are never dropped; scored entries fill the rest.", keywords: "budget tok tokens lorebook", aria: "Retrieval budget tokens",
+    control: (ctx) => <Num ctx={ctx} field="retrievalBudgetTokens" aria="Retrieval budget tokens" min={0} max={windowMax(ctx, 200000)} step={500} width={84} unit="tokens" />,
+    note: (ctx) => <WindowNote ctx={ctx} field="retrievalBudgetTokens" always={false} /> },
   { id: "threadGuaranteeTokens", page: "context", group: "Retrieval", label: "Thread guarantee", hint: "Tokens of activated thread entries guaranteed at full size each turn; the rest compete for the retrieval budget. Keeps crowded turns from starving the scored entries.", keywords: "threads guarantee tok tokens tracker", aria: "Thread guarantee tokens",
     control: (ctx) => <Num ctx={ctx} field="threadGuaranteeTokens" aria="Thread guarantee tokens" min={0} max={50000} step={500} width={84} unit="tokens" /> },
-  { id: "contextBudgetTokens", page: "context", group: "Retrieval", label: "Transcript budget", hint: "Upper bound on the transcript the composer receives (120,000 by default).", keywords: "context tok tokens window", aria: "Context budget tokens",
-    control: (ctx) => <Num ctx={ctx} field="contextBudgetTokens" aria="Context budget tokens" min={10000} max={2000000} step={10000} width={96} unit="tokens" /> },
+  { id: "scenePresentGuaranteeTokens", page: "context", group: "Retrieval", label: "Present-character guarantee", hint: "Tokens of the present characters' entries guaranteed at full size each turn. When their entries pass it, the researcher picks who the next reply needs most (without the researcher, whoever your turn and the last reply name) and the others compete for the retrieval budget. 0 guarantees every present character.", keywords: "scene present characters cores cap guarantee tok tokens researcher crowded", aria: "Present-character guarantee tokens",
+    control: (ctx) => <Num ctx={ctx} field="scenePresentGuaranteeTokens" aria="Present-character guarantee tokens" min={0} max={200000} step={500} width={84} unit="tokens" /> },
+  { id: "contextBudgetTokens", page: "context", group: "Retrieval", label: "Transcript budget", hint: "Upper bound on what the composer receives each turn: the instructions, the retrieved lore and the transcript (120,000 by default).", keywords: "context tok tokens window limit", aria: "Context budget tokens",
+    control: (ctx) => <Num ctx={ctx} field="contextBudgetTokens" aria="Context budget tokens" min={10000} max={windowMax(ctx, 2000000)} step={10000} width={96} unit="tokens" />,
+    note: (ctx) => <WindowNote ctx={ctx} field="contextBudgetTokens" always /> },
   { id: "guaranteedMessageCount", page: "context", group: "Retrieval", label: "Guaranteed recent messages", hint: "Always kept in the transcript, whatever the budget.", keywords: "guaranteed msgs", aria: "Guaranteed message count",
     control: (ctx) => <Num ctx={ctx} field="guaranteedMessageCount" aria="Guaranteed message count" min={2} max={200} width={56} unit="msgs" /> },
   { id: "coldInflationWeightMultiplier", page: "context", group: "Retrieval", label: "Cold entry weight", hint: "Score multiplier when an archived entry inflates back to full content: 1 = equal to active entries, below 1 = down-weighted, 0 = only if budget is left over.", keywords: "cold weight archive inflation multiplier", aria: "Cold inflation weight multiplier",
@@ -157,11 +184,11 @@ const ROWS: RowDef[] = [
   // way back to inheriting once a model was picked, and showed a pinned researcher like an inherit).
   { id: "hydeModel", page: "context", group: "Recall helpers", label: "HyDE model", hint: "Inherit uses the researcher model and follows it when that changes.", aria: "HyDE model", when: (ctx) => ctx.s.hydeEnabled, requires: "Query expansion is on", parent: "hydeEnabled",
     control: (ctx) => <ModelSelect ctx={ctx} field="hydeModel" aria="HyDE model" value={ctx.s.hydeModel?.trim() ? ctx.s.hydeModel : ""} emptyOption={`Inherit researcher model (${modelLabel(ctx, ctx.s.researcherModel)})`} /> },
-  { id: "researcherEnabled", page: "context", group: "Recall helpers", label: "Researcher", hint: "A small model picks the entries the keyword and semantic passes missed.", aria: "Researcher enabled",
+  { id: "researcherEnabled", page: "context", group: "Recall helpers", label: "Researcher", hint: "A small model picks the entries your turn needs from the strongest candidates.", aria: "Researcher enabled",
     control: (ctx) => <Switch ctx={ctx} field="researcherEnabled" aria="Researcher enabled" /> },
   { id: "researcherModel", page: "context", group: "Recall helpers", label: "Researcher model", aria: "Researcher model", when: (ctx) => ctx.s.researcherEnabled, requires: "Researcher is on", parent: "researcherEnabled",
     control: (ctx) => <ModelSelect ctx={ctx} field="researcherModel" aria="Researcher model" /> },
-  { id: "researcherMaxPicks", page: "context", group: "Recall helpers", label: "Researcher max picks", hint: "Entries the researcher may add per turn.", aria: "Researcher max picks", when: (ctx) => ctx.s.researcherEnabled, requires: "Researcher is on", parent: "researcherEnabled",
+  { id: "researcherMaxPicks", page: "context", group: "Recall helpers", label: "Researcher max picks", hint: "Entries the researcher may pick per turn.", aria: "Researcher max picks", when: (ctx) => ctx.s.researcherEnabled, requires: "Researcher is on", parent: "researcherEnabled",
     control: (ctx) => <Num ctx={ctx} field="researcherMaxPicks" aria="Researcher max picks" min={1} max={50} width={56} /> },
 
   // Scene & craft · Scene validator
@@ -186,7 +213,7 @@ const ROWS: RowDef[] = [
     control: (ctx) => <Switch ctx={ctx} field="contentHonestyEnabled" aria="Content honesty" /> },
 
   // World · Living world
-  { id: "npcAgendaEnabled", page: "world", group: "Living world", label: "NPC agendas", hint: "Injects present NPCs' wants and pressures into the prompt.", keywords: "agendas wants", aria: "NPC agendas",
+  { id: "npcAgendaEnabled", page: "world", group: "Living world", label: "NPC agendas", hint: "Injects present NPCs' wants and pressures into the prompt, and keeps their drive sheets updated after settled turns. Off stops the drive-sheet updates too, and the Dramatist needs a drive sheet to run.", keywords: "agendas wants", aria: "NPC agendas",
     control: (ctx) => <Switch ctx={ctx} field="npcAgendaEnabled" aria="NPC agendas" /> },
   { id: "npcInitiative", page: "world", group: "Living world", label: "NPC initiative", hint: "How readily NPCs act on their wants without being prompted.", keywords: "subtle normal assertive", aria: "NPC initiative",
     control: (ctx) => <Choice ctx={ctx} field="npcInitiative" aria="NPC initiative" options={[["subtle", "Subtle"], ["normal", "Normal"], ["assertive", "Assertive"]]} /> },
@@ -197,6 +224,7 @@ const ROWS: RowDef[] = [
         aria-label="Player character names"
         placeholder="e.g. Jane Doe, Alias"
         className="eng-text"
+        key={(ctx.s.playerCharacterKeys ?? []).join("\u0000")}
         defaultValue={(ctx.s.playerCharacterKeys ?? []).join(", ")}
         disabled={ctx.disabled}
         onBlur={(event) => {
@@ -206,6 +234,8 @@ const ROWS: RowDef[] = [
         }}
       />
     ) },
+  { id: "perspectiveSwitching", page: "world", group: "Living world", label: "Perspective switching", hint: "Shows the character you play beside the message box, where you can switch to another of the campaign's characters.", keywords: "pov point of view play as switch perspective player character", aria: "Perspective switching", when: (ctx) => ctx.hasCampaign, requires: "the session belongs to a campaign",
+    control: (ctx) => <Switch ctx={ctx} field="perspectiveSwitching" aria="Perspective switching" /> },
   // World · Adversarial world
   { id: "worldStance", page: "world", group: "Adversarial world", label: "World stance", hint: "How causality resolves relative to you. Gates which floor rules inject, contested-roll weighting and lethality.", keywords: "indulgent earned indifferent hostile predatory stance", aria: "World stance",
     control: (ctx) => <Choice ctx={ctx} field="worldStance" aria="World stance" numeric options={[[0, "0 · Indulgent"], [1, "1 · Earned"], [2, "2 · Indifferent"], [3, "3 · Hostile"], [4, "4 · Predatory"]]} /> },
@@ -223,16 +253,18 @@ const ROWS: RowDef[] = [
     control: (ctx) => <ModelSelect ctx={ctx} field="worldStateModel" aria="World state model" emptyOption="(use drive-sheet model)" /> },
   // World · Offscreen simulation
   { id: "driveModel", page: "world", group: "Offscreen simulation", label: "Drive-sheet model", hint: "Updates each NPC's wants, goals and pressures after settled turns.", keywords: "drives", aria: "Drive update model",
-    control: (ctx) => <ModelSelect ctx={ctx} field="driveModel" aria="Drive update model" /> },
+    control: (ctx) => <ModelSelect ctx={ctx} field="driveModel" aria="Drive update model" />,
+    note: (ctx) => <StoppedNote ctx={ctx} needsAgendas /> },
   { id: "worldTickModel", page: "world", group: "Offscreen simulation", label: "World tick model", hint: "Simulates what the cast did offscreen when you advance the world.", keywords: "tick", aria: "World tick model",
     control: (ctx) => <ModelSelect ctx={ctx} field="worldTickModel" aria="World tick model" /> },
-  { id: "worldTickAutoApply", page: "world", group: "Offscreen simulation", label: "Apply ticks automatically", hint: "Skip the review drawer and apply world-tick events immediately.", keywords: "auto-apply", aria: "World tick auto-apply",
+  { id: "worldTickAutoApply", page: "world", group: "Offscreen simulation", label: "Apply ticks automatically", hint: "Applies a world tick you start with Advance… at once, without the review drawer. The Dramatist's own ticks always apply at once.", keywords: "auto-apply", aria: "World tick auto-apply",
     control: (ctx) => <Switch ctx={ctx} field="worldTickAutoApply" aria="World tick auto-apply" /> },
   { id: "advance", page: "world", group: "Offscreen simulation", label: "Advance the world", hint: "Simulate offscreen activity now; proposals are reviewed before anything becomes canon.", keywords: "advance tick simulate", aria: "Advance…", when: (ctx) => ctx.hasCampaign, requires: "the session belongs to a campaign",
     control: (ctx) => <button type="button" className="secondary-button" onClick={ctx.onAdvanceWorld} disabled={ctx.disabled}><Icon name="globe" size={13} /> Advance…</button> },
   // World · Dramatist
   { id: "dramatistEnabled", page: "world", group: "Dramatist", label: "Dramatist", hint: "Periodically arms grounded complications from live threads, beats, concealments and sealed schemes.", keywords: "complications", aria: "Dramatist enabled",
-    control: (ctx) => <Switch ctx={ctx} field="dramatistEnabled" aria="Dramatist enabled" /> },
+    control: (ctx) => <Switch ctx={ctx} field="dramatistEnabled" aria="Dramatist enabled" />,
+    note: (ctx) => <StoppedNote ctx={ctx} /> },
   { id: "dramatistIntensity", page: "world", group: "Dramatist", label: "Intensity", keywords: "restrained standard bold", aria: "Dramatist intensity",
     control: (ctx) => <Choice ctx={ctx} field="dramatistIntensity" aria="Dramatist intensity" options={[["restrained", "Restrained"], ["standard", "Standard"], ["bold", "Bold"]]} /> },
   { id: "tickEveryNthRollingDiff", page: "world", group: "Dramatist", label: "Tick cadence", hint: "Run the Dramatist every N rolling diffs.", keywords: "every nth", aria: "Dramatist rolling diff cadence",
@@ -241,9 +273,9 @@ const ROWS: RowDef[] = [
     control: (ctx) => <ModelSelect ctx={ctx} field="dramatistModel" aria="Dramatist model" /> },
 
   // Workers · All workers
-  { id: "pipelineAutoEnabled", page: "workers", group: "All workers", label: "Automatic workers", hint: "Master switch for every auto-enqueued job: rolling diff, repetition, system-prompt audit, consolidation, archival.", keywords: "pipeline auto-enqueue enqueue jobs", aria: "Pipeline auto-enqueue",
+  { id: "pipelineAutoEnabled", page: "workers", group: "All workers", label: "Automatic workers", hint: "Master switch for every automatic job: the rolling diff, the repetition check, the system-prompt audit, the thread tracker, drive-sheet updates, the Dramatist's ticks, lorebook consolidation and archival, and automatic campaign audits. Turns played while it is off do not count toward their thresholds. The per-turn helpers, world-state recording and anything you start by hand (Recap, Advance the world, a campaign audit) still run.", keywords: "pipeline auto-enqueue enqueue jobs", aria: "Pipeline auto-enqueue",
     control: (ctx) => <Switch ctx={ctx} field="pipelineAutoEnabled" aria="Pipeline auto-enqueue" /> },
-  { id: "workerEffort", page: "workers", group: "All workers", label: "Worker reasoning effort", hint: "For every worker call. Applies to effort-ladder models (GPT, Codex, Grok); Claude bridges keep their own thinking conventions.", keywords: "effort xhigh high medium low thinking", aria: "Pipeline worker reasoning effort",
+  { id: "workerEffort", page: "workers", group: "All workers", label: "Worker reasoning effort", hint: "For every worker call on a model with an effort ladder: GPT and Codex, Grok, Gemini 3 and later, Kimi K3 and K3.1, and the newer GLM models. Model max, or a level the model does not offer, runs at the model's highest level. Claude models, Gemini 2.5, DeepSeek, MiMo, Kimi K2.6 and the older GLM models ignore it.", keywords: "effort xhigh high medium low thinking", aria: "Pipeline worker reasoning effort",
     control: (ctx) => <Choice ctx={ctx} field="workerEffort" aria="Pipeline worker reasoning effort" options={[["model-max", "Model max (default)"], ["xhigh", "xhigh"], ["high", "high"], ["medium", "medium"], ["low", "low"]]} /> },
   { id: "openaiFastModeEnabled", page: "workers", group: "All workers", label: "OpenAI fast mode", hint: FAST_MODE_HINT, keywords: "fast mode openai priority", aria: "Use Fast Mode for Supported OpenAI Models",
     control: (ctx) => <Switch ctx={ctx} field="openaiFastModeEnabled" aria="Use Fast Mode for Supported OpenAI Models" /> },
@@ -272,11 +304,15 @@ const ROWS: RowDef[] = [
   // Audit · Campaign audit
   { id: "auditModel", page: "audit", group: "Campaign audit", label: "Audit model", aria: "Campaign audit model",
     control: (ctx) => <ModelSelect ctx={ctx} field="auditModel" aria="Campaign audit model" /> },
-  { id: "auditAutoEnabled", page: "audit", group: "Campaign audit", label: "Automatic audits", hint: "Run audits as lorebook entries change: a quick one at the small threshold, a full one at the large threshold with a 30-day floor.", keywords: "auto audits", aria: "Audit auto",
-    control: (ctx) => <Switch ctx={ctx} field="auditAutoEnabled" aria="Audit auto" /> },
-  { id: "auditQuickEveryNChanges", page: "audit", group: "Campaign audit", label: "Quick audit every", hint: "Entry changes between quick audits.", keywords: "quick changes", aria: "Quick audit entry-change threshold", when: (ctx) => ctx.s.auditAutoEnabled, requires: "Automatic audits is on", parent: "auditAutoEnabled",
+  { id: "auditAutoEnabled", page: "audit", group: "Campaign audit", label: "Automatic quick audits", hint: "A quick audit checks the lorebook against itself for entries that contradict each other or have gone stale, and searches the story only to check what it finds.", keywords: "auto audits quick", aria: "Audit auto",
+    control: (ctx) => <Switch ctx={ctx} field="auditAutoEnabled" aria="Audit auto" />,
+    note: (ctx) => <StoppedNote ctx={ctx} /> },
+  { id: "auditQuickEveryNChanges", page: "audit", group: "Campaign audit", label: "Quick audit every", hint: "Entry changes between quick audits.", keywords: "quick changes", aria: "Quick audit entry-change threshold", when: (ctx) => ctx.s.auditAutoEnabled, requires: "Automatic quick audits is on", parent: "auditAutoEnabled",
     control: (ctx) => <Num ctx={ctx} field="auditQuickEveryNChanges" aria="Quick audit entry-change threshold" min={10} max={1000} step={10} width={72} unit="changes" /> },
-  { id: "auditFullEveryNChanges", page: "audit", group: "Campaign audit", label: "Full audit every", hint: "Entry changes between full audits, never more often than every 30 days.", keywords: "full changes", aria: "Full audit entry-change threshold", when: (ctx) => ctx.s.auditAutoEnabled, requires: "Automatic audits is on", parent: "auditAutoEnabled",
+  { id: "auditAutoFullEnabled", page: "audit", group: "Campaign audit", label: "Automatic full audits", hint: "A full audit does what a quick one does, and first reads the whole story from the first message for anything the lorebook missed or got wrong. On a long campaign it takes hours.", keywords: "auto audits full transcript", aria: "Full audit auto",
+    control: (ctx) => <Switch ctx={ctx} field="auditAutoFullEnabled" aria="Full audit auto" />,
+    note: (ctx) => <StoppedNote ctx={ctx} /> },
+  { id: "auditFullEveryNChanges", page: "audit", group: "Campaign audit", label: "Full audit every", hint: "Entry changes between full audits, never more often than every 30 days.", keywords: "full changes", aria: "Full audit entry-change threshold", when: (ctx) => ctx.s.auditAutoFullEnabled, requires: "Automatic full audits is on", parent: "auditAutoFullEnabled",
     control: (ctx) => <Num ctx={ctx} field="auditFullEveryNChanges" aria="Full audit entry-change threshold" min={50} max={5000} step={50} width={72} unit="changes" /> },
 ];
 
@@ -293,6 +329,7 @@ function Row({ row, ctx, flash, hidden }: { row: RowDef; ctx: Ctx; flash: boolea
         {row.hint ? <span className="eng-hint">{row.hint}</span> : null}
         {locked ? <span className="eng-hint eng-locked"><Icon name="shield" size={11} /> Set by an admin.</span> : null}
         {hidden ? <span className="eng-hint eng-requires"><Icon name="eye" size={11} /> Shown when {row.requires}.</span> : null}
+        {!hidden && row.note ? row.note(ctx) : null}
       </div>
       {hidden ? null : (
         <div className="eng-ctl">
@@ -377,6 +414,19 @@ function InjectedTextDialog({ open, onClose, fragments, status, focus, onOpenDri
   );
 }
 
+/**
+ * Saves one change and gives the sentence for a failure ("" when it saved): the save may answer with its failure's text
+ * or reject.
+ */
+export async function runEngineSave(save: Props["save"], patch: Record<string, unknown>): Promise<string> {
+  try {
+    const failure = await save({ contextOverrides: patch });
+    return typeof failure === "string" && failure ? `The setting was not saved: ${failure}` : "";
+  } catch (error) {
+    return `The setting was not saved: ${error instanceof Error ? error.message : "the request failed"}`;
+  }
+}
+
 /** Rows grouped in first-seen order (the table's order is the display order). */
 function groupRows(rows: RowDef[]): Array<{ group: string; rows: RowDef[] }> {
   const out: Array<{ group: string; rows: RowDef[] }> = [];
@@ -404,7 +454,8 @@ type Props = {
   open: boolean;
   onClose: () => void;
   settings: ContextSettings;
-  save: (payload: Record<string, unknown>) => Promise<void> | void;
+  /** Saves a change; resolves to the failure's text when it was not saved (null or nothing when it was). */
+  save: (payload: Record<string, unknown>) => Promise<string | null | void> | string | null | void;
   disabled: boolean;
   models: ReadonlyArray<AvailableChatModel>;
   config: ProviderKeyListResponse | undefined;
@@ -423,6 +474,9 @@ export function EngineSettingsDialog({ open, onClose, settings, save, disabled, 
   const [flashId, setFlashId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [textView, setTextView] = useState<{ open: boolean; focus: string | null }>({ open: false, focus: null });
+  // The last save's failure, and a count that remounts the page's fields after one so they show the stored values.
+  const [saveError, setSaveError] = useState("");
+  const [fieldsReset, setFieldsReset] = useState(0);
   // The injected-text catalogue follows the settings (the floor rules change with the stance,
   // the reminder with the names), so the settings are part of the key.
   const fragmentsQuery = useQuery({
@@ -437,11 +491,23 @@ export function EngineSettingsDialog({ open, onClose, settings, save, disabled, 
     for (const f of fragments) for (const id of f.settings) map.set(id, [...(map.get(id) ?? []), f]);
     return map;
   }, [fragments]);
+  // The session's model sets the ceiling on the dials that bound a turn (the API caps a saved value the same way).
+  const sessionModel = modelId ? (models.find((model) => model.id === modelId) ?? getSavedChatModel(modelId, config)) : null;
   const ctx: Ctx = {
-    s: settings, disabled, set: (patch) => void save({ contextOverrides: patch }), models, config, hasCampaign, onAdvanceWorld,
+    s: settings, disabled, models, config, hasCampaign, onAdvanceWorld,
+    set: (patch) => {
+      setSaveError("");
+      void runEngineSave(save, patch).then((failure) => {
+        if (!failure) return;
+        setSaveError(failure);
+        setFieldsReset((count) => count + 1);
+      });
+    },
     fragmentsFor: (rowId) => fragmentsBySetting.get(rowId) ?? [],
     openText: (rowId) => setTextView({ open: true, focus: rowId }),
     isAdmin,
+    turnBudget: modelTurnBudget(sessionModel),
+    modelName: sessionModel?.label ?? null,
   };
   const searching = query.trim().length > 0;
 
@@ -468,7 +534,7 @@ export function EngineSettingsDialog({ open, onClose, settings, save, disabled, 
     const timer = window.setTimeout(() => setFlashId(null), 1800);
     return () => window.clearTimeout(timer);
   }, [flashId]);
-  useEffect(() => { if (!open) { setQuery(""); setFlashId(null); } }, [open]);
+  useEffect(() => { if (!open) { setQuery(""); setFlashId(null); setSaveError(""); } }, [open]);
 
   const onLayoutKey = (event: KeyboardEvent<HTMLDivElement>) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); searchRef.current?.focus(); searchRef.current?.select(); }
@@ -496,6 +562,7 @@ export function EngineSettingsDialog({ open, onClose, settings, save, disabled, 
       headerExtra={<button type="button" className="secondary-button eng-headbtn" onClick={() => ctx.openText(null)} title="Every block the engine injects for this session, in wire order"><Icon name="scroll" size={13} /> Injected text</button>}
     >
       <InjectedTextDialog open={textView.open} onClose={() => setTextView({ open: false, focus: null })} fragments={fragments} status={fragmentsQuery.status} focus={textView.focus} onOpenDrives={onOpenDrives} />
+      {saveError ? <p className="eng-save-error" role="alert"><Icon name="alert" size={13} /> {saveError}</p> : null}
       <div className="eng-layout" onKeyDown={onLayoutKey}>
         <nav className="eng-nav" aria-label="Engine settings pages">
           <label className="eng-search">
@@ -509,11 +576,11 @@ export function EngineSettingsDialog({ open, onClose, settings, save, disabled, 
               </button>
             ))}
           </div>
-          <p className="eng-nav-note">Settings are per session; new sessions inherit the campaign's newest.</p>
+          <p className="eng-nav-note">Settings are per session.</p>
         </nav>
 
         {searching ? (
-          <div className="eng-page" key="search" role="region" aria-label="Search results" aria-live="polite">
+          <div className="eng-page" key={`search:${fieldsReset}`} role="region" aria-label="Search results" aria-live="polite">
             <p className="eng-blurb">
               {results.length === 0 ? <>No setting matches “{query}”.</> : <>{results.length} {results.length === 1 ? "setting matches" : "settings match"} “{query}”. Enter opens the first; a heading opens its page.</>}
             </p>
@@ -531,7 +598,7 @@ export function EngineSettingsDialog({ open, onClose, settings, save, disabled, 
             })}
           </div>
         ) : (
-          <div className="eng-page" key={page}>
+          <div className="eng-page" key={`${page}:${fieldsReset}`}>
             <p className="eng-blurb">{current.blurb}</p>
             {groupRows(pageRows).map(({ group, rows }) => (
               <section className="eng-group" key={group}>

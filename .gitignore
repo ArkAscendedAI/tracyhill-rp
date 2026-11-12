@@ -3,5 +3,3 @@ dist/
 data/
 .env
 certs/
-.claude/
-test-results/

@@ -21,10 +21,10 @@ export interface OffscreenMarker {
   [key: string]: unknown;
 }
 
-/** The comment's offscreen marker, or null. Only a literal `"offscreen": true` makes one:
- *  this read `offscreen` as truthy, so a hand-edited or imported `{"offscreen":1}` or even `{"offscreen":"false"}`
- *  was offscreen canon here while both clients (web `worldMarkerOf`, Android `parseWorldMarker`) showed a plain note.
- *  Every automated writer emits booleans (`worldApply.ts`, the rewrites below, the consolidation's carried comments). */
+/** The comment's offscreen marker, or null. Only a literal `"offscreen": true` makes one: a hand-edited or imported
+ *  `{"offscreen":1}` or `{"offscreen":"false"}` is a plain note here, as it is where a client reads it (the web's
+ *  `worldMarkerOf`). Every automated writer emits booleans (`worldApply.ts`, the rewrites below, the consolidation's
+ *  carried comments). */
 export function parseOffscreenMarker(comment: string | null | undefined): OffscreenMarker | null {
   if (!comment) return null;
   try {

@@ -2,10 +2,13 @@ import { eq } from "drizzle-orm";
 
 import { wizardTemplates, type DatabaseClient } from "@tracyhill-rp/db";
 
-import { getWizardTemplateDefaults } from "./wizardDefaults";
+import { getWizardTemplateDefaults, isRetiredWizardDefault } from "./wizardDefaults";
 
 export class WizardTemplateRepository {
-  constructor(private readonly db: DatabaseClient["db"]) {}
+  constructor(
+    private readonly db: DatabaseClient["db"],
+    private readonly isRetiredDefault: (text: string) => boolean = isRetiredWizardDefault,
+  ) {}
 
   findByUser(userId: string) {
     return this.db.select().from(wizardTemplates).where(eq(wizardTemplates.userId, userId)).get();
@@ -16,11 +19,18 @@ export class WizardTemplateRepository {
    *  NOT NULL DEFAULT '' so "" is what an explicit clear writes; this used to
    *  treat it as "unset" and wrote the sample template back in the same
    *  PUT, making the wizard's no-example path (`buildWizardSessionPrompt`)
-   *  unreachable through the UI/API. */
+   *  unreachable through the UI/API. The one row that is replaced is an
+   *  unedited copy of an earlier shipped default: it takes the current
+   *  default, so a correction to the shipped text reaches every account that
+   *  never changed it. */
   ensureForUser(userId: string, now: string) {
     const existing = this.findByUser(userId);
-    if (existing) return existing;
     const defaults = getWizardTemplateDefaults();
+    if (existing) {
+      if (!this.isRetiredDefault(existing.exampleSystemPrompt)) return existing;
+      this.updateForUser(userId, { ...defaults, updatedAt: now });
+      return this.findByUser(userId)!;
+    }
     this.db.insert(wizardTemplates).values({
       userId,
       ...defaults,

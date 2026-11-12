@@ -10,7 +10,9 @@ import type { UserRepository } from "../users/userRepository";
 import { CustomEndpointRepository } from "./customEndpointRepository";
 import { ProviderKeyRepository } from "./providerKeyRepository";
 
-export const PROVIDER_IDS = ["anthropic", "claude-code", "codex-bridge", "deepseek", "fireworks", "gmicloud", "google", "moonshot", "openai", "xai", "xiaomi", "zai"] as const satisfies ProviderId[];
+export const PROVIDER_IDS = [
+  "anthropic", "claude-code", "codex-bridge", "deepseek", "fireworks", "gmicloud", "google", "moonshot", "openai", "xai", "xiaomi", "zai",
+] as const satisfies ProviderId[];
 // The set itself lives in contracts (shared with the web dialog).
 export const SERVER_MANAGED_PROVIDERS = new Set<ProviderId>(SERVER_MANAGED_PROVIDER_IDS);
 const USER_MANAGED_PROVIDER_IDS = PROVIDER_IDS.filter((provider): provider is UserManagedProviderId => !isServerManagedProvider(provider));
@@ -39,17 +41,21 @@ export class ProviderKeyService {
     this.assertUser(userId);
     const stored = new Map(this.keys.listByUser(userId).map((row) => [row.provider as ProviderId, row]));
     const runnerConfigured = Boolean(this.runtimeDefaults.runnerUrl?.trim() && this.runtimeDefaults.runnerSecret?.trim());
-    const subscriptions = buildSubscriptionsResponse(this.connections.listByUser(userId), runnerConfigured);
+    const linked = this.connections.linkedSignIns(userId);
+    const subscriptions = buildSubscriptionsResponse(this.connections.listByUser(userId), runnerConfigured, linked);
     const providers = PROVIDER_IDS.reduce<ProviderKeyStatusMap>((acc, provider) => {
       if (provider === "claude-code" || provider === "codex-bridge") {
         // Subscription providers: "configured" means THIS user's own sign-in is
         // connected through the runner. Every picker keys on this flag, so the
         // bridge models stay hidden until a sign-in succeeds.
-        const status = provider === "claude-code" ? subscriptions.claude : subscriptions.chatgpt;
+        const subscription = provider === "claude-code" ? "claude" : "chatgpt";
+        const status = subscriptions[subscription];
+        // A linked provider's status is the source account's connection, which serves this account.
+        const viaLink = Boolean(linked[subscription]);
         const connected = runnerConfigured && status.status === "connected";
-        // The server-wide sign-in serves an account that has none of its own.
-        const shared = runnerConfigured && !connected && this.connections.isServerConnected(provider === "claude-code" ? "claude" : "chatgpt");
-        acc[provider] = { source: connected ? "user" : shared ? "server" : "none", configured: connected || shared, keyPreview: null, updatedAt: status.verifiedAt ?? status.connectedAt, needsReentry: false };
+        // The server-wide sign-in serves an account that has none of its own; a link never falls back to it.
+        const shared = runnerConfigured && !connected && !viaLink && this.connections.isServerConnected(subscription);
+        acc[provider] = { source: connected ? (viaLink ? "linked" : "user") : shared ? "server" : "none", configured: connected || shared, keyPreview: null, updatedAt: status.verifiedAt ?? status.connectedAt, needsReentry: false };
         return acc;
       }
       const row = stored.get(provider);
@@ -116,6 +122,7 @@ export class ProviderKeyService {
       })),
       defaultModelOverride: getConfiguredDefaultModelId(),
       subscriptions,
+      localEmbeddings: Boolean(this.runtimeDefaults.localEmbeddingUrl?.trim()),
     };
   }
 
@@ -131,6 +138,17 @@ export class ProviderKeyService {
         const url = new URL(endpoint.baseUrl.trim());
         await assertPublicHostname(url.hostname.replace(/^\[|\]$/g, ""), this.allowedCustomEndpointHosts);
       }));
+    }
+    if (Array.isArray(input.customEndpoints)) {
+      // "Keep the key" copies the stored key, which is empty when it can no longer be read (a changed server
+      // secret): saving that would store an empty key and drop the endpoint's re-entry flag. Refuse before any write.
+      const unreadable = new Map(this.endpoints.listByUser(userId).filter((endpoint) => endpoint.keyUnreadable).map((endpoint) => [endpoint.id, endpoint]));
+      for (const endpoint of input.customEndpoints.slice(0, 20)) {
+        const previous = endpoint.id ? unreadable.get(endpoint.id.trim()) : undefined;
+        if (previous && typeof endpoint.apiKey !== "string") {
+          throw new HttpError(400, `The saved key for "${previous.name}" can no longer be read. Enter its key again, or remove the endpoint.`);
+        }
+      }
     }
     const now = new Date().toISOString();
     for (const provider of USER_MANAGED_PROVIDER_IDS) {

@@ -8,8 +8,6 @@ import { comparePassword, hashPassword, validateEmail, validatePassword, validat
 import { HttpError } from "../../lib/httpError";
 import { recordSystemEvent, type SystemEventSource } from "../system/systemEvents";
 import { createId } from "../../lib/ids";
-import { GeneratedImageRepository } from "../images/generatedImageRepository";
-import { ImageStore } from "../images/imageStore";
 import { UserRepository, type UserCampaignCascade } from "../users/userRepository";
 import type { AuthEmailService } from "../../services/authEmail";
 import { LEGACY_TWO_FACTOR, type TwoFactorSettings } from "../settings/settingsService";
@@ -114,6 +112,8 @@ type PendingTwoFactorSetup = {
   role: "admin" | "user";
   expiresAt: number;
   attempts: number;
+  /** Whether this token has started its setup: a later start shows the setup waiting instead of a new key. */
+  started?: boolean;
 };
 
 type PendingAccountDeletion = {
@@ -157,8 +157,6 @@ export class AuthService {
 
   constructor(
     private readonly users: UserRepository,
-    private readonly generatedImages: GeneratedImageRepository,
-    private readonly imageStore: ImageStore,
     private readonly authEmail: AuthEmailService,
     // Campaign-scoped cascade for account deletion — runs the campaign SERVICE
     // delete path per campaign so this path inherits whatever that path learns
@@ -176,7 +174,8 @@ export class AuthService {
   ) {}
 
   async login(payload: { username: string; password: string }, requestSession: session.Session & Partial<session.SessionData>, trustedDeviceToken?: string | null) {
-    const user = this.users.findByUsername(payload.username);
+    // Trimmed like registration, reset and the failure count; a username cannot contain spaces.
+    const user = this.users.findByUsername(payload.username.trim());
     if (!user) {
       // Equalize response timing with the wrong-password path: skipping the
       // hash comparison made unknown-username responses measurably faster,
@@ -437,12 +436,19 @@ export class AuthService {
     }
     this.mfaAccountFailures.delete(pending.userId);
     this.pendingMfaChallenges.delete(payload.mfaSessionToken);
+    const role = this.currentRole(pending.userId, pending.role);
     requestSession.userId = pending.userId;
-    requestSession.role = pending.role;
+    requestSession.role = role;
     return {
-      user: { id: pending.userId, username: pending.username, role: pending.role },
+      user: { id: pending.userId, username: pending.username, role },
       ...(payload.trustDevice ? { trustedDeviceToken: this.addTrustedDevice(pending.userId, userAgent) } : {}),
     };
+  }
+
+  // The role an account holds now: an administrator may have changed it between the password and the code.
+  private currentRole(userId: string, fallback: "admin" | "user"): "admin" | "user" {
+    const role = this.users.findById(userId)?.role;
+    return role === "admin" || role === "user" ? role : fallback;
   }
 
   private mfaAccountLocked(userId: string): boolean {
@@ -675,7 +681,6 @@ export class AuthService {
     return { emailMasked: this.maskEmail(pending.email) };
   }
 
-
   private trustedDeviceStableId(token: string): number {
     // First 8 hex chars of the stored token → positive int31. Stable across
     // list reloads and TTL prunes, unlike the old array index.
@@ -775,15 +780,9 @@ export class AuthService {
     const pending = this.pendingAccountDeletions.get(payload.deleteToken);
     if (!pending || pending.userId !== userId || !pending.verified) throw new HttpError(400, "Delete session expired. Please start again.");
     if (user.role === "admin" && this.users.countAdmins() <= 1) throw new HttpError(400, "Cannot delete the last admin account");
-    const images = this.generatedImages.listForUser(userId);
     void this.disconnectSubscriptions?.(userId).catch(() => undefined);
     this.users.deleteAccount(userId, this.deleteUserCampaigns);
     this.invalidateProofs(userId);
-    // Per-image best-effort: one failed disk unlink shouldn't strand the rest.
-    // DB cascade already removed the metadata rows.
-    for (const image of images) {
-      try { this.imageStore.delete(image.id, image.mimeType); } catch { /* best effort */ }
-    }
   }
 
   private credentialFingerprint(user: { passwordHash: string; email?: string | null; emailVerified?: number | null } | null | undefined): string {
@@ -1107,10 +1106,16 @@ export class AuthService {
     return pending;
   }
 
-  /** Required two-factor at sign-in: a new authenticator secret for the account the setup token belongs to. */
+  /** Required two-factor at sign-in: a new authenticator secret for the account the setup token belongs to. Asked
+   *  again with the same token (a page reload, a phone app restored after the trip to the authenticator), it shows the
+   *  setup still waiting, so a key the person already added keeps working; a new sign-in's token gets a new secret. */
   startForcedTwoFactorSetup(payload: { setupToken: string }) {
     const pending = this.pendingSetup(payload.setupToken);
-    return this.requireTwoFactorService().startSetup(pending.userId, pending.username);
+    const service = this.requireTwoFactorService();
+    const waiting = pending.started ? service.waitingSetup(pending.userId, pending.username) : null;
+    if (waiting) return waiting;
+    pending.started = true;
+    return service.startSetup(pending.userId, pending.username);
   }
 
   /** Confirms the new authenticator with a current code, and signs the account in. */
@@ -1127,10 +1132,11 @@ export class AuthService {
     }
     const recoveryCodes = this.requireTwoFactorService().confirmSetup(pending.userId, payload.code);
     this.pendingTwoFactorSetups.delete(payload.setupToken);
+    const role = this.currentRole(pending.userId, pending.role);
     requestSession.userId = pending.userId;
-    requestSession.role = pending.role;
+    requestSession.role = role;
     return {
-      user: { id: pending.userId, username: pending.username, role: pending.role },
+      user: { id: pending.userId, username: pending.username, role },
       recoveryCodes,
       ...(payload.trustDevice ? { trustedDeviceToken: this.addTrustedDevice(pending.userId, userAgent) } : {}),
     };
@@ -1181,14 +1187,17 @@ export class AuthService {
     });
     if (!created) throw new HttpError(410, "This invite was used or withdrawn while the form was open.");
     const user = this.users.findById(id)!;
+    const account = { id, username, role: invite.role };
+    // The account exists from here on either way; twoFactorSetup is set when Required sends it to authenticator
+    // setup before it is signed in.
     if (this.secondFactorFor(user).kind === "setup") {
       requestSession.userId = undefined;
       requestSession.role = undefined;
-      return this.issueTwoFactorSetup(user);
+      return { account, twoFactorSetup: this.issueTwoFactorSetup(user) };
     }
     requestSession.userId = id;
     requestSession.role = invite.role;
-    return { id, username, role: invite.role };
+    return { account, twoFactorSetup: null };
   }
 
   /** The signed-in account's two-factor, and what the server allows. */
@@ -1215,13 +1224,20 @@ export class AuthService {
   }
 
   async disableTotp(userId: string, password: string, code: string) {
-    await this.requirePassword(userId, password);
+    const user = await this.requirePassword(userId, password);
     if (this.twoFactorSettings().policy === "required") {
       throw new HttpError(409, "Two-factor is required on this server. Set up a new authenticator instead of turning it off.");
     }
     const service = this.requireTwoFactorService();
     if (!service.isEnabled(userId)) throw new HttpError(400, "No authenticator is set up.");
-    if (!service.verifyCode(userId, code) && !service.useRecoveryCode(userId, code)) throw new HttpError(401, "That code is not right.");
+    // The same per-account count as the sign-in challenge: wrong codes here spend the account's code budget, and a
+    // locked account's codes are refused here too.
+    if (this.mfaAccountLocked(userId)) throw new HttpError(429, "Too many wrong codes for this account. Wait 15 minutes, then try again.");
+    if (!service.verifyCode(userId, code) && !service.useRecoveryCode(userId, code)) {
+      this.recordMfaFailure(userId, user.username);
+      throw new HttpError(401, "That code is not right.");
+    }
+    this.mfaAccountFailures.delete(userId);
     service.remove(userId);
   }
 

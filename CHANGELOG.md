@@ -3,6 +3,355 @@
 All notable changes to TracyHill RP are recorded here, newest release first. The 2.x sections use the Keep a Changelog
 headings (Added, Changed, Fixed, Security, Removed).
 
+## 2.1.0 — Text Only, Campaign Document and Coding-Agent Service
+
+Published 2026-11-12, with every change since 2.0.1 (published 2026-10-02). This release is text only: picture
+generation is removed. If you run a 2.0.1 deployment, read **Upgrading from 2.0.1** first.
+
+### Upgrading from 2.0.1
+
+The four commands of the README's Upgrading section move a 2.0.1 deployment to this release. They leave `./data`,
+`.env` and the two volumes as they are, so accounts, sessions, stored keys and subscription sign-ins carry over, and the
+migrations run when the app starts.
+
+- **Picture generation is removed.** Release 2.0.1 is the last one with it. A message that held a generated picture
+  keeps its text. The picture files stay in `./data/v2/images` and the `generated_images` table stays in the database;
+  nothing reads either, and deleting a message, a session or an account no longer deletes its picture files. Copy out
+  the pictures you want to keep, then delete the folder. An `IMAGE_DIR` line in `.env` no longer does anything.
+- **The Codex panel:** the `CODEX_*` settings keep working with a 2.0.1 Codex service, whose own paths the app still
+  uses. To move to the new service, copy the old service's `data/` folder into the new one's `data/codex/` before its
+  first start, so the Codex sessions carry over, and point `CODING_AGENT_*` (or the `CODEX_*` settings) at it.
+- **A Claude Code or Kimi panel on a service of your own:** its settings keep working, and the ones left unset have
+  new defaults, port 7702 and server name `coding-agent`. 2.0.1 used `claude-agent` for Claude Code, and port 7704 with
+  `kimi-agent` for Kimi, so set `CLAUDE_CODE_SERVERNAME`, `KIMI_CODE_PORT` or `KIMI_CODE_SERVERNAME` if you relied on
+  those.
+- **Node.js 24:** `docker compose build` rebuilds the images on Node.js 24. Working on the code outside Docker needs
+  Node 24 too.
+- **Models that left the catalog** (MiMo V2.5 and V2.5 Pro on GMI Cloud, Gemini 3.7 Flash and Gemini 3.5 Flash) are
+  replaced in every session and setting that named them; **Removed** says by which.
+
+### Added
+
+- **The transcript and retrieval budgets follow the session's model.** In the Engine dialog, Transcript budget and
+  Retrieval budget go no higher than what the session's model takes in a turn, its context window less its longest
+  reply, and the transcript budget says that limit. A value saved under a model with a larger window stays, and the
+  dialog says in amber what turns use instead. The server stores either budget at most at the model's limit.
+- **A campaign document for the campaign wizard.** A wizard session keeps a campaign document of twelve sections beside
+  the conversation: the interview rewrites it after each answer, you can edit any section, and Generate Campaign unlocks
+  once its seven required sections are filled. Generation reads the document as standing over the conversation, and the
+  document marks the wizard's own choices apart from yours. The interview lists the canon facts it could not check
+  under Facts to Verify.
+- **A model for one account's new sessions.** Admin: Users → a person's page has a New sessions select. That account's
+  new sessions, a new campaign's first session included, start on the chosen model whenever the account can use it,
+  ahead of `DEFAULT_MODEL_ID`; Server default keeps the usual rule. Changing it leaves existing sessions alone.
+- **A cap on the present-character guarantee.** Every character present in a scene had their lorebook entries guaranteed
+  whole each turn, ahead of every scored entry, so a crowded scene could take most of the retrieval budget. The Engine
+  dialog's Present-character guarantee (Context page, beside Thread guarantee) sets a token cap per session. When the
+  present characters' entries pass it, the researcher ranks them by what the next reply needs, reading the end of the
+  last reply, and they are guaranteed in that order while they fit; without the researcher, the characters your turn and
+  the last reply name come first. The others compete for the retrieval budget at the score of a sticky carry: every
+  semantic match outranks them, and a keyword match does when its matched words, a mention in your turn or the last
+  reply and a recent delivery add up to more. The turn's context information says how many were guaranteed and who was
+  not, and the Preview marks which present characters the cap guaranteed. 0, the default, guarantees every present
+  character as before.
+- **An entry follows the session's Scan depth unless given its own.** Every lorebook entry used to scan its own stored
+  depth, so the Engine dialog's Scan depth reached none of them. The lorebook editor's Advanced settings now carry a
+  switch, "This entry's own", beside the Scan depth number; off, the entry scans the session's number of recent turns.
+  The upgrade turns the switch on for every entry stored at a depth other than the default, so nothing changes until
+  you choose it. An export carries the switch and an import keeps it; a SillyTavern entry gets its own depth only when
+  the file gives it one. A client without the switch keeps working: a changed depth means the entry's own.
+- **Deleted always-on entries can be restored.** A delete captures a revision of an always-on entry too, so Recently
+  deleted lists it and Restore brings it back.
+- **The coding panels' agent service ships in this repository.** `tools/coding-agent-service` serves the Claude Code,
+  Kimi and Codex panels from one HTTPS service that runs outside Docker, on the machine the agents work on and as the
+  account they work as. It replaces `tools/codex-agent-service`, which served Codex alone; Claude Code and Kimi needed a
+  service of your own. `ENVIRONMENT.md` § Running the coding-agent service is the one setup procedure, and
+  `coding-agent.service.in` runs it under systemd with a memory ceiling. Its `ALLOWED_IPS` takes IPv4 ranges, for a
+  service on the Docker host.
+- **The provider-key list says whether the server has a local embeddings endpoint.** `GET /api/provider-keys` answers
+  `localEmbeddings`, true when `LOCAL_EMBEDDING_URL` is set, which a client needs to choose an account's starting
+  embedding model the way the server does.
+- **Gemini 4 Argon.** Google's flagship reasoning model (`gemini-4-argon`) is in every model picker of an account with a
+  Google key. Its thinking runs low, medium or high (high by default) and cannot be turned off, so Off runs low; it has
+  no temperature dial, since Google ignores the sampling parameters on it. Input, thinking and output share one
+  1,048,576-token window, and a reply holds at most 65,536 tokens. Its introductory price runs through 2026-11-30 and
+  doubles on 2026-12-01. Content honesty applies to it as to every Google composer.
+- **Claude Fable 5.2 and Claude Haiku 5.5.** Both are in the model pickers of an account with an Anthropic key, and
+  through a Claude sign-in. Fable 5.2 thinks on every turn, costs $8/$40 per million tokens and offers fast mode at
+  twice that. Haiku 5.5 thinks by default and can be turned off at effort High or below; a turn whose prompt passes
+  100,000 tokens is billed at five times its rates, and the cost figures follow that. Through a Claude sign-in, Haiku
+  5.5 always thinks, and Fable 5.2's window is 200,000 tokens for now. The subscription runner moves to a Claude Code
+  release that serves both, and the Claude Code panel lists both.
+- **GPT-6.1 Terra.** OpenAI's mid-size GPT-6.1 model is in the pickers of an account with an OpenAI key, with efforts
+  from None to Max, fast mode, and the usual price step above 272,000 prompt tokens.
+- **Kimi K3.1 Pro.** On Moonshot, with its faster HighSpeed tier, and on Fireworks: K3's thinking and effort levels at
+  two thirds of K3's price. Fireworks honours the temperature dial; Moonshot fixes it.
+- **Re-encrypting a copied database's secrets.** `apps/api/src/deployment/reencryptSecretsMain.ts` re-encrypts every
+  stored secret of a database (provider and custom-endpoint keys, the secrets in Admin: Server settings, authenticator
+  secrets) from the session secret of the deployment it came from, read from standard input, to the deployment's own;
+  without `--apply` it only counts. See README § Data persistence.
+- **Perspective switching.** A campaign whose player plays several of its characters can turn on Perspective switching
+  (Engine settings → World → Living world), and the campaign wizard turns it on when the conversation has the player
+  play more than one character; the review shows its choice. With it on, a button beside the message box names the
+  character you play and switches to another of the campaign's characters: the campaign prompt's Section A and the
+  session's player character names change together. The prompt before a switch stays in the campaign's version list as
+  a snapshot; switching back is the same action.
+
+### Changed
+
+- **The campaign audit reads more of the story before it hands you a finding.** When it settles a finding itself, it
+  now reads each turn its search finds whole, or three passages of a long one chosen by the finding's rarer words rather
+  than the names every turn shares, and up to 24 turns instead of 12. Before, it read one short passage of each, which
+  often cut out the very line that settled the finding, so findings the story had already answered came to you.
+- **The prompt audit changes only the sections it means to, and keeps the story out of the prompt.** On a campaign
+  prompt organized under "## " headings, the automatic system prompt update returns only the sections it changes, and
+  every other section stays word for word; it cannot add a section. The prompt holds rules and the lorebook holds the
+  story: the update adds no account of what has happened, where people are or who knows what, and its reviewer rejects a
+  rewrite that does.
+- **Characters know what they were just told, even before the lorebook catches up.** The lorebook's lists of who knows
+  a secret are brought up to date every several turns. The composer is now told that a character the story shows
+  seeing, hearing or being told something knows that much from then on, even while a list still leaves them out,
+  unless the story has since taken it from them.
+- **The prompt audit keeps the player's section and adds no softening.** A rewrite of a campaign's system prompt keeps
+  its player-authority section (Section A) as the campaign has it, so a rewrite can no longer break Switch perspective.
+  It adds no line that softens, sanitizes or moralizes what the prompt asks for, and it keeps the rules that ask for
+  content faithful to the source and every rule about minors as written; its reviewer rejects a rewrite that breaks
+  either.
+- **Every writer of the lorebook says who knows a secret.** The composer is told what a "(KNOWN ONLY TO …)" marker means
+  in any entry and in the thread index: everyone not named treats the fact as the narrator's alone. The rolling diff and
+  the campaign wizard check the private sentences they write with a model call and mark each with who knows it, and the
+  thread tracker keeps a list of who knows each private thread, shown as a marker in the thread index.
+- **The campaign wizard writes a lorebook the engine can use.** Every entry that is not constant loads on its own name,
+  and secondary keys are described as the required second match they are. The interview's attachments go with every
+  call that writes the campaign. Dead characters become short lore entries, and each living character gets a core entry
+  and a Now entry dated at the opening. The interview asks what only the narrator knows about the player character, and
+  the lorebook keeps it as a constant entry known to the player character alone. A wizard session starts on Claude Opus
+  5.5 at effort high when the account has a Claude sign-in or an Anthropic key; the Wizard Flow panel shows the model
+  and the effort and changes them.
+- **A Claude subscription reply can run to the model's own output limit.** The runner capped every Claude subscription
+  reply at 64,000 output tokens, below what most Claude models allow; it now passes each request's own limit, and the
+  64,000 applies only to a request without one.
+- **Long requests answer at once.** A scene's resolution and an embedding rebuild start a job and answer at once; the
+  page follows the job (`GET /api/jobs/:jobId`, `GET /api/jobs` for the running ones), so a dropped connection or a
+  proxy's time limit no longer loses the work or does it twice, and a page that reloads finds its running jobs. A start
+  that sends an `Idempotency-Key` header answers a retry with the same job. A verified read of the subscription
+  sign-ins answers at once and checks them in the background (`verifying`), a reviewed world tick's apply answers once
+  its events are written, and applying an applied tick again answers with its status instead of an error. The routes
+  these replace are removed: a session's `…/scene-resolve` and `POST /api/context/embeddings/rebuild`; each has a
+  `…-jobs` route in its place.
+- **Node.js 24.** The Docker images run Node.js 24 LTS (supported until April 2028); Node.js 20 reached its end of life
+  on 2026-04-30. Working on the code outside Docker needs Node 24 too.
+- **Costs follow a provider's published price changes.** A model in the catalog can carry the days its rates change
+  (`priceChanges`, served by `GET /api/models`); each reply and helper call is priced at the rates in force when it ran,
+  so a price step no longer reprices earlier turns. A session's rolling-diff overhead entries carry when they ran
+  (`at`).
+- **A coding panel with no sign-in stays open.** The coding menu greyed out a panel whenever its service reported that
+  its sign-in or key was missing, and Claude Code's sign-in file is rewritten on every token refresh, so the panel
+  greyed out for minutes with nothing wrong. Now only a panel not set up on the server, or not offered by its service,
+  is greyed out; a panel without its sign-in stays open with the reason on it and under the menu, and reports its own
+  error when a turn is sent.
+- **Retrieval finds what your turn describes.** Writing about an earlier scene in your own words now brings that scene's
+  lorebook entries into the reply's context, with no need to know which entry holds it. The semantic search ranks every
+  entry, including the ones keyword matching already found, and lifts the most similar to your turn; the researcher
+  chooses from the turn's strongest candidates (the entries most similar to your turn and the best keyword matches) and
+  every pending thread instead of the entries nothing else matched, which on a large lorebook is about a quarter of the
+  text it used to read. An entry not yet embedded still reaches the researcher, and with no similarity ranking it sees
+  every entry nothing else matched, as before. The Engine dialog's researcher hints describe it.
+- **A character's present tense has an entry of its own.** The canon writer kept a character's present state (injuries
+  and their causes, where they are, how they stand with the others, what they know) in a dated CURRENT STATE section of
+  the character's one entry, which grew with every scene. A character is now kept in two lorebook entries that load
+  together whenever they are on stage: the core ("Name": appearance, voice, personality, background, skills and the
+  lasting shape of each relationship), which rarely changes, and "Name — Now", which holds the present tense and keeps
+  the core's keys, so it loads where the core does and never on the words of the present tense. A new
+  character gets both; a character with no present tense yet gets a Now entry when the story gives them one; the
+  player character never gets one. Together the two keep the 12,000-character cap of the single entry, the core at most
+  6,000. The writer's output is checked before it is saved: present tense written into a core moves to the Now entry,
+  a Now entry with no core is held, a new one for a character who already has one updates it instead (held when the
+  batch already writes it), and the run's details list every change with its text. The
+  campaign audit follows the same rule and no longer mistakes a Now entry for a duplicate of its core. Consolidation
+  never merges a core with its Now entry, a merge never passes a cap, and the retrieved context shows a Now entry right
+  after its core. Characters written before this change keep their single entry, maintained exactly as before, until a
+  split converts them word for word into a core, a Now entry and, for the superseded snapshots, Records companions, from
+  a plan reviewed before anything is written.
+- **Every lorebook tag has a size cap.** The canon writer's size governor capped only character entries (12,000
+  characters) and event records (9,000), so entries of every other tag grew without limit. Every tag except threads and
+  the archive now shares the events cap, and an update that would pass it is re-authored the same way: settled history
+  moves word for word into a dated Records companion, or the entry splits into parts.
+- **The campaign audit keeps to the size caps.** An audit or ruling change that would leave an entry over its tag's cap
+  is held instead of written: the finding goes to the Findings queue with the entry's length and cap, a ruling that
+  could apply nothing else asks to shorten or split the entry first, and an offscreen merge that would pass the cap
+  keeps every source entry.
+- **The Thread Index and its thread entries are the thread tracker's.** The server refuses an edit, a delete or a
+  revert of the index or of an entry the tracker's ledger lists (409, with the reason), refuses the `threads` tag on a
+  create, an edit or a bulk retag (400), and a bulk action leaves those entries out and names them in its `warnings`.
+  The web bulk bar leaves them out of the selection and says so. A `threads` entry the ledger does not list stays
+  editable.
+- **The Engine dialog's Scan depth and Retrieval budget hints say what the engine does.** The retrieval budget's hint
+  claimed that guaranteed entries were not counted; they come out of the budget first and are never dropped, which is
+  why the Preview chip can read over 100%.
+- **One connection for the coding panels, and a Coding menu that follows the service.** `CODING_AGENT_HOST`,
+  `CODING_AGENT_PORT`, `CODING_AGENT_SECRET`, `CODING_AGENT_CA_PATH` and `CODING_AGENT_SERVERNAME` connect every
+  panel; a panel's own `CLAUDE_CODE_*`, `KIMI_CODE_*` or `CODEX_*` settings replace them for that panel once its
+  `_HOST` is set. The Coding menu greys out a panel its service does not serve or cannot run yet (a missing sign-in or
+  key) and says why, Admin: Server settings → Server shows each panel's state, and the Claude Code and Kimi pickers
+  list the models and effort levels the service reports. Kimi's actions are audited as `kimi_code.*`.
+- **Characters stop repeating each other.** The style gate gains a sixth check: a spoken line that answers another
+  starts on its own words, so an echo ("The back door." after "You left by the back door"), an echoed question or a word
+  picked up and handed back is cut. The Knowledge rule against repeating the player's phrasing now covers every speaker.
+- **A campaign has one session, named after it.** Start Session opens the campaign's session, or creates it with the
+  campaign's name and no folder when it has none; a second session in a campaign is refused, and renaming the campaign
+  or its session renames both. A campaign that already holds several sessions keeps them, and the one used most
+  recently is the campaign's session.
+- **The campaign wizard ends by asking for the opening scene.** Its last question offers two or three openings drawn
+  from the interview. Generate Campaign writes the chosen one, and approval puts it at the top of the session as the
+  story's first scene: its place, date and cast seed the scene state and the world clock, the model continues from it,
+  and the lorebook writers read it once the player replies.
+- **The sidebar lists sessions newest turn first, one line each.** Only a new message moves a session; renames,
+  settings and background work leave the order alone, and a folder sits where its newest session would. A row shows the
+  name and how long ago its last turn was, with the kind, the message count and the exact time in its hover text. The
+  "Unfiled" heading is gone, and the folder pickers say "No folder".
+- **Admin: Users lists people, each with a page of their own.** A person's page shows their role, when they joined and
+  which providers have keys, the account actions, and their sessions in the sidebar's style (the model, the message
+  count, the last turn, and a recycle-bin mark). A session opens as a transcript that shows the newest 200 messages,
+  with the earlier ones a click away. Invite links list the same way.
+- **The rolling diff's size limit works with the model instead of against it.** When a rewrite would leave a character
+  entry over 12,000 characters (an event over 9,000), the writer is asked for 10,800 (8,100) and moves history into
+  linked records; a rewrite that still comes back over gets a second try that shows its measured length, and a shorter
+  rewrite replaces the original even when it is still over. A rewrite is used only when the entry's Voice sections stay
+  in it word for word and every other line outside the dated CURRENT STATE and the list of records survives word for
+  word in the entry or a record, so text is moved and never reworded; a record over 24,000 characters now rejects the
+  rewrite instead of being dropped while the rewrite is kept. Up to eight oversize entries a run are handled, four at a
+  time, and each run's details count what happened.
+- **Every character in a crowded scene is kept current.** The rolling diff shows 12 character entries in full, chosen by
+  how often the turns mention them, and the characters past them go to follow-up calls of eight under the same rules (up
+  to four a run), records included; the ones past that are named in the run's details. The place and faction entries the
+  turns touched most (up to six) are shown in full, so their current state is kept up to date.
+- **A drive want that only the player character can fulfil waits for them.** Such a want is put on hold instead of
+  growing urgent, a demand the player has answered is dropped instead of restated, and a want removed by hand in the
+  drives editor is not written again.
+- **The campaign audit is grouped by entity, so a large campaign no longer outgrows it.** The lorebook entries about one
+  character, place or group are read in the same call, every claim the reading turns up is kept, and the claims about
+  each entity are weighed together in as many calls as they need. Call sizes come from the audit model's context window
+  instead of a fixed character limit, three calls run at a time, and an audit that fails in a way that would repeat
+  waits for new lorebook changes instead of starting again on the next turn.
+- **Automatic quick and full audits have separate switches.** "Automatic quick audits" stays on by default; "Automatic
+  full audits", which also read the whole story from the first message and take hours on a long campaign, are off by
+  default. Each switch shows its own threshold, and the Engine settings and the Campaign Audit dialog say what each kind
+  of audit reads.
+- **The rolling diff stops copying a character's earlier state into its history.** When a character's CURRENT STATE
+  is rewritten, only the details the new one no longer says are kept as history, so the records built from that
+  history stop repeating the same standing details. The server checks that every detail of the earlier CURRENT STATE
+  is still written somewhere and asks the model once about any that is not: it can point to where the detail is
+  restated, put it back in the current state, record what changed, keep it as settled history, or let a passing moment
+  of a finished scene go. A detail with no usable answer is kept word for word, and the run's details count what
+  happened.
+- **The campaign audit searches the transcript by the finding's own words.** The steps that refute and resolve a finding
+  and plan its ruling add the finding's words and the disputed sentences' words to the search, recent play first.
+
+### Fixed
+
+- **Messages sent in a row all reach the lorebook.** When a player sent two or more messages before one reply, the
+  lorebook's automatic writers (the rolling diff, the thread tracker and the world-state extractor) read only the last
+  of them, so nothing the earlier messages said was recorded. They now read a reply with every player message before
+  it, back to the previous reply; a reply that was stopped before it began, or that holds only an error line, does not
+  end that run. Messages an earlier run already passed are read by the next full audit.
+- **The lorebook's clock times come from the scene header.** The rolling diff and the thread tracker now see each
+  reply's time of day from its scene header and copy the clock time of a state or an event from it; before, they took
+  one from the prose or guessed. A header that writes its clock at the end of the date line is read the same way. For a
+  turn whose header gives no time they write a clock time only when the turn's own words state one, and otherwise the
+  part of day its words give.
+- **A MiMo V2.6 Pro reply through GMI Cloud no longer reads as served by another model.** GMI names the model with its
+  own prefix, which the served-model check now takes as the model requested.
+- **A marker stands on a whole sentence.** Sentences no longer end inside a quotation or a parenthesis, after "a.m." or
+  "p.m.", or after an initial or a title inside a quotation, so a marker no longer lands on a fragment of a quoted line
+  or on a time alone. History the rolling diff moves into a character's records keeps the names that covered it.
+- **A character's relationship with the player character moves on with the story.** A core's section about the player
+  character, written at the first meeting, stayed that way however far the story went. Once a pass the rolling diff now
+  asks about the cores whose section still reads as a first meeting after the two have shared scenes (at most four a
+  run) and rewrites that section alone.
+- **A Now entry keeps its character's list of who knows it.** The rolling diff set and cleared a Now entry's list from
+  run to run, so its public lines could turn private or its private lines public. A Now entry and the character's
+  records companions now keep the core's list, a sentence a writer judged private gets a marker, and the campaign audit
+  leaves such a list as it is.
+- **Threads keep who knows them, and a paragraph's marker covers the paragraph.** The thread tracker cleared a private
+  thread's list with nothing in the turns making it public; a list now loses a name only for the reason the tracker
+  states, and a private line left in a public thread gets a marker. A marker at the end of a paragraph's opening label,
+  or at the start of its text, now covers the whole paragraph instead of its first sentence.
+- **A campaign wizard run with a large cast no longer fails after a long wait.** The wizard asked for the whole lorebook
+  in one reply, which on a large cast could spend the reply's whole output allowance thinking and come back with no
+  text; the run then failed on an unreadable reply and lost the system prompt it had finished. It now plans the lorebook
+  and writes a few entries at a time: an unusable reply is split and asked again, and an entry that still fails is left
+  out and named in the review. Each reply that ran out of room, was declined or held no text says so, and Retry on a
+  failed run keeps the system prompt and the entries already written.
+- **A Claude subscription turn whose sign-in has lapsed says so.** When the Claude sign-in a turn ran under was missing
+  or had expired, Claude Code ended the turn with an error the runner read as a normal end, and an empty reply was
+  saved with no message. The turn now fails with a message that says who has to sign in again: the account itself, or
+  an administrator for the server's shared sign-in.
+- **The Claude subscription runner passes on why a reply stopped.** It ended every reply as a normal end and called a
+  reply with thinking and no text a probable content filter; it now sends the model's own stop reason, so a reply cut at
+  the output limit is marked truncated and a refusal shows as one.
+- **Pictures and PDFs reach the Claude subscription models.** The runner turns a chat's history into one message for
+  Claude Code, and it replaced every picture with the words "[image omitted]" and dropped every PDF, so a `-bridge`
+  model never saw an attachment and told the user so. Each picture and PDF now reaches Claude as an image or document
+  block at its place in the conversation, as it does through an Anthropic key.
+- **Event records are never keyed on a word every scene contains.** The lorebook writers keyed a new event record on
+  the people involved, so a record keyed on the player character, a companion or the party's ship loaded on nearly every
+  turn and took budget from the records the scene needed. Every writer that creates a record (the canon writer and its
+  keyword merge, applied world events, the campaign audit, consolidation and archival) now leaves out the player
+  character's names and any key found in three or more of every ten scan windows sampled across the session, once the
+  session has 120 messages; a record keeps at least two keys. Archival does the same for the entries it archives, whose
+  keys still bring back their archive entry. The campaign audit's duplicate check ignores those words too, so two
+  unrelated records that share a character's name are no longer merged, and a record is no longer taken for that
+  character's own entry.
+- **Records companions and split parts are never keyed on the player character or their core.** The canon writer took
+  only the owner's name out of a new Records companion's keys, so a companion keyed on the player character loaded on
+  every turn. It now also takes out the player character's names and the owner entry's own keys, and a split part
+  loses the name and keys of the entry it was cut from.
+- **Scene dates with a fictional era year parse.** A scene date such as "Thursday, October 22, 40 ADP" never parsed,
+  so an era-dated campaign's world clock stopped and every automatic world tick was skipped. The era year is dropped
+  and the month and day are read like any year-less date; a year marked AD or CE keeps its year.
+- **The campaign audit's evidence shows the passage that matched.** Each transcript hit was shown from its first 300
+  or 400 characters, so in a long message the passage that settles a finding was never seen and the finding came back
+  unsettled. A long message now shows the stretch where the searched words are densest, centred on them and marked
+  where it is cut.
+- **The canon writers read their window's calendar.** The rolling diff, the thread tracker and the drive update never
+  saw the scene headers' dates, so turns that name only weekdays were dated by inference, sometimes a day off. Each now
+  reads its turns under one line naming the weekday and date of every day its scene headers give.
+- **A long pipeline job is reported itself, not as a stall of the jobs behind it.** A job queued behind a live job of
+  its campaign was reported as "wedged in queue" after an hour, as if the worker had stopped. It now waits without an
+  alert, and the job ahead of it gets a warning, "running long", once it passes an hour (a campaign audit four hours).
+  A queue held by a job that stopped heartbeating is still reported as wedged.
+- **Editing an earlier turn takes the same guards as a cut.** `POST …/messages/:messageId/edit-regenerate` removes every
+  message after the edited turn, so it now takes `expectNextMessageId`, `expectLastMessageId` and
+  `confirmDeleteCount` as the truncate route does, checked before the edited text is written: a screen showing an old
+  transcript, or an edit that would remove more than two messages without a confirmed count, changes nothing.
+- **A server started with the demo account keeps sign-up open**, as any server without first-run setup does; it had
+  started with sign-up off.
+- **The Gemini thinking select names the temperature only where it is sent.** Its Off entry and the explanation shown
+  while thinking is off said the model uses the session temperature, also on the Gemini models without a temperature
+  dial, which get none.
+
+### Security
+
+- **An open tab no longer keeps a session past the daily sign-out.** A request the page sends while it is hidden, or
+  after 30 minutes without keyboard, mouse or touch input, no longer moves the session's expiry, so a tab left open
+  overnight signs out at the sign-out hour like a closed one. Someone using the app late keeps the four hours of
+  runway, and no session lasts past the first sign-out hour after it is a week old.
+
+### Removed
+
+- **Picture generation.** This release is text only. A session no longer has the image button or the image model
+  select, and the server no longer lists or calls image models (GPT Image, Gemini's image models, Grok Imagine and GLM
+  Image). The image routes (`/api/images/…`), the `IMAGE_DIR` setting, and Admin: Storage's image count and purge are
+  gone with them. Files attached to a message, pictures among them, still reach the models that read them.
+  **Upgrading from 2.0.1** says what happens to the pictures a server already holds.
+- **MiMo V2.5 and V2.5 Pro on GMI Cloud.** GMI no longer serves them. The upgrade moves the sessions, Engine dials,
+  account defaults, wizard runs and pipeline runs that name either to its V2.6 counterpart; past replies keep the model
+  they ran on.
+- **Gemini 3.7 Flash and Gemini 3.5 Flash.** Google deprecated both on 2026-10-08 and answers their ids with Gemini 3.8
+  Flash and Gemini 3.6 Flash. The upgrade moves the sessions, Engine dials, wizard runs and pipeline runs that name
+  either to Gemini 3.8 Flash; past replies keep the model they ran on.
+
 ## 2.0.1 — Default Model for Every Account
 
 Published 2026-10-02.
@@ -312,7 +661,8 @@ Related account features:
 - The logger redacts credential-shaped fields up to two levels deep, and the token of an invite link never reaches the
   logs (`[token]` takes its place in logged paths).
 - Second-factor codes have a per-account budget across sign-in challenges: ten wrong codes in 15 minutes, from any
-  address, stop the account's codes being accepted for the rest of that window, and administrators see an event.
+  address, stop the account's codes being accepted for the rest of that window, and the account's own system events
+  show a warning.
 - Deleting an account retries the Claude and ChatGPT sign-out three times, reports one that still fails, and the API
   removes any sign-in left behind by a deleted account shortly after each start and every six hours.
 - The trusted-device cookie is `Secure` only over HTTPS the server can verify (directly, or reported by a proxy that

@@ -41,7 +41,9 @@ export function buildLorebookExport(entries: LorebookEntry[], format: LorebookEx
       delayUntilRecursion: e.delayUntilRecursion,
       probability: e.probability,
       useProbability: true,
-      scanDepth: e.scanDepth,
+      // SillyTavern reads null as "use the book's global depth", the meaning of an entry that follows the session's
+      // dial here; the json format carries the switch itself.
+      scanDepth: format === "st" && !e.scanDepthOverride ? null : e.scanDepth,
       sticky: e.sticky,
       cooldown: e.cooldown,
       delay: e.delay,
@@ -60,6 +62,7 @@ export function buildLorebookExport(entries: LorebookEntry[], format: LorebookEx
       exported.compressedRefIds = e.compressedRefIds?.map(id => exportIds.get(id) ?? `unresolved:${id}`) ?? null;
       exported.name = e.name;
       exported.knownBy = e.knownBy;
+      exported.scanDepthOverride = e.scanDepthOverride;
     }
     out[String(i)] = exported;
   });

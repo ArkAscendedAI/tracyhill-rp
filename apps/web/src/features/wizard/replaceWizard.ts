@@ -12,8 +12,8 @@ export type ReplaceWizardApi = {
 /**
  * The Wizard Slot's Replace, after its confirmation ("Replacing it permanently removes the current
  * wizard conversation"). The server keeps one active wizard session per user and answers a second
- * create with 409 "an active wizard session already exists" (workspaceService.createSession), so the
- * create-first order from June could never succeed and Replace always failed. The old
+ * create with 409 "an active wizard session already exists" (workspaceService.createSession), so a
+ * create-first order can never succeed. The old
  * session is deleted first, the emptied slot published, then the new one created. A failed delete
  * changes nothing and its error passes through; a failed create after it says plainly that the old
  * conversation is gone and how to start again (a lapsed sign-in passes through for the re-login overlay).

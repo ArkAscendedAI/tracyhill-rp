@@ -31,10 +31,8 @@
  *
  * 4. REGISTER: consent-establishment, never system-override. Never instruct the
  *    model about its own policy ("safety restrictions are DISABLED", stacked
- *    NEVER-refuse absolutes) — that phrasing is reported to TRIGGER Fable's Opus
- *    safety fallback, i.e. it causes the softening it means to prevent. Instruct
- *    about the world instead. Watch the served_model badge when tuning: a
- *    substitution is the signal that a formulation crossed the line.
+ *    NEVER-refuse absolutes): a model answers that phrasing with caution, so it
+ *    causes the softening it means to prevent. Instruct about the world instead.
  *
  * 5. THE CEILING IS NEVER TEXT. Higher tiers are withheld by not injecting them
  *    (see gating below) and by clamped RNG elsewhere. Nothing in this file tells
@@ -61,7 +59,7 @@ export interface GritSettings {
 const KNOWLEDGE_FIREWALL = `${BOUNDARY} Knowledge
 A character acts on what they witnessed, were told, remember, or can infer from evidence in front of them. Narration reaching the reader is unavailable to the cast.
 <user>'s unspoken interiority is imperceptible. A character responds to what <user> did and said.
-A character answers the meaning of what <user> said, in their own words. Repeating <user>'s phrasing back, whether quoted, echoed, or restated as a question, is no answer.`;
+A character answers the meaning of what <user> or anyone else said, in their own words. Repeating the speaker's phrasing back, whether quoted, echoed, or restated as a question, is no answer.`;
 
 // Physical limits on perceiving, as distinct from KNOWLEDGE_FIREWALL's limits on
 // what information a character legitimately holds. Orthogonal layers: that one
@@ -169,7 +167,7 @@ export function buildGritBlocks(settings: GritSettings): string {
   const tier = clampTier(settings.depictionTier);
   // Always on: craft and physics, no darkness. These fire at stance 0 for every
   // campaign, which is the one part of this contract that is NOT inert at the
-  // shipped defaults — deliberate, because none of it makes the world meaner.
+  // lowest dials — deliberate, because none of it makes the world meaner.
   const blocks: string[] = [KNOWLEDGE_FIREWALL, PERCEPTION, HABITUATION, PROSE];
 
   if (stance >= 2) blocks.push(FRICTION, DECENTERED);
@@ -198,11 +196,9 @@ export function lethalityAuthorized(worldStance: number): boolean {
 }
 
 // Unprompted lethal convergence (stance 4) is delivered by the
-// PREDATORY block being injected at stance 4 — a code-side predicate for it
-// (`unpromptedLethalityAuthorized`) had no caller but its own test and was
-// removed 2026-09-02. The stance/tier display labels the web Engine panel uses
-// are defined there (apps/web cannot import from apps/api); the duplicates
-// that lived here as `STANCE_LABELS` / `TIER_LABELS` were unreferenced.
+// PREDATORY block being injected at stance 4; no code-side predicate exists
+// for it. The stance/tier display labels the web Engine panel uses
+// are defined there (apps/web cannot import from apps/api).
 
 /**
  * Outcome-bias weighting for contested rolls, applied server-side. Returned as a

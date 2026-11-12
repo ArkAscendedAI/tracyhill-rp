@@ -1,8 +1,7 @@
 // Whether an Edit/Write chip offers ↶ Revert.
 // The agent service rewinds files only through a live query: its
 // `/rewind` answers "no active query with checkpointing" once the query has
-// ended, which since the 2026-09-29 owed-turns change is a few seconds after
-// each turn. And the CLI rewinds only to a checkpoint it recorded, which is
+// ended, which is a few seconds after each turn. And the CLI rewinds only to a checkpoint it recorded, which is
 // the uuid of a user prompt. Today only the archive transcript (`GET
 // …/messages`) carries that uuid; replayed `user` events carry none, and a
 // `tool_use` event's userMessageId is a tool-result uuid the CLI refuses, so

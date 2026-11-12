@@ -1,12 +1,14 @@
 // Permissive: accept any claude-* model and pass through to the SDK. The SDK
 // (and Anthropic upstream) does the real validation.
 const ADVERTISED = [
+  "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-fable-5",
   "claude-opus-5-5",
   "claude-opus-5",
   "claude-sonnet-5-5",
   "claude-sonnet-5",
+  "claude-haiku-5-5",
   "claude-opus-4-8",
   "claude-opus-4-7",
   "claude-opus-4-6",
@@ -15,12 +17,14 @@ const ADVERTISED = [
 ];
 
 const ALIASES = {
+  "claude-fable-5-2-latest": "claude-fable-5-2",
   "claude-fable-5-1-latest": "claude-fable-5-1",
   "claude-fable-5-latest": "claude-fable-5",
   "claude-opus-5-5-latest": "claude-opus-5-5",
   "claude-opus-5-latest": "claude-opus-5",
   "claude-sonnet-5-5-latest": "claude-sonnet-5-5",
   "claude-sonnet-5-latest": "claude-sonnet-5",
+  "claude-haiku-5-5-latest": "claude-haiku-5-5",
   "claude-opus-4-8-latest": "claude-opus-4-8",
   "claude-opus-4-7-latest": "claude-opus-4-7",
   "claude-opus-4-6-latest": "claude-opus-4-6",

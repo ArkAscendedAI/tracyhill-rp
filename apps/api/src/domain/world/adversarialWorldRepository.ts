@@ -6,7 +6,7 @@ import { activeThreats, campaignConsequences, characterDrives, threatClocks, typ
 import { clampStance, outcomeBiasMultiplier, lethalityAuthorized } from "./gritContract";
 
 /**
- * Adversarial World state (phases 3-6).
+ * Adversarial World state.
  *
  * Everything here exists because prose cannot enforce itself. A positivity-biased
  * model asked to follow through on a threat, honour a death, or let a scheme
@@ -14,11 +14,11 @@ import { clampStance, outcomeBiasMultiplier, lethalityAuthorized } from "./gritC
  * appearing to comply. State the model does not own is the only version that
  * holds.
  *
- * Every entry point is gated on worldStance, so at the shipped default (1) none
- * of it runs: no threat registered, no consequence recorded, no clock advanced,
- * no nemesis promoted.
+ * Every entry point is gated on worldStance, so below stance 2 none of it runs:
+ * no threat registered, no consequence recorded, no clock advanced, no nemesis
+ * promoted.
  *
- * IDEMPOTENCY (2026-09-02): the mutating producers here — `burnOpportunities`,
+ * IDEMPOTENCY: the mutating producers here — `burnOpportunities`,
  * `adjustStanding`, `promoteNemesis` — carry NO per-turn key and mutate
  * unconditionally on every call. They must therefore only be called on an
  * APPEND (a genuinely new turn); regenerate / continue / edit-regenerate reuse
@@ -62,7 +62,7 @@ function seededRoll(seed: string): number {
 export class AdversarialWorldRepository {
   constructor(private readonly db: DatabaseClient["db"]) {}
 
-  // ─── Phase 3: threat fuse ──────────────────────────────────────────────────
+  // ─── Threat fuse ───────────────────────────────────────────────────────────
 
   /** Arm a threat. No-op below stance 3, which is where Threat Follow-Through
    *  starts injecting — registering fuses the prose never mentions would produce
@@ -139,18 +139,18 @@ export class AdversarialWorldRepository {
       .where(eq(activeThreats.id, id)).run();
   }
 
-  // ─── Phase 3: contested outcomes, resolved in code ─────────────────────────
+  // ─── Contested outcomes, resolved in code ──────────────────────────────────
 
   /**
    * Resolve a contested action server-side and COMMIT BEFORE REVEAL: the caller
    * states the stake, this returns the result, and the result is injected as a
    * fact to render.
    *
-   * Models measurably cannot roll — 10 of 11 frontier models fail every requested
-   * distribution, and Claude answered "7" to pick-1-to-10 in 90 of 100 trials —
-   * and Claude specifically is documented fudging rolls and retconning defeats.
-   * Any design where the model both rolls and narrates re-admits the bias through
-   * the back door, so the model never sees a choice point at all.
+   * A language model cannot roll: asked for a random number it does not follow
+   * the requested distribution, and one that both rolls and narrates tends to
+   * fudge the roll and retcon a defeat. Any design where the model both rolls
+   * and narrates re-admits the bias through the back door, so the model never
+   * sees a choice point at all.
    */
   resolveContested(input: {
     baseTarget?: number;
@@ -207,13 +207,13 @@ export class AdversarialWorldRepository {
     // `seed` doc above for why regeneration requires that.
     const roll = input.seed ? seededRoll(input.seed) : randomInt(1, 101);
     if (input.forceSuccess) {
-      basis.push("owner override — resolved in <user>'s favour");
+      basis.push("owner override: resolved in <user>'s favour");
       return { success: true, roll, target: clamped, basis };
     }
     return { success: roll <= clamped, roll, target: clamped, basis };
   }
 
-  // ─── Phase 4: consequence ledger ───────────────────────────────────────────
+  // ─── Consequence ledger ────────────────────────────────────────────────────
 
   /** Record an irreversible fact. Deaths require stance >= 3; maimings, losses and
    *  ruin are available from stance 2 where consequence realism starts. */
@@ -299,7 +299,7 @@ export class AdversarialWorldRepository {
     ].join("\n");
   }
 
-  // ─── Phase 5: emotional inertia ────────────────────────────────────────────
+  // ─── Emotional inertia ─────────────────────────────────────────────────────
 
   /**
    * Move a character's standing toward <user>. Grudge decays slowly and trust
@@ -359,7 +359,7 @@ export class AdversarialWorldRepository {
       .where(eq(characterDrives.campaignId, campaignId)).run();
   }
 
-  // ─── Phase 6: nemesis records ──────────────────────────────────────────────
+  // ─── Nemesis records ───────────────────────────────────────────────────────
 
   /**
    * Promote an antagonist who beat <user>. Rank rises, a scar is recorded, and
@@ -372,10 +372,9 @@ export class AdversarialWorldRepository {
    * re-ran this would promote AGAIN for the same win — callers gate on
    * append-only turns (header note).
    *
-   * Write-only as of 2026-09-02: `nemesis_rank`, `scars_json` and `familiarity`
-   * have no reader yet (not the antagonist brief, the intent prompt, `inspect()`,
-   * or either client). The increments are kept so the record is honest when a
-   * consumer is wired; wiring one is a separate decision.
+   * Write-only: `nemesis_rank`, `scars_json` and `familiarity` have no reader
+   * yet (not the antagonist brief, the intent prompt or `inspect()`). The
+   * increments are kept so the record is complete when a consumer is wired.
    */
   promoteNemesis(campaignId: string, characterName: string, scar: string, worldStance: number): void {
     if (clampStance(worldStance) < 3) return;
@@ -399,7 +398,7 @@ export class AdversarialWorldRepository {
       .run();
   }
 
-  // ─── Phase 6: clocks and fronts ────────────────────────────────────────────
+  // ─── Clocks and fronts ─────────────────────────────────────────────────────
 
   createClock(input: {
     campaignId: string; name: string; impulse: string; total?: number; ownerCharacter?: string | null;

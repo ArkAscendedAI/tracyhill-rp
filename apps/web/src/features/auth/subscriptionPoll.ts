@@ -1,4 +1,4 @@
-import type { SubscriptionStatus } from "@tracyhill-rp/contracts";
+import { SUBSCRIPTION_PROVIDERS, type SubscriptionStatus, type SubscriptionsResponse } from "@tracyhill-rp/contracts";
 
 // The device-code sign-in poll of a Subscriptions card (ChatGPT's "poll"
 // completion). Kept free of React so the
@@ -6,6 +6,18 @@ import type { SubscriptionStatus } from "@tracyhill-rp/contracts";
 // starts it while a sign-in is pending and stops it when the card unmounts.
 
 export const DEVICE_SIGN_IN_POLL_MS = 3000;
+
+/**
+ * How often the cards read the list again while the server checks a sign-in with the runner. A verified read answers
+ * the stored statuses at once, each `verifying` until its check has ended; the reads after it are plain ones, which
+ * carry `verifying` too and start no new check.
+ */
+export const SUBSCRIPTION_VERIFY_POLL_MS = 2000;
+
+/** Whether the server is still checking any of the list's sign-ins. */
+export function anyVerifying(list: SubscriptionsResponse | null | undefined): boolean {
+  return Boolean(list) && SUBSCRIPTION_PROVIDERS.some((provider) => list![provider]?.verifying === true);
+}
 
 /** The card's connection status when the sign-in began. */
 export type DeviceSignInBaseline = Pick<SubscriptionStatus, "status">;

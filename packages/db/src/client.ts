@@ -37,8 +37,8 @@ function ensureDatabaseDir(filePath: string) {
  *
  * Module-private: nothing outside this file called it (the health endpoint
  * never did).
- * `foreign_key_check` only sees the seven FK-bearing user/session-tree tables —
- * campaign-owned tables declare no FKs, so their orphans are invisible here.
+ * `foreign_key_check` covers every declared FK; tables that declare none, most
+ * of the campaign-owned Living World tables, are invisible to it.
  */
 function runQuickCheck(sqlite: RawSqlite): { ok: boolean; errors: string[]; fkWarnings: string[] } {
   const errors: string[] = [];
@@ -53,7 +53,7 @@ function runQuickCheck(sqlite: RawSqlite): { ok: boolean; errors: string[]; fkWa
   }
 
   // Foreign-key orphans are NOT corruption — they are pre-existing rows whose
-  // parent was deleted while FK enforcement was off (it was never on before).
+  // parent was deleted before FK enforcement was on.
   // SQLite never enforces FKs retroactively, so these are harmless dead rows; we
   // summarize them (a maintenance signal) rather than flooding the log with one
   // line per orphan (a months-old campaign can have thousands).
@@ -86,7 +86,7 @@ export function createDatabaseClient(filePath: string, options: DatabaseClientOp
   const sqlite = new Database(filePath);
   sqlite.pragma("journal_mode = WAL");
   // Block briefly instead of throwing SQLITE_BUSY when a peer holds the write lock
-  // (prod runs API + worker against the same file).
+  // (the API and the worker run against the same file).
   sqlite.pragma("busy_timeout = 5000");
   // Safe under WAL: a power loss can lose the last committed transaction but never
   // corrupts the database, and it removes an fsync from the hot write path.
@@ -98,7 +98,7 @@ export function createDatabaseClient(filePath: string, options: DatabaseClientOp
   sqlite.pragma("foreign_keys = ON");
 
   // Boot-time integrity check — once per database file per process, on the first
-  // connection that opts in. Prod opens several connections to the same file
+  // connection that opts in. A deployment opens several connections to the same file
   // (migrate + API + each inline worker); re-running the check per connection
   // just repeats the same summary in the log. The migration runner opts out (see
   // DatabaseClientOptions) so the check reflects the post-migration state.

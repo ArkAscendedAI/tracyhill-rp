@@ -23,12 +23,17 @@ import { stripOocBlocks } from "../../../api/src/domain/context/stripOoc";
 import { characterNameKey, resolveSheetNames } from "../../../api/src/domain/chat/characterNames";
 import { resolveWorkerModel } from "./workerModel";
 import { workerTurnNumber } from "./turnOrdinal";
+import { withSceneCalendar } from "./sceneCalendar";
+import { completeRun } from "./runCompletion";
+import { knowsEntry } from "../../../api/src/domain/context/knowers";
+import { markerNames, paragraphMarkerOf, paragraphsOf, sentencesWithKnowers, withInlineMarker } from "../../../api/src/domain/context/knowerMarkers";
+import { canonRead } from "./transcriptSpan";
 
 const RECENT_TURN_WINDOW = 14;
 const DEFAULT_DRIVE_MODEL = "claude-sonnet-4-6-bridge";
 const CANON_CHECK_MAX_CHARS = 6000;
-// The whole index (2026-09-27): it used to be cut at 1,500 characters, so the worker never saw that a thread
-// had closed: one character's detention stayed "live" to every sheet that read it. A compacted index is ~8–10k chars.
+// The whole index: cut short, the worker would not see that a thread has closed, and a closed matter would stay
+// "live" to every sheet that reads it. A compacted index is ~8–10k chars.
 export const THREAD_INDEX_PROMPT_CHARS = 12000;
 export function threadIndexForPrompt(index: string): string { return truncate(index, THREAD_INDEX_PROMPT_CHARS); }
 const CANON_CHECK_PER_WANT = 3;
@@ -45,7 +50,7 @@ CANON CHECK. For a character whose current sheet carries wants, concealments or 
 For EACH present character output an object:
 {
   "name": "Sofia",
-  "wants": [ {"id":"w1","text":"get Corin alone before the Council meets","engaged": true, "blocked": false} ],  // near-term desires, max 5. id is stable — reuse it across runs. engaged=true iff THIS window's turns actively advanced or addressed the want. blocked=true iff the want cannot be pursued now because its object is out of the character's reach (the person is away, the thing is gone, the matter is in someone else's hands): it holds its pressure and the character does not act on it until it is reachable again — never invent a way to reach it.
+  "wants": [ {"id":"w1","text":"get Corin alone before the Council meets","engaged": true, "blocked": false} ],  // near-term desires, max 5. id is stable — reuse it across runs. engaged=true iff THIS window's turns actively advanced or addressed the want. blocked=true iff the want cannot be pursued now because its object is out of the character's reach (the person is away, the thing is gone, the matter is in someone else's hands): it holds its pressure and the character does not act on it until it is reachable again — never invent a way to reach it. A want that only the player character (named under <player_character>) can fulfil, because it waits on them to decide, say or do something ("have the player character speak to the steward", "get the player character to agree"), is in their hands: mark it blocked. The character can still bring it up with them in a scene, and it never builds pressure.
   "goals": [ {"id":"g1","text":"reclaim her seat on the Council","status":"active"} ],  // arc-level aims, max 3. status: active|achieved|abandoned|blocked
   "redLines": ["never harm a child"],                 // hard behavioral limits, max 6
   "leverage": ["knows the coroner's gambling debt"],  // holds/resources they have, max 6
@@ -62,7 +67,9 @@ HARD RULES — violating them rejects your output:
 5. CAPS: 5 wants, 3 goals, 6 red lines, 6 leverage, 4 concealments, 6 dispositions. Prefer the sharpest few over a long list. STRING LIMITS (overlong text gets truncated): want/goal text and concealment behavior ≤400 chars; red lines, leverage and concealment secrets ≤300; off-page project ≤600; disposition phrases ≤400. These are terse working notes, not prose.
 6. QUALITATIVE dispositions only — a short phrase with a trend, never a number or score.
 7. Output ONLY JSON: {"characters":[ ... ]}. No prose, no markdown fences. Include ONLY characters you were given; do not invent new ones.
-8. SETTLED PREMISE. A carried want whose canon_check sentences show its object settled — gone, lost, destroyed, answered, delivered, dead, refused and accepted — is ABANDONED: drop it, or re-aim it at what is still genuinely open (a replacement, a grievance voiced once, a different goal). Never carry forward a want to re-ask an answered question or to recover what the record says is gone; the character may still feel the loss, and feelings belong in dispositions, not wants. The same test applies to a carried CONCEALMENT whose secret the record shows disclosed, no longer true, or about people or things that are gone (evacuated, delivered, dead, handed over) — drop it — and to an OFF-PAGE PROJECT whose object is settled — close it or re-aim it at what is still open. A guard for a secret that no longer exists is not a behavior the character has. A carried want that serves a thread the thread index shows RESOLVED or ABANDONED is abandoned too (a suspect's account is not wanted once his case is dismissed).`;
+8. SETTLED PREMISE. A carried want whose canon_check sentences show its object settled — gone, lost, destroyed, answered, delivered, dead, refused and accepted — is ABANDONED: drop it, or re-aim it at what is still genuinely open (a replacement, a grievance voiced once, a different goal). Never carry forward a want to re-ask an answered question or to recover what the record says is gone; the character may still feel the loss, and feelings belong in dispositions, not wants. The same test applies to a carried CONCEALMENT whose secret the record shows disclosed, no longer true, or about people or things that are gone (evacuated, delivered, dead, handed over) — drop it — and to an OFF-PAGE PROJECT whose object is settled — close it or re-aim it at what is still open. A guard for a secret that no longer exists is not a behavior the character has. A carried want that serves a thread the thread index shows RESOLVED or ABANDONED is abandoned too (a suspect's account is not wanted once his case is dismissed). So is a carried want whose demand the player character has already answered, refused or waved off in the turns: drop it, and do not re-aim it at a restatement of the same demand.
+9. OWNER REMOVALS. The campaign's owner deleted the wants listed under <owner_removed_wants>. Never re-create one of them, reworded or re-aimed.
+10. PRIVATE KNOWLEDGE. A sentence or thread index line that carries "(KNOWN ONLY TO <names>)", or a paragraph opened with "**KNOWN ONLY TO <names>:**", is known only to the characters it names. A sheet holds only what its own character knows: never build a want, goal, leverage line, concealment, off-page project or disposition on a fact that character is not named on.`;
 
 interface LlmWant { id: string; text: string; engaged?: boolean; blocked?: boolean }
 export interface LlmCharacter {
@@ -105,17 +112,22 @@ export class DriveUpdateWorker {
 
   /** A present character's own lorebook records (core + satellites, named
    *  "<Name>" or "<Name> — …") plus the campaign's rules entries (owner rulings),
-   *  enabled only — the material the canon check scans for each carried want. */
+   *  enabled only, and only those whose knower list includes the character (or
+   *  that have none): the material the canon check scans for each carried want. */
   private canonRecordsFor(userId: string, campaignId: string, names: string[]): Map<string, Array<{ name: string; content: string }>> {
     const out = new Map<string, Array<{ name: string; content: string }>>();
-    let all: Array<{ name: string; content: string | null; tag: string | null }> = [];
+    let all: Array<{ id: string; name: string; content: string | null; tag: string | null; knownBy: string | null }> = [];
     try { all = this.lorebook.listForCampaign(userId, campaignId, { isEnabled: true, limit: 5000 }); } catch { return out; }
-    const rules = all.filter((e) => e.tag === "rules" && e.content).map((e) => ({ name: e.name, content: e.content ?? "" }));
+    const known = (entry: { id: string; knownBy: string | null }, name: string) => {
+      const list = knownByList(entry.knownBy);
+      return list.length === 0 || knowsEntry(entry.id, list, name);
+    };
     for (const name of names) {
-      const own = all
-        .filter((e) => e.content && isRecordOf(e.name, name))
+      const records = all
+        .filter((e) => e.content && (e.tag === "rules" || isRecordOf(e.name, name)) && known(e, name))
+        .sort((a, b) => Number(a.tag === "rules") - Number(b.tag === "rules"))
         .map((e) => ({ name: e.name, content: e.content ?? "" }));
-      out.set(name, [...own, ...rules]);
+      out.set(name, records);
     }
     return out;
   }
@@ -128,9 +140,10 @@ export class DriveUpdateWorker {
       assertSource();
       const campaign = this.campaigns.findById(run.userId, run.campaignId);
       if (!campaign) { this.runs.markFailed(run.id, startedAt, "campaign not found", null); return; }
-      if (!run.sessionId) { this.runs.markCompleted(run.id, startedAt, "no session — drive update skipped", null); this.runs.updateRun(run.id, { approvedAt: startedAt }); return; }
+      if (!run.sessionId) { completeRun(this.runs, run.id, startedAt, "no session — drive update skipped", null); return; }
 
-      const allMessages = inputs.readSession(run.sessionId).filter(m => m.role !== "cold-start");
+      // The opening scene is read as narration once a player's message follows it, as the other canon writers read it.
+      const allMessages = canonRead(inputs.readSession(run.sessionId)).rows;
       // The engine's turn numbering: the settled read keeps only receipted
       // pairs, so counting it put `sinceTurn`, `lastUpdatedTurn` and the
       // prompt's current_turn behind the turn the agenda and the engine compare
@@ -162,8 +175,7 @@ export class DriveUpdateWorker {
         }
       }
       if (present.size === 0) {
-        this.runs.markCompleted(run.id, new Date().toISOString(), "no present characters in the recent window", JSON.stringify({ updated: 0 }));
-        this.runs.updateRun(run.id, { approvedAt: new Date().toISOString() });
+        completeRun(this.runs, run.id, new Date().toISOString(), "no present characters in the recent window", JSON.stringify({ updated: 0 }));
         return;
       }
 
@@ -180,25 +192,23 @@ export class DriveUpdateWorker {
       }
       const names = resolved.names;
       const existing = new Map(this.drives.findManyByCharacter(run.campaignId, names).map(r => [r.characterName, r]));
-      // Settled-facts input (2026-09-26): the worker used to see only the sheet, the
-      // recent window and the index, so a want whose premise canon had closed long
-      // before the window (a lost bag, gone since Sept 9, asked after for a week)
-      // was carried forward and its pressure climbed until the composer acted on it.
+      // Settled-facts input: with only the sheet, the recent window and the index,
+      // a want whose premise canon closed long before the window would be carried
+      // forward, its pressure climbing until the composer acted on it.
       const canonRecords = this.canonRecordsFor(run.userId, run.campaignId, names);
       const canonBlock = names.map((name) => {
         const sheet = existing.get(name)?.sheet;
         if (!sheet) return null;
         // Wants, concealments and the off-page project all carry forward by
-        // re-emission and all went stale the same way (one NPC's "survivors below
-        // decks" concealment carried four days past their evacuation, 2026-09-26).
+        // re-emission, and all go stale the same way.
         const items = carriedItems(sheet);
         if (items.length === 0) return null;
-        const hits = canonCheckForWants(canonRecords.get(name) ?? [], items);
+        const hits = canonCheckForWants(canonRecords.get(name) ?? [], items, { knower: name });
         if (hits.length === 0) return null;
         return `### ${name}\n${hits.map((h) => h.sentences.map((x) => `${h.id}: ${x}`).join("\n")).join("\n")}`;
       }).filter((x): x is string => Boolean(x)).join("\n\n");
-      // Canon writer: OOC planning text is stripped (see stripOoc.ts).
-      const recent = recentMsgs.map(m => `[${m.role}]: ${truncate(stripOocBlocks(m.content), 1800)}`).join("\n\n");
+      // Canon writer: OOC planning text is stripped (see stripOoc.ts). The calendar the scene headers give comes first.
+      const recent = withSceneCalendar(recentMsgs.map(m => `[${m.role}]: ${truncate(stripOocBlocks(m.content), 1800)}`).join("\n\n"), recentMsgs);
       // The constant index by name, never "the five newest threads
       // rows": the tracker stamps the index and every thread it rewrote with one
       // timestamp, so the old LIMIT 5 slice could miss it on a tie.
@@ -218,7 +228,8 @@ export class DriveUpdateWorker {
       const workerEffort = workerEffortFor(modelId, details.workerEffort);
       const speed = openaiFastModeFor(modelId, details.openaiFastMode);
 
-      const userPrompt = `current_turn=${turnNumber}\n\n<thread_index>\n${threadIndexForPrompt(threadIndex)}\n</thread_index>\n\n<present_characters_current_sheets>\n${currentBlock}\n</present_characters_current_sheets>\n\n${canonBlock ? `<canon_check>\n${truncate(canonBlock, CANON_CHECK_MAX_CHARS)}\n</canon_check>\n\n` : ""}<recent_turns>\n${recent || "(none)"}\n</recent_turns>`;
+      const removedByName = new Map(names.map((name) => [name, ownerRemovedWants(this.drives.history(run.campaignId, name))] as const));
+      const userPrompt = `current_turn=${turnNumber}\n\n${renderPlayerCharacter(playerCharacterKeys)}<thread_index>\n${threadIndexForPrompt(threadIndex)}\n</thread_index>\n\n<present_characters_current_sheets>\n${currentBlock}\n</present_characters_current_sheets>\n\n${renderOwnerRemovedWants(removedByName)}${canonBlock ? `<canon_check>\n${truncate(canonBlock, CANON_CHECK_MAX_CHARS)}\n</canon_check>\n\n` : ""}<recent_turns>\n${recent || "(none)"}\n</recent_turns>`;
 
       let accepted: LlmCharacter[] | null = null;
       let lastError = "";
@@ -232,7 +243,7 @@ export class DriveUpdateWorker {
           temperature: 0, thinkingMode: workerThinkingModeFor(modelId, workerEffort), thinkingBudget: null, effort: workerEffort, cacheTtl: "off", speed,
           requestId: `drive-update-${run.id}-${attempt}`,
           signal: dl,
-        }, { onStart: () => {}, onDelta: (d) => { responseText += d; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { responseText = ""; }, signal), signal);
+        }, { onStart: () => {}, onDelta: (d) => { responseText += d; }, onReset: () => { responseText = ""; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { responseText = ""; }, signal), signal);
 
         const parsed = parseCharacters(responseText, new Set(names));
         const verdict = parsed === null ? { ok: false as const, error: "invalid JSON characters array — re-emit the requested sheets" } : validate(parsed, existing);
@@ -247,13 +258,27 @@ export class DriveUpdateWorker {
           campaignId: run.campaignId, sessionId: run.sessionId,
           message: `drive update validation failed twice (${lastError}) — sheets not updated this run`,
         });
-        this.runs.markCompleted(run.id, new Date().toISOString(), `Drive sheets unchanged (validation failed: ${lastError})`, JSON.stringify({ updated: 0, written: false }));
-        this.runs.updateRun(run.id, { approvedAt: new Date().toISOString() });
+        completeRun(this.runs, run.id, new Date().toISOString(), `Drive sheets unchanged (validation failed: ${lastError})`, JSON.stringify({ updated: 0, written: false }));
         return;
+      }
+
+      const kept = withoutOwnerRemovals(accepted, removedByName, new Map(names.map((name) => [name, existing.get(name)?.sheet] as const)));
+      accepted = kept.chars;
+      if (kept.dropped.length > 0) {
+        recordSystemEvent({
+          userId: run.userId, source: "drive_update", severity: "info",
+          campaignId: run.campaignId, sessionId: run.sessionId,
+          message: `drive update left out ${kept.dropped.length} want${kept.dropped.length > 1 ? "s" : ""} that restated one the owner removed: ${kept.dropped.slice(0, 3).map((d) => `${d.name} "${d.text.slice(0, 80)}"`).join("; ")}`,
+          details: { runId: run.id, dropped: kept.dropped },
+        });
       }
 
       let updated = 0, skippedUserEdit = 0, skippedChanged = 0;
       const staleFound: Array<{ name: string; id: string; text: string; pressure: number; sinceTurn: number | null }> = [];
+      // The run completes inside the sheet transaction: a run canceled (or failed by the stale sweep) while the model
+      // answered writes no sheet, and a worker that dies after the commit leaves a completed run, never one that boot
+      // recovery requeues to apply the same pressure again.
+      const doneAt = new Date().toISOString();
       this.lorebook.transact(() => {
         assertSource();
         for (const c of accepted) {
@@ -277,7 +302,10 @@ export class DriveUpdateWorker {
           });
           updated++;
         }
+        const completed = this.runs.markCompleted(run.id, doneAt, `Drive update: ${updated} sheet(s) updated${skippedUserEdit ? `, ${skippedUserEdit} user-edited skipped` : ""}${skippedChanged ? `, ${skippedChanged} changed-mid-run skipped` : ""}`, JSON.stringify({ updated, skippedUserEdit, skippedChanged, modelId }));
+        if (!completed) throw new DOMException("drive update canceled before its sheets were written", "AbortError");
       });
+      this.runs.updateRun(run.id, { approvedAt: doneAt });
       if (skippedUserEdit > 0 || skippedChanged > 0) {
         recordSystemEvent({
           userId: run.userId, source: "drive_update", severity: "info",
@@ -299,9 +327,6 @@ export class DriveUpdateWorker {
           details: { runId: run.id, stale: staleFound },
         });
       }
-      const doneAt = new Date().toISOString();
-      this.runs.markCompleted(run.id, doneAt, `Drive update: ${updated} sheet(s) updated${skippedUserEdit ? `, ${skippedUserEdit} user-edited skipped` : ""}${skippedChanged ? `, ${skippedChanged} changed-mid-run skipped` : ""}`, JSON.stringify({ updated, skippedUserEdit, skippedChanged, modelId }));
-      this.runs.updateRun(run.id, { approvedAt: doneAt });
     } catch (error) {
       if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
         this.runs.markCanceled(run.id, new Date().toISOString(), "pipeline run canceled", null);
@@ -353,8 +378,8 @@ function sheetToLlm(name: string, s: DriveSheet) {
 }
 
 // Truncate to a driveSheetSchema string cap. Models drift past hard limits no
-// matter what the prompt says ("too_big" Zod rejections killed whole drive runs
-// on 2026-07-06/07); truncating one field beats failing every sheet in the
+// matter what the prompt says, and a "too_big" Zod rejection fails the whole
+// drive run; truncating one field beats failing every sheet in the
 // run. trimEnd keeps the result valid for the schema's .trim().max(N) fields.
 function clamp(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max).trimEnd();
@@ -426,12 +451,43 @@ export function isRecordOf(entryName: string, characterName: string): boolean {
   return characterNameKey(subject) === characterNameKey(characterName);
 }
 
-export function canonSentences(content: string, maxChars = CANON_CHECK_SENTENCE_CHARS): string[] {
-  const cleaned = content.replace(/\*\*/g, "").replace(/^\s*[-•*]\s+/gm, "").replace(/^#+\s*/gm, "").replace(/\s+/g, " ");
-  return cleaned.split(/(?<=[.!?])\s+(?=[A-Z"“(\[])/)
-    .map((x) => x.trim())
-    .filter((x) => x.length >= 25 && x.length <= 900)
-    .map((x) => (x.length > maxChars ? `${x.slice(0, maxChars - 1).trimEnd()}…` : x));
+/** A stored known_by value as a list of names; unreadable or absent is no list. */
+function knownByList(json: string | null): string[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed.filter((n): n is string => typeof n === "string" && n.trim() !== "") : [];
+  } catch {
+    return [];
+  }
+}
+
+const INLINE_KNOWER_MARKER = /\(KNOWN ONLY TO ([^()\n]+)\)/giu;
+
+/**
+ * The sentences of a record for the canon check, paragraph by paragraph. A sentence covered by its paragraph's marker
+ * carries that marker inline, so the model reads every private sentence as private; an inline marker stays where it
+ * is. With `knower`, a sentence whose marker does not name that character is left out.
+ */
+export function canonSentences(content: string, maxChars = CANON_CHECK_SENTENCE_CHARS, knower?: string): string[] {
+  const out: string[] = [];
+  for (const paragraph of paragraphsOf(content)) {
+    const marker = paragraphMarkerOf(paragraph);
+    const body = marker ? paragraph.slice(marker.end) : paragraph;
+    const cleaned = body.replace(/\*\*/g, "").replace(/^\s*[-•*]\s+/gm, "").replace(/(?<=[.!?]["”’]?)\s+[-•]\s+(?=[A-Z"“(\[])/g, " ")
+      .replace(/^#+\s*/gm, "").replace(/\s+/g, " ");
+    for (const piece of sentencesWithKnowers(cleaned, marker?.names ?? null)) {
+      const sentence = piece.text;
+      if (sentence.length < 25 || sentence.length > 900) continue;
+      // Every inline marker of the sentence, in any letter case, must name the character; with none, the covering one.
+      const own = [...sentence.matchAll(INLINE_KNOWER_MARKER)].map((m) => markerNames(m[1]!));
+      const lists = own.length > 0 ? own : piece.names ? [piece.names] : [];
+      if (knower !== undefined && lists.some((names) => names.length > 0 && !knowsEntry("", names, knower))) continue;
+      const marked = own.length === 0 && piece.names && piece.names.length > 0 ? withInlineMarker(sentence, piece.names) : sentence;
+      out.push(marked.length > maxChars ? `${marked.slice(0, maxChars - 1).trimEnd()}…` : marked);
+    }
+  }
+  return out;
 }
 
 export function wantTerms(text: string): string[] {
@@ -465,11 +521,11 @@ export interface CanonCheckHit { id: string; sentences: string[] }
 export function canonCheckForWants(
   records: Array<{ name: string; content: string }>,
   wants: Array<{ id: string; text: string }>,
-  limits: { perWant?: number; sentenceChars?: number } = {},
+  limits: { perWant?: number; sentenceChars?: number; knower?: string } = {},
 ): CanonCheckHit[] {
   const perWant = limits.perWant ?? CANON_CHECK_PER_WANT;
   const sentenceChars = limits.sentenceChars ?? CANON_CHECK_SENTENCE_CHARS;
-  const pool = records.flatMap((r) => canonSentences(r.content, sentenceChars).map((sentence) => ({ record: r.name, sentence, lower: sentence.toLocaleLowerCase() })));
+  const pool = records.flatMap((r) => canonSentences(r.content, sentenceChars, limits.knower).map((sentence) => ({ record: r.name, sentence, lower: sentence.toLocaleLowerCase() })));
   const hits: CanonCheckHit[] = [];
   for (const want of wants) {
     const terms = wantTerms(want.text);
@@ -489,4 +545,106 @@ export function canonCheckForWants(
 /** Wants the composer is told to act on NOW (pressure ≥ STALE_WANT_PRESSURE). */
 export function staleWants(sheet: DriveSheet): Array<{ id: string; text: string; pressure: number; sinceTurn: number | null }> {
   return sheet.wants.filter((w) => !w.blocked && w.pressure >= STALE_WANT_PRESSURE).map((w) => ({ id: w.id, text: w.text, pressure: w.pressure, sinceTurn: w.sinceTurn ?? null }));
+}
+
+// ── Owner removals stay removed ────────────────────────────────────────────────
+// A want the owner deletes in the drives editor (or through any other write that records a "user" history row)
+// used to come back: the worker re-derives every sheet from the last 14 turns, and the
+// scene that produced the want is usually still in that window. The removals are shown to the model, and a new
+// want that restates one is dropped here whatever the model does.
+export const OWNER_REMOVED_WANTS_PER_CHARACTER = 6;
+
+function wantsInSheetJson(json: string): Array<{ id: string; text: string }> {
+  try {
+    let parsed: unknown = JSON.parse(json);
+    // Older writers stored the sheet JSON as a JSON string.
+    if (typeof parsed === "string") parsed = JSON.parse(parsed);
+    const wants = parsed && typeof parsed === "object" ? (parsed as { wants?: unknown }).wants : null;
+    if (!Array.isArray(wants)) return [];
+    return wants.flatMap((w) => {
+      const id = w && typeof w === "object" ? (w as { id?: unknown }).id : null;
+      const text = w && typeof w === "object" ? (w as { text?: unknown }).text : null;
+      return typeof id === "string" && typeof text === "string" && text.trim() ? [{ id, text: text.trim() }] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** The wants the owner removed by hand, newest first: a want present before a "user" edit and absent after it. */
+export function ownerRemovedWants(
+  history: ReadonlyArray<{ source: string; beforeJson: string; afterJson: string; createdAt: string }>,
+  limit = OWNER_REMOVED_WANTS_PER_CHARACTER,
+): Array<{ id: string; text: string; removedAt: string }> {
+  const out: Array<{ id: string; text: string; removedAt: string }> = [];
+  const seen = new Set<string>();
+  const newestFirst = [...history].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+  for (const row of newestFirst) {
+    if (row.source !== "user") continue;
+    const kept = new Set(wantsInSheetJson(row.afterJson).map((w) => w.id));
+    for (const w of wantsInSheetJson(row.beforeJson)) {
+      const key = w.text.toLocaleLowerCase();
+      if (kept.has(w.id) || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id: w.id, text: w.text, removedAt: row.createdAt });
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+/** A want's own words, without the "(advanced offscreen …)" / "(done offscreen …)" stamp the world tick appends:
+ *  the stamp's day and time words are shared by every stamped want and say nothing about what is wanted. */
+function withoutOffscreenStamp(text: string): string {
+  return text.replace(/\s*\((?:done|advanced) offscreen\b[\s\S]*$/i, "");
+}
+
+/** A new want restates a removed one when they share four or more distinctive terms and those cover at least
+ *  40% of the shorter of the two term sets (names count, so the people a want is about weigh heavily). */
+export function restatesRemovedWant(text: string, removed: string): boolean {
+  const a = new Set(wantTerms(withoutOffscreenStamp(text)));
+  const b = new Set(wantTerms(withoutOffscreenStamp(removed)));
+  if (a.size === 0 || b.size === 0) return false;
+  let shared = 0;
+  for (const t of a) if (b.has(t)) shared++;
+  return shared >= 4 && shared / Math.min(a.size, b.size) >= 0.4;
+}
+
+/** Drops each want the prior sheet did not carry that restates an owner-removed want. Carried wants stay: a
+ *  want on the current sheet survived the owner's last edit. */
+export function withoutOwnerRemovals(
+  chars: LlmCharacter[],
+  removedByName: ReadonlyMap<string, ReadonlyArray<{ text: string }>>,
+  priorByName: ReadonlyMap<string, DriveSheet | undefined>,
+): { chars: LlmCharacter[]; dropped: Array<{ name: string; text: string; removed: string }> } {
+  const dropped: Array<{ name: string; text: string; removed: string }> = [];
+  const out = chars.map((c) => {
+    const removed = removedByName.get(c.name) ?? [];
+    if (removed.length === 0) return c;
+    const carried = new Set((priorByName.get(c.name)?.wants ?? []).map((w) => w.id));
+    const wants = c.wants.filter((w) => {
+      if (carried.has(w.id)) return true;
+      const hit = removed.find((r) => restatesRemovedWant(w.text, r.text));
+      if (!hit) return true;
+      dropped.push({ name: c.name, text: w.text, removed: hit.text });
+      return false;
+    });
+    return wants.length === c.wants.length ? c : { ...c, wants };
+  });
+  return { chars: out, dropped };
+}
+
+/** The prompt block listing each present character's owner-removed wants, or "" when there are none. */
+export function renderOwnerRemovedWants(removedByName: ReadonlyMap<string, ReadonlyArray<{ text: string }>>): string {
+  const blocks = [...removedByName.entries()]
+    .filter(([, removed]) => removed.length > 0)
+    .map(([name, removed]) => `### ${name}\n${removed.map((r) => `- ${r.text}`).join("\n")}`);
+  return blocks.length > 0 ? `<owner_removed_wants>\n${blocks.join("\n\n")}\n</owner_removed_wants>\n\n` : "";
+}
+
+/** The player character as the prompt names them: the first configured name, then any aliases. */
+export function renderPlayerCharacter(playerCharacterKeys: readonly string[]): string {
+  const names = [...new Set(playerCharacterKeys.map((k) => k.trim()).filter(Boolean))];
+  if (names.length === 0) return "<player_character>(not configured for this session)</player_character>\n\n";
+  return `<player_character>${names[0]}${names.length > 1 ? ` (also called ${names.slice(1).join(", ")})` : ""}</player_character>\n\n`;
 }

@@ -1,5 +1,5 @@
 import type { ContextAdminOnlyDial, CurrentUser, WorkspaceSearchResponse, WorkspaceStateResponse } from "@tracyhill-rp/contracts";
-import { CONTEXT_ADMIN_ONLY_DIALS, CONTEXT_MODEL_ID_DIALS, CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS } from "@tracyhill-rp/contracts";
+import { capModelWindowDials, CONTEXT_ADMIN_ONLY_DIALS, messageRoleSchema, CONTEXT_MODEL_ID_DIALS, CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS, modelTurnBudget, WIZARD_DEFAULT_EFFORT } from "@tracyhill-rp/contracts";
 import type {
   CreateFolderRequest,
   SessionCacheTtl,
@@ -10,7 +10,7 @@ import type {
   UpdateSessionRequest,
   UpdateWorkspacePreferencesRequest,
 } from "@tracyhill-rp/contracts";
-import { DEFAULT_EMBEDDING_MODEL, getDefaultChatModelId } from "@tracyhill-rp/model-catalog";
+import { DEFAULT_EMBEDDING_MODEL, getChatModel, getDefaultChatModelId } from "@tracyhill-rp/model-catalog";
 import { createLogger } from "@tracyhill-rp/logging";
 
 import { MessageRepository } from "../chat/messageRepository";
@@ -20,8 +20,6 @@ import { createId } from "../../lib/ids";
 import { HttpError } from "../../lib/httpError";
 import { sliceUnits, tailUnits } from "../../lib/textUnits";
 import { CampaignRepository } from "../campaigns/campaignRepository";
-import { GeneratedImageRepository } from "../images/generatedImageRepository";
-import { ImageStore } from "../images/imageStore";
 import { UserRepository } from "../users/userRepository";
 import { WIZARD_SESSION_NAME, WIZARD_SESSION_OPENING_ASSISTANT, WIZARD_SESSION_OPENING_USER } from "../wizard/wizardSession";
 import { CustomEndpointRepository } from "../providerKeys/customEndpointRepository";
@@ -43,6 +41,8 @@ const MAX_FOLDER_DEPTH = 4;
 const SEARCH_RESULT_LIMIT = 25;
 const SEARCH_FTS_CANDIDATE_LIMIT = 200;
 const workspaceLogger = createLogger("workspace-service");
+// A campaign has one session: creating, linking or restoring a second live one is refused with this.
+const CAMPAIGN_HAS_SESSION = "This campaign already has its session.";
 
 // How the Engine dialog names the admin-only dials, for the 403 message.
 const ADMIN_ONLY_DIAL_LABELS: Record<ContextAdminOnlyDial, string> = {
@@ -99,21 +99,19 @@ export class WorkspaceService {
     private readonly messages: MessageRepository,
     private readonly attachments: MessageAttachmentRepository,
     private readonly pending: PendingAssistantMessageRepository,
-    private readonly generatedImages: GeneratedImageRepository,
-    private readonly imageStore: ImageStore,
     private readonly customEndpoints: CustomEndpointRepository,
     private readonly embeddingService?: EmbeddingService | null,
     private readonly lorebook?: LorebookRepository | null,
-    // The server-wide starting values for a session that inherits no campaign settings (Admin: Server settings →
-    // New sessions). Absent in unit tests: nothing is written and the built-in defaults apply.
+    // The server-wide starting values for a new session (Admin: Server settings → New sessions). Absent in unit tests:
+    // nothing is written and the built-in defaults apply.
     private readonly newSessionOverrides: () => Record<string, unknown> = () => ({}),
-    // The models a session that inherits nothing starts with for this account (defaultModels.ts). Absent in unit tests:
-    // the shipped defaults.
+    // The models a new session starts with for this account (defaultModels.ts). Absent in unit tests: the shipped
+    // defaults.
     private readonly startingModels: StartingModels | null = null,
   ) {}
 
-  /** The overrides a session that inherits nothing starts with (the server's values and the account's starting models),
-   *  or null when there are none. */
+  /** The overrides a new session starts with (the server's values and the account's starting models), or null when
+   *  there are none. */
   private startingOverridesJson(models?: Record<string, string>): string | null {
     const overrides = { ...this.newSessionOverrides(), ...(models ?? {}) };
     return Object.keys(overrides).length ? JSON.stringify(overrides) : null;
@@ -219,27 +217,17 @@ export class WorkspaceService {
     const sessionType = input.sessionType ?? "standard";
     if (sessionType === "wizard" && this.sessions.findActiveWizardForUser(user.id)) throw new HttpError(409, "an active wizard session already exists");
     if (sessionType !== "wizard" && input.folderId) this.requireFolder(user.id, input.folderId);
-    if (sessionType !== "wizard" && input.campaignId) this.requireCampaign(user.id, input.campaignId);
-    // A session created INTO a campaign inherits that campaign's newest live
-    // session's dials exactly like the from-campaign route — it used to land on
-    // bridge defaults (retrieval 16k, dramatist off…) while "Start new session"
-    // cloned the tuned set. Linking an EXISTING session via PATCH
-    // deliberately does not clone (it would silently change a
-    // running session's model params).
     const campaignId = sessionType === "wizard" ? null : input.campaignId ?? null;
-    const inherited = campaignId ? this.newestLiveCampaignSession(user.id, campaignId) : null;
-    // A session with nothing to inherit starts on Claude Opus 4.6 when this account can use it, otherwise on a model it
-    // can use, and its background dials follow the same rule (defaultModels.ts).
-    const starting = !inherited && this.startingModels ? this.startingModels(user.id, input.modelId) : null;
-    const modelId = input.modelId
-      ? this.requireModel(user.id, input.modelId)
-      : inherited
-        ? this.requireInheritedModel(user.id, inherited)
-        : this.requireModel(user.id, starting?.modelId);
+    // A session created into a campaign is the campaign's session: it takes the campaign's name, whatever the request named it.
+    const campaign = campaignId ? this.requireCampaign(user.id, campaignId) : null;
+    if (campaignId) this.refuseSecondCampaignSession(user.id, campaignId);
+    // A new session starts on Claude Opus 4.6 when this account can use it, otherwise on a model it can use, and its
+    // background dials follow the same rule (defaultModels.ts).
+    // The campaign wizard's session starts on Claude Opus 5.5 when the account can reach it, at the wizard's effort.
+    const starting = this.startingModels ? this.startingModels(user.id, input.modelId, sessionType === "wizard" ? "wizard" : undefined) : null;
+    const modelId = this.requireModel(user.id, input.modelId || starting?.modelId);
     const defaults = getSessionRuntimeDefaults(this.customEndpoints, user.id, modelId);
-    // Runtime dials carry over only when the model does too — a caller that
-    // picked its own model gets that model's defaults, not another model's dials.
-    const cloneDials = inherited && inherited.modelId === modelId ? inherited : null;
+    const effort = sessionType === "wizard" && getChatModel(modelId)?.effortOptions?.includes(WIZARD_DEFAULT_EFFORT) ? WIZARD_DEFAULT_EFFORT : defaults.effort;
     const sessionId = createId();
     const openingMessages = sessionType === "wizard"
       ? [
@@ -253,14 +241,14 @@ export class WorkspaceService {
       sessionType,
       campaignId,
       folderId: sessionType === "wizard" ? null : input.folderId ?? null,
-      name: input.name?.trim() || (sessionType === "wizard" ? WIZARD_SESSION_NAME : "New Session"),
+      name: campaign?.name ?? (input.name?.trim() || (sessionType === "wizard" ? WIZARD_SESSION_NAME : "New Session")),
       modelId,
-      temperature: cloneDials ? cloneDials.temperature : defaults.temperature,
-      thinkingMode: cloneDials ? cloneDials.thinkingMode : defaults.thinkingMode,
-      thinkingBudget: cloneDials ? cloneDials.thinkingBudget : defaults.thinkingBudget,
-      effort: cloneDials ? cloneDials.effort : defaults.effort,
-      cacheTtl: cloneDials ? cloneDials.cacheTtl : defaults.cacheTtl,
-      contextOverridesJson: inherited ? inherited.contextOverridesJson : this.startingOverridesJson(starting?.overrides),
+      temperature: defaults.temperature,
+      thinkingMode: defaults.thinkingMode,
+      thinkingBudget: defaults.thinkingBudget,
+      effort,
+      cacheTtl: defaults.cacheTtl,
+      contextOverridesJson: this.startingOverridesJson(starting?.overrides),
       autoScroll: 0,
       messageCount: openingMessages.length,
       createdAt: now,
@@ -285,68 +273,63 @@ export class WorkspaceService {
     return this.getState(user.id);
   }
 
-  startSessionFromCampaign(userId: string, campaignId: string) {
+  /**
+   * Start Session. A campaign has one session: when it has a live one, that session is made the active session and
+   * nothing is created (`created: false`). A campaign with no live session gets one, named after the campaign, in no
+   * folder, on the account's starting models (defaultModels.ts): Claude Opus 4.6 and the schema's Claude dials when the
+   * account can use them, otherwise models it can use.
+   */
+  startSessionFromCampaign(userId: string, campaignId: string): { created: boolean; state: WorkspaceStateResponse } {
     const user = this.requireCurrentUser(userId);
     const campaign = this.requireCampaign(user.id, campaignId);
     const now = new Date().toISOString();
-    // Inheritance: a new session in an existing campaign clones the most-recent
-    // session's runtime + ALL Engine-panel dials (context_overrides) so behavior
-    // carries forward. There is no campaign-level model dial anymore. A brand-new
-    // campaign (no prior session) starts on the account's starting models
-    // (defaultModels.ts): Claude Opus 4.6 and the schema's Claude dials when the
-    // account can use them, otherwise models it can use.
-    // LIVE sessions only: soft-delete stamps updatedAt, so a session
-    // just sent to the recycle bin used to be the "newest" — cloning the dials
-    // the user had discarded and numbering the Part past what the sidebar shows.
-    const priorSessions = this.sessions.listForCampaign(user.id, campaignId);
-    const lastSession = priorSessions[0] ?? null;
-    const starting = !lastSession && this.startingModels ? this.startingModels(user.id) : null;
-    const modelId = lastSession ? this.requireInheritedModel(user.id, lastSession) : this.requireModel(user.id, starting?.modelId ?? getDefaultChatModelId());
+    this.preferences.ensureForUser(user.id, now);
+    const existing = this.newestLiveCampaignSession(user.id, campaignId);
+    if (existing) {
+      this.preferences.updateForUser(user.id, { activeSessionId: existing.id, updatedAt: now });
+      return { created: false, state: this.getState(user.id) };
+    }
+    const starting = this.startingModels ? this.startingModels(user.id) : null;
+    const modelId = this.requireModel(user.id, starting?.modelId ?? getDefaultChatModelId());
     const defaults = getSessionRuntimeDefaults(this.customEndpoints, user.id, modelId);
     const sessionId = createId();
-    const partNumber = priorSessions.length + 1;
-    const folderId = campaign.folderId && this.folders.findById(user.id, campaign.folderId) ? campaign.folderId : null;
     this.sessions.createSession({
       id: sessionId,
       userId: user.id,
       sessionType: "standard",
       campaignId,
-      folderId,
-      name: `${campaign.name} Part ${partNumber}`,
+      folderId: null,
+      name: campaign.name,
       modelId,
-      temperature: lastSession ? lastSession.temperature : defaults.temperature,
-      thinkingMode: lastSession ? lastSession.thinkingMode : defaults.thinkingMode,
-      thinkingBudget: lastSession ? lastSession.thinkingBudget : defaults.thinkingBudget,
-      effort: lastSession ? lastSession.effort : defaults.effort,
-      cacheTtl: lastSession ? lastSession.cacheTtl : defaults.cacheTtl,
-      contextOverridesJson: lastSession ? lastSession.contextOverridesJson : this.startingOverridesJson(starting?.overrides),
+      temperature: defaults.temperature,
+      thinkingMode: defaults.thinkingMode,
+      thinkingBudget: defaults.thinkingBudget,
+      effort: defaults.effort,
+      cacheTtl: defaults.cacheTtl,
+      contextOverridesJson: this.startingOverridesJson(starting?.overrides),
       autoScroll: 0,
       messageCount: 0,
       createdAt: now,
       updatedAt: now,
       lastMessageAt: null,
     });
-    this.preferences.ensureForUser(user.id, now);
     this.preferences.updateForUser(user.id, { activeSessionId: sessionId, updatedAt: now });
-    return this.getState(user.id);
+    return { created: true, state: this.getState(user.id) };
   }
 
   /**
    * The adversarial-world dials (CONTEXT_ADMIN_ONLY_DIALS) are ADMIN-ONLY,
-   * enforced here at the write chokepoint. The design always said "the owner alone
-   * controls how gritty", and a server may have child accounts with their own
+   * enforced here at the write chokepoint. Only an administrator decides how
+   * gritty a session is: a server may have child accounts with their own
    * campaigns, so a non-admin setting `depictionTier: 3` on its own session is a
    * real exposure.
    *
-   * The gate used to drop every such field
-   * silently and answer 200, so a non-admin's change snapped back with no reason
-   * given (the "never silently override a user-facing setting" rule). Now, for a
-   * non-admin, a field whose value equals the session's effective value is
-   * dropped as before (a client that sends the whole settings snapshot keeps
+   * For a non-admin, a field whose value equals the session's effective value is
+   * dropped (a client that sends the whole settings snapshot keeps
    * saving the other dials), and a CHANGED value refuses the request with 403
-   * naming the dials, before anything in it is written. The web renders these
-   * rows read-only for non-admins; Android 1.1.7 strips them from a non-admin's
-   * save, so neither client normally reaches the 403.
+   * naming the dials, before anything in it is written: a change dropped
+   * silently would snap back with no reason given. The web renders these
+   * rows read-only for non-admins, so it does not normally reach the 403.
    */
   private gateAdversarialDials(
     overrides: Record<string, unknown>,
@@ -373,12 +356,25 @@ export class WorkspaceService {
     const session = this.sessions.findActiveById(user.id, sessionId);
     if (!session) throw new HttpError(404, "session not found");
     if (typeof input.folderId === "string") this.requireFolder(user.id, input.folderId);
-    if (typeof input.campaignId === "string") this.requireCampaign(user.id, input.campaignId);
+    const requestedCampaign = typeof input.campaignId === "string" ? this.requireCampaign(user.id, input.campaignId) : null;
+    const nextCampaignId = Object.prototype.hasOwnProperty.call(input, "campaignId") ? input.campaignId ?? null : session.campaignId;
+    // A session linked to a campaign by this request becomes the campaign's session.
+    const linkedCampaign = requestedCampaign && requestedCampaign.id !== session.campaignId ? requestedCampaign : null;
+    if (linkedCampaign) this.refuseSecondCampaignSession(user.id, linkedCampaign.id);
+    // One name, and the campaign's name wins: a session linked to a campaign takes the campaign's name (a name sent with
+    // the link is not used), and renaming the campaign's session renames the campaign. While an older campaign still
+    // holds several live sessions, its newest one is the campaign's session.
+    const requestedName = input.name ? input.name.trim() : null;
+    const nextName = linkedCampaign ? linkedCampaign.name : requestedName;
+    const renamedCampaignId = !linkedCampaign && requestedName !== null && requestedName !== session.name && nextCampaignId !== null
+      && this.newestLiveCampaignSession(user.id, nextCampaignId)?.id === session.id
+      ? nextCampaignId
+      : null;
     const modelId = Object.prototype.hasOwnProperty.call(input, "modelId") ? this.requireModel(user.id, input.modelId) : null;
     const nextModelId = modelId ?? session.modelId;
     // Runtime defaults apply only on an actual model SWITCH. A PATCH carrying the
-    // current modelId (Android's picker re-sends it) is a no-op for the dials —
-    // it used to reset thinking/effort/cacheTtl to the catalog defaults, a
+    // current modelId (a client's picker may re-send it) is a no-op for the dials:
+    // resetting thinking/effort/cacheTtl to the catalog defaults there would be a
     // silent dial reset.
     const switched = modelId !== null && modelId !== session.modelId;
     const runtimeDefaults = getSessionRuntimeDefaults(this.customEndpoints, user.id, nextModelId);
@@ -387,32 +383,48 @@ export class WorkspaceService {
       : switched
         ? runtimeDefaults.cacheTtl
         : session.cacheTtl as SessionCacheTtl);
-    // Gate BEFORE any write: a refused admin-only change (403) saves nothing.
-    const contextOverrides = Object.prototype.hasOwnProperty.call(input, "contextOverrides") && input.contextOverrides
-      ? this.gateAdversarialDials(input.contextOverrides, user, session.contextOverridesJson)
+    // Gate BEFORE any write: a refused admin-only change (403) saves nothing. The dials that bound a turn are saved at
+    // most at what the session's model (after this change) takes in a turn, as the Engine dialog holds them; a value
+    // saved under a larger model stays until it is changed, and the composer uses the model's limit meanwhile. A window
+    // dial sent as null arrives as undefined and clears the saved value; the retrieval budget, which the engine does
+    // not bound by the model, is kept at the model's limit instead when its default is more than the model takes.
+    const turnBudget = Object.prototype.hasOwnProperty.call(input, "contextOverrides") && input.contextOverrides
+      ? modelTurnBudget(resolveChatModelConfig(this.customEndpoints, user.id, nextModelId))
       : null;
-    this.sessions.updateSession(user.id, sessionId, {
-      updatedAt: new Date().toISOString(),
-      ...(input.name ? { name: input.name.trim() } : {}),
-      ...(Object.prototype.hasOwnProperty.call(input, "folderId") ? { folderId: input.folderId ?? null } : {}),
-      ...(Object.prototype.hasOwnProperty.call(input, "campaignId") ? { campaignId: input.campaignId ?? null } : {}),
-      ...(switched ? { modelId } : {}),
-      temperature: typeof input.temperature === "number" ? input.temperature : session.temperature,
-      thinkingMode: switched ? (input.thinkingMode ?? runtimeDefaults.thinkingMode) : (Object.prototype.hasOwnProperty.call(input, "thinkingMode") ? input.thinkingMode ?? session.thinkingMode : session.thinkingMode),
-      thinkingBudget: switched
-        ? (Object.prototype.hasOwnProperty.call(input, "thinkingBudget") ? input.thinkingBudget : runtimeDefaults.thinkingBudget)
-        : (Object.prototype.hasOwnProperty.call(input, "thinkingBudget") ? input.thinkingBudget : session.thinkingBudget),
-      effort: switched
-        ? (Object.prototype.hasOwnProperty.call(input, "effort") ? input.effort : runtimeDefaults.effort)
-        : (Object.prototype.hasOwnProperty.call(input, "effort") ? input.effort : session.effort),
-      cacheTtl: nextCacheTtl,
-      ...(typeof input.autoScroll === "boolean" ? { autoScroll: input.autoScroll ? 1 : 0 } : {}),
-      ...(contextOverrides
-        ? { contextOverridesJson: JSON.stringify({
-            ...safeParseJson(session.contextOverridesJson, {}),
-            ...contextOverrides,
-          }) }
-        : {}),
+    const contextOverrides = Object.prototype.hasOwnProperty.call(input, "contextOverrides") && input.contextOverrides
+      ? capModelWindowDials(this.gateAdversarialDials(input.contextOverrides, user, session.contextOverridesJson), turnBudget)
+      : null;
+    if (contextOverrides && Object.prototype.hasOwnProperty.call(contextOverrides, "retrievalBudgetTokens")
+      && contextOverrides.retrievalBudgetTokens === undefined
+      && turnBudget != null && turnBudget < CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.retrievalBudgetTokens) {
+      contextOverrides.retrievalBudgetTokens = turnBudget;
+    }
+    const updatedAt = new Date().toISOString();
+    this.campaigns.transact(() => {
+      this.sessions.updateSession(user.id, sessionId, {
+        updatedAt,
+        ...(nextName !== null ? { name: nextName } : {}),
+        ...(Object.prototype.hasOwnProperty.call(input, "folderId") ? { folderId: input.folderId ?? null } : {}),
+        ...(Object.prototype.hasOwnProperty.call(input, "campaignId") ? { campaignId: input.campaignId ?? null } : {}),
+        ...(switched ? { modelId } : {}),
+        temperature: typeof input.temperature === "number" ? input.temperature : session.temperature,
+        thinkingMode: switched ? (input.thinkingMode ?? runtimeDefaults.thinkingMode) : (Object.prototype.hasOwnProperty.call(input, "thinkingMode") ? input.thinkingMode ?? session.thinkingMode : session.thinkingMode),
+        thinkingBudget: switched
+          ? (Object.prototype.hasOwnProperty.call(input, "thinkingBudget") ? input.thinkingBudget : runtimeDefaults.thinkingBudget)
+          : (Object.prototype.hasOwnProperty.call(input, "thinkingBudget") ? input.thinkingBudget : session.thinkingBudget),
+        effort: switched
+          ? (Object.prototype.hasOwnProperty.call(input, "effort") ? input.effort : runtimeDefaults.effort)
+          : (Object.prototype.hasOwnProperty.call(input, "effort") ? input.effort : session.effort),
+        cacheTtl: nextCacheTtl,
+        ...(typeof input.autoScroll === "boolean" ? { autoScroll: input.autoScroll ? 1 : 0 } : {}),
+        ...(contextOverrides
+          ? { contextOverridesJson: JSON.stringify({
+              ...safeParseJson(session.contextOverridesJson, {}),
+              ...contextOverrides,
+            }) }
+          : {}),
+      });
+      if (renamedCampaignId !== null && nextName !== null) this.campaigns.updateCampaign(user.id, renamedCampaignId, { name: nextName, updatedAt });
     });
     // Embedding model is a per-session dial. When it CHANGES, re-embed the WHOLE
     // campaign (incl. cold/disabled entries) under the new model so semantic
@@ -422,8 +434,8 @@ export class WorkspaceService {
     // "Changes" is judged against the EFFECTIVE previous model (an unset dial
     // already retrieves under DEFAULT_EMBEDDING_MODEL), and the re-embed is
     // staleOnly — entries already indexed under the target model from identical
-    // content are skipped. Persisting the default for the first time used to
-    // fire a full paid re-embed of an 800-entry lorebook.
+    // content are skipped, so persisting the default for the first time does
+    // not fire a full paid re-embed.
     const newEmbedModel = input.contextOverrides?.embeddingModel;
     const prevEmbedModel = safeParseJson<{ embeddingModel?: string }>(session.contextOverridesJson, {}).embeddingModel ?? DEFAULT_EMBEDDING_MODEL;
     if (newEmbedModel && newEmbedModel !== prevEmbedModel && this.embeddingService && this.lorebook && session.campaignId) {
@@ -477,8 +489,15 @@ export class WorkspaceService {
     const session = this.sessions.findById(user.id, sessionId);
     if (!session) throw new HttpError(404, "session not found");
     if (!session.deletedAt) return this.getState(user.id);
+    if (session.campaignId) this.refuseSecondCampaignSession(user.id, session.campaignId);
+    // A restored campaign session is the campaign's session again: it takes the campaign's current name, which may have
+    // changed while it was in the bin.
+    const campaign = session.campaignId ? this.campaigns.findById(user.id, session.campaignId) : null;
     const now = new Date().toISOString();
-    this.sessions.restoreSession(user.id, sessionId, now);
+    this.campaigns.transact(() => {
+      this.sessions.restoreSession(user.id, sessionId, now);
+      if (campaign && campaign.name !== session.name) this.sessions.updateSession(user.id, sessionId, { name: campaign.name, updatedAt: now });
+    });
     return this.getState(user.id);
   }
 
@@ -533,13 +552,14 @@ export class WorkspaceService {
     const messageResults = this.messages.searchFts(user.id, query, SEARCH_FTS_CANDIDATE_LIMIT)
       .map((message) => {
         const session = sessionMap.get(message.sessionId);
-        if (!session) return null;
+        const role = messageRoleSchema.safeParse(message.role);
+        if (!session || !role.success) return null;
         return {
           type: "message" as const,
           sessionId: session.id,
           sessionName: session.name,
           messageId: message.id,
-          role: message.role as "user" | "assistant",
+          role: role.data,
           excerpt: this.buildSearchExcerpt(message.content, query),
           updatedAt: message.updatedAt,
         };
@@ -617,11 +637,15 @@ export class WorkspaceService {
     return height(folderId);
   }
 
-  /** The campaign's most recently touched LIVE session — the dial-inheritance
-   *  source for a new session in that campaign (from-campaign and create-with-
-   *  campaign share it). Recycle-bin sessions never qualify. */
+  /** The campaign's session: its live session, or the most recently touched one while an older campaign still holds
+   *  several. Recycle-bin sessions never qualify. */
   private newestLiveCampaignSession(userId: string, campaignId: string) {
     return this.sessions.listForCampaign(userId, campaignId)[0] ?? null;
+  }
+
+  /** A campaign has one session: a second live one is refused (409) rather than created, linked or restored. */
+  private refuseSecondCampaignSession(userId: string, campaignId: string) {
+    if (this.newestLiveCampaignSession(userId, campaignId)) throw new HttpError(409, CAMPAIGN_HAS_SESSION);
   }
 
   private requireCampaign(userId: string, campaignId: string) {
@@ -640,17 +664,6 @@ export class WorkspaceService {
     const resolved = modelId?.trim() || getDefaultChatModelId();
     if (!resolveChatModelConfig(this.customEndpoints, userId, resolved)) throw new HttpError(400, "unsupported model");
     return resolved;
-  }
-
-  /** The model a new campaign session INHERITS from the newest live session.
-   *  When it no longer resolves (a custom endpoint removed in the provider-keys
-   *  dialog, a catalog id retired without a remap) the campaign used to have
-   *  no way to start a session — a bare "unsupported model" that named neither
-   *  the session nor the model. The 400 now names both and the cure;
-   *  no silent fallback to another model (house rule). */
-  private requireInheritedModel(userId: string, source: { name: string; modelId: string }) {
-    if (resolveChatModelConfig(this.customEndpoints, userId, source.modelId)) return source.modelId;
-    throw new HttpError(400, `The newest session in this campaign ("${source.name}") uses the model "${source.modelId}", which is no longer available (a removed custom endpoint or a retired model). Open that session and switch its model, or start the new session with an explicit model.`);
   }
 
   private buildSearchExcerpt(content: string, query: string) {
@@ -690,10 +703,6 @@ export class WorkspaceService {
   }
 
   private destroySessionArtifacts(userId: string, sessionId: string) {
-    for (const image of this.generatedImages.listForSession(userId, sessionId)) {
-      this.imageStore.delete(image.id, image.mimeType);
-    }
-    this.generatedImages.deleteForSession(userId, sessionId);
     this.attachments.deleteForSession(userId, sessionId);
     this.pending.deleteForSession(userId, sessionId);
     this.messages.deleteForSession(userId, sessionId);
@@ -801,10 +810,9 @@ function getSessionRuntimeDefaults(endpoints: CustomEndpointRepository, userId: 
     };
   }
   // Xiaomi MiMo thinking is a simple on/off toggle (Off ↔ On in the composer).
-  // Verified against the live API (2026-06-12): thinking-on works across full
-  // multi-turn conversations with no special handling. Default ON since
-  // 2026-07-12 (the max-reasoning defaults sweep; was OFF for latency/cost)
-  // — users flip it Off per-session from the composer when they want speed.
+  // Thinking-on works across full multi-turn conversations with no special
+  // handling. Default ON, as every model starts at its deepest reasoning;
+  // users flip it Off per-session from the composer when they want speed.
   if (model?.provider === "xiaomi") {
     return {
       temperature: 1,
@@ -814,8 +822,8 @@ function getSessionRuntimeDefaults(endpoints: CustomEndpointRepository, userId: 
       cacheTtl: "off" as const,
     };
   }
-  // Moonshot Kimi: K2.x thinking is a z.ai-style on/off toggle (default ON —
-  // the max-reasoning defaults rule, and the server default anyway); K3 is
+  // Moonshot Kimi: K2.x thinking is a z.ai-style on/off toggle (default ON,
+  // which is the server's default too); K3 is
   // thinkingAlwaysOn + a reasoning_effort ladder, so it lands on the catalog
   // defaultEffort ("max") instead of the K2.x effort:null. Temperature 1 is
   // legal on both (K3 fixes it there; the dial is hidden for K3 via
@@ -830,7 +838,7 @@ function getSessionRuntimeDefaults(endpoints: CustomEndpointRepository, userId: 
     };
   }
   // GMICloud (Xiaomi MiMo, Western-hosted) — same on/off thinking toggle as the
-  // Xiaomi-direct provider; default ON (the max-reasoning defaults rule).
+  // Xiaomi-direct provider; default ON.
   if (model?.provider === "gmicloud") {
     return {
       temperature: 1,

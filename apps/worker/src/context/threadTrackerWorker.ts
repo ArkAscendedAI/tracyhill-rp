@@ -28,9 +28,14 @@ import { resolveWorkerModel } from "./workerModel";
 import { canonSourceVersion } from "./canonSourceVersion";
 import { workerTurnNumber } from "./turnOrdinal";
 import { completeRun } from "./runCompletion";
-import { latestCoverageMarker, planPasses, readCoverageMarker, selectSpan, type PassCaps } from "./transcriptSpan";
+import { canonRead, firstCoverageFromOpening, latestCoverageMarker, planPasses, readCoverageMarker, selectSpan, type PassCaps } from "./transcriptSpan";
+import { SCENE_TIME_RULE, sceneLine, sceneTimeOf, withSceneCalendar } from "./sceneCalendar";
 import { createId } from "../../../api/src/lib/ids";
 import { estimateTokens } from "../../../api/src/domain/context/lorebookTokenEstimator";
+import { canonicalKnowerNames, knowerNameKey } from "../../../api/src/domain/context/knowers";
+import { knowerListText, paragraphMarkerOf, sentencesOf } from "../../../api/src/domain/context/knowerMarkers";
+import { normalizeKnownBy } from "../../../api/src/domain/context/lorebookKnownBy";
+import { parseRoster } from "./rollingDiffWorker";
 
 // The Thread Index is a single CONSTANT lorebook entry — always in context. It carries
 // one descriptive line per active thread (no detail). preventRecursion stops its content
@@ -55,9 +60,20 @@ const GRACE_RESOLVED = 10;
 export const TRACKER_PASS_CAPS: PassCaps = { maxMessages: 48, maxChars: 80_000 };
 const TRACKER_FALLBACK_WINDOW = 12;
 
-/** A transcript message as the tracker renders it (OOC stripped, never cut). */
-export function renderTrackerMessage(m: { role: string; content: string }): string {
-  return `[${m.role}]: ${stripOocBlocks(m.content)}`;
+/** A transcript message as the tracker renders it (OOC stripped, never cut): a reply under its scene line, location,
+ *  the header's time of day when it has one, and who was present, as the rolling diff shows it, so the tracker can
+ *  tell who was there when a thread was set up or learned of and at what time a development happened. */
+export function renderTrackerMessage(m: { role: string; content: string; sceneData?: string | null }): string {
+  const line = `[${m.role}]: ${stripOocBlocks(m.content)}`;
+  if (m.role !== "assistant" || !m.sceneData) return line;
+  try {
+    const scene = JSON.parse(m.sceneData) as { location?: unknown; present?: unknown };
+    if (typeof scene?.location !== "string" || !scene.location.trim()) return line;
+    const present = Array.isArray(scene.present) ? scene.present.filter((n): n is string => typeof n === "string") : [];
+    return `${sceneLine(scene.location, sceneTimeOf(scene), present.join(", "))}\n${line}`;
+  } catch {
+    return line;
+  }
 }
 
 /** One pass of a run, as its details record it. */
@@ -74,15 +90,14 @@ interface TrackerRunDetails {
   coveredReadAt?: string;
   passes?: TrackerPassRecord[];
 }
-// Field caps (2026-09-25). The prompt has asked for "1-3 sentences" since day one and
-// the model never obeyed it under accretion: on one long campaign a single thread's summary
-// reached 21,733 chars, 29 threads carried 197k chars of summaries, and the eight
-// largest thread ENTRIES (47,675 estimator tokens) outweighed the campaign's whole
-// 42k retrieval budget by themselves — every scored entry was dropped for weeks.
+// Field caps. The prompt asks for "1-3 sentences", and under accretion the model
+// does not keep to it: a thread's summary grows to tens of thousands of
+// characters, and a handful of thread entries can outweigh the whole retrieval
+// budget, so that every scored entry is dropped.
 // Caps are enforced in code: an over-cap changed record is rejected with the field
 // named (the re-ask shortens it); if the second attempt is still over cap on caps
 // ALONE, the record is compacted in code (sentence-boundary cut) rather than
-// freezing the tracker (the 2026-07-13 paralysis class). Logs and involved lists are
+// freezing the tracker. Logs and involved lists are
 // normalized in code every run. The index line shows a bounded pending-dates tail.
 export const THREAD_FIELD_CAPS = Object.freeze({
   headline: 200,
@@ -115,6 +130,7 @@ For EACH thread in "changed" output an object:
   "openedDate": "Sept 30, 1998",     // in-world date the thread began
   "openedTurn": 2180,
   "involved": ["Corin", "Mara", "Bram", "Vale"],
+  "knownBy": null,                   // null when the characters at large know of the thread; else who does (rules 14 and 15)
   "summary": "2-4 sentences, HARD CAP 700 characters: what the thread IS and where it currently stands.",
   "nextBeat": "1 sentence, HARD CAP 240 characters: the concrete next thing that must happen.",
   "pendingDates": "Bram translation due ~Oct 5",  // deadlines / scheduled beats / due dates, or "" if none — HARD CAP 320 characters
@@ -133,7 +149,7 @@ HARD RULES — these are enforced; violating them rejects your output:
 
 4. STABLE IDS. Reuse each thread's existing id. New threads get the next free id (T<N>). Never renumber.
 
-5. DATED CHRONOLOGY. Every status change or material development appends a log line dated with the in-world date it happened (read the recent turns' scene metadata for dates). If multiple developments happened since the last run, log each. The opened-date log line is never removed.
+5. DATED CHRONOLOGY. Every status change or material development appends a log line dated with the in-world date it happened (read the recent turns' scene metadata for dates). If multiple developments happened since the last run, log each. The opened-date log line is never removed. ${SCENE_TIME_RULE}
 
 6. REQUIRED DETAIL. Every non-resolved changed thread MUST have a non-empty headline, summary, and nextBeat. headline must be descriptive enough to inform on its own.
 
@@ -150,6 +166,10 @@ HARD RULES — these are enforced; violating them rejects your output:
 12. COMPACT FIELDS — enforced in code, over-cap output is rejected: summary <= 700 characters, nextBeat <= 240, pendingDates <= 320, headline <= 200; log = the opened line plus at most 9 more, each <= 240 characters. A summary is a standing description of the thread NOW, not a running narrative: when you touch a thread whose summary is over the cap, REWRITE it compactly from scratch — the chronology carries the history, the full lorebook carries the detail. Never append to an over-cap field.
 
 13. SETTLED IS NOT PENDING. When the record shows a thing is gone, lost, destroyed, answered, delivered, dead, or refused and accepted, it is a closed fact: state it once in the summary as closed ("the duffel is gone; loss accepted Sept 9") and never carry it in pendingDates or nextBeat as an open ask, a standing refusal, or a question to raise again. A character may still grieve it on the page; the tracker does not keep re-asking, and neither do the sheets that read it.
+
+14. WHO KNOWS. "knownBy" is null when the thread is common knowledge among the characters: it plays out in the open, or everyone it concerns knows of it. When only some characters know of it (a private plan, a promise made in private, a secret one of them keeps), "knownBy" lists every character the turns show knowing of it, by their full names exactly as the scene lines list them, and nobody else: naming someone who does not know is a leak, and a character left off acts as if they never learned of it. Copy a thread's "knownBy" as <current_threads> shows it unless the turns change who knows: widen the list when the turns show more characters learning of the thread. A character who knows of a thread stays on its list. A list loses a name, or becomes null, only when the turns make the thread public or make a listed character forget it, and then the record also gives "knownByChange": one sentence saying what in the turns did it ("Mara read the ledger aloud to the whole tavern"). A list that loses a name without "knownByChange" keeps the name. The scene lines ([SCENE: … | TIME: … | PRESENT: …]) say who was there for each reply. A changed thread that leaves "knownBy" out keeps the list it had.
+
+15. PRIVATE FACTS INSIDE A THREAD. A thread whose "knownBy" is null reaches every character present, and every thread's headline rides every turn in the index. In a thread with no list, a sentence of the summary or nextBeat, or a log line, that states a fact only some characters know ends with "(KNOWN ONLY TO <full names>)", before its full stop when it has one, naming every character the turns show knowing that fact; its headline and pendingDates hold no such fact. In a listed thread, a fact that fewer characters know than the list names takes the same marker. Before setting a list to null, mark or rewrite every such fact the thread still carries. Keep every marker <current_threads> shows when you copy or rewrite its sentence, and widen it when the turns show more characters learning that fact.
 ${EPISTEMIC_STATUS_RULE}
 
 An event that did not happen in baseline reality does not move a thread on its own. A death inside a vision does not RESOLVE the thread that character carried, and does not open an avenge-them thread. What such an event DOES move is what the people who experienced it now believe and will act on — log that, and state plainly in the log line that the event was a projection, an illusion, or a claim.
@@ -170,6 +190,13 @@ export interface ThreadRecord {
   log: string[];
   lastUpdatedDate: string;
   lastUpdatedTurn: number;
+  /** Who knows of the thread: the characters' full names, or null when the characters at large do. Absent when the
+   *  record does not say (a ledger from before the field, or a re-emitted record that left it out), which keeps the
+   *  list the thread had. Written to the thread entry's knower list and as a marker on its index line. */
+  knownBy?: string[] | null;
+  /** What in the turns let a changed record's list lose a name or become null (rule 14), as the model gives it with the
+   *  record. Read only from a delta, settled by `settleThreadKnowers` and never stored. */
+  knownByChange?: string;
   entryId?: string; // the per-thread lorebook entry id (assigned by this worker, not the LLM)
 }
 
@@ -185,10 +212,9 @@ export class TrackerLedgerChangedError extends Error {
 }
 
 // ── Delta contract (2026-07-13 redesign) ────────────────────────────────────
-// Full re-emission scaled O(campaign length) in OUTPUT tokens: at 55 threads
-// (~332KB ≈ 85K tokens) every run blew the 30-minute worker deadline or came
-// back truncated, freezing the tracker for 3 days. The
-// model now emits only the threads the recent turns moved plus the ids of
+// Full re-emission scales O(campaign length) in OUTPUT tokens: at dozens of
+// threads every run would pass the worker deadline or come back truncated. The
+// model emits only the threads the recent turns moved plus the ids of
 // everything else; the server carries unchanged threads forward verbatim.
 // Exported standalone (driveUpdateWorker pattern) for direct unit testing.
 
@@ -212,7 +238,88 @@ function mapThreadRecord(t: any): ThreadRecord {
     log: Array.isArray(t?.log) ? t.log.map((x: any) => String(x).trim()).filter(Boolean) : [],
     lastUpdatedDate: String(t?.lastUpdatedDate ?? "").trim(),
     lastUpdatedTurn: Number.isFinite(t?.lastUpdatedTurn) ? Number(t.lastUpdatedTurn) : 0,
+    ...threadKnownBy(t?.knownBy),
   };
+}
+
+/** A record's knowers as given: a list of names (normalized as every knower list is; an empty one means nobody is
+ *  named, so the characters at large), null, or nothing when the record does not say. */
+function threadKnownBy(value: unknown): { knownBy?: string[] | null } {
+  if (value === null) return { knownBy: null };
+  if (!Array.isArray(value)) return {};
+  const names = normalizeKnownBy(value.filter((n): n is string => typeof n === "string" && n.trim().length > 0)).knownBy;
+  return { knownBy: names && names.length > 0 ? names : null };
+}
+
+/** A delta record's reason for a list that loses a name or becomes null, when it gives one. */
+function knownByChangeOf(value: unknown): { knownByChange?: string } {
+  const raw = value && typeof value === "object" ? (value as { knownByChange?: unknown }).knownByChange : undefined;
+  return typeof raw === "string" && raw.trim() ? { knownByChange: raw.trim().slice(0, 400) } : {};
+}
+
+/** A changed thread whose knower list lost a name or became null, and what the tracker did with it. */
+export interface ThreadKnowerChange {
+  id: string;
+  title: string;
+  from: string[];
+  /** The list the record gave: fewer names, or null for the characters at large. */
+  to: string[] | null;
+  /** The record's own account of what in the turns did it, when it gave one. */
+  reason: string | null;
+  /** The list as stored: the record's when it gave a reason, else the old names with any new ones after them. */
+  stored: string[] | null;
+}
+
+/**
+ * A character who knows of a thread does not stop knowing it, so a pass may not shrink a list on its own. A changed thread
+ * whose list loses a name, or becomes null, keeps every name it had unless its record says, in "knownByChange", what in
+ * the turns made the thread public or made a listed character forget it (rule 14); a record that does say is taken as
+ * given. Either way the change is returned, for the run's details and the events. The reason is never stored. Run after
+ * the records' lists are in the scene names (`canonicalKnowerNames`); the old list is put in them here too, so a name
+ * written two ways (a curator's "Mara", the scenes' "Mara Venn") is one person.
+ */
+export function settleThreadKnowers(threads: readonly ThreadRecord[], prior: readonly ThreadRecord[], changedIds: ReadonlySet<string>, roster: readonly string[] = []): { threads: ThreadRecord[]; changes: ThreadKnowerChange[] } {
+  const priorById = new Map(prior.map((p) => [p.id, p]));
+  const changes: ThreadKnowerChange[] = [];
+  const same = (a: string, b: string) => knowerNameKey(a) === knowerNameKey(b);
+  const settled = threads.map((t) => {
+    const { knownByChange, ...record } = t;
+    const stored = priorById.get(t.id)?.knownBy;
+    if (!changedIds.has(t.id) || !Array.isArray(stored) || stored.length === 0) return record;
+    const before = canonicalKnowerNames(stored, roster).names;
+    const now = record.knownBy === undefined ? before : record.knownBy;
+    const lost = before.filter((name) => !(now ?? []).some((n) => same(n, name)));
+    if (lost.length === 0) return record;
+    const reason = knownByChange?.trim() || null;
+    const kept = reason ? (now && now.length > 0 ? now : null) : [...before, ...(now ?? []).filter((n) => !before.some((b) => same(b, n)))];
+    changes.push({ id: t.id, title: t.title, from: [...before], to: now && now.length > 0 ? [...now] : null, reason, stored: kept });
+    return { ...record, knownBy: kept };
+  });
+  return { threads: settled, changes };
+}
+
+/** Each record shows the tracker its thread entry's knower list, or null when the entry has none: the entry is where
+ *  a list lives (a curator's edit included), so the tracker sees every thread's present state, a thread from before
+ *  the ledger carried knowers too, and copies it unless the turns change who knows. A record whose entry is gone keeps
+ *  its own. */
+export function seedThreadKnowers(records: ThreadRecord[], entries: ReadonlyArray<{ id: string; knownBy: string | null }>): void {
+  const byId = new Map(entries.map((e) => [e.id, e.knownBy]));
+  for (const t of records) {
+    if (!t.entryId || !byId.has(t.entryId)) continue;
+    const stored = byId.get(t.entryId) ?? null;
+    let names: string[] | null = null;
+    try {
+      names = stored ? threadKnownBy(JSON.parse(stored) as unknown).knownBy ?? null : null;
+    } catch { names = null; }
+    t.knownBy = names;
+  }
+}
+
+/** The thread entry's knower list as a write: the record's list, null for the characters at large, nothing when the
+ *  record does not say (the entry keeps what it has). */
+function knownByColumn(t: ThreadRecord): { knownBy?: string | null } {
+  if (t.knownBy === undefined) return {};
+  return { knownBy: t.knownBy && t.knownBy.length > 0 ? JSON.stringify(t.knownBy) : null };
 }
 
 /** The prior ledger from the index entry's comment JSON, every record
@@ -235,7 +342,7 @@ export function parseTrackerDelta(text: string): TrackerDelta {
   // First balanced {…} object, tolerating preamble/trailing content the model
   // emits around it.
   const parsed = parseFirstJson<{ changed?: unknown[]; unchangedIds?: unknown[] }>(text, "{");
-  const changed = Array.isArray(parsed?.changed) ? parsed!.changed!.map(mapThreadRecord) : [];
+  const changed = Array.isArray(parsed?.changed) ? parsed!.changed!.map((t) => ({ ...mapThreadRecord(t), ...knownByChangeOf(t) })) : [];
   const unchangedIds = Array.isArray(parsed?.unchangedIds)
     ? parsed!.unchangedIds!.map((x) => String(x).trim()).filter(Boolean)
     : [];
@@ -246,6 +353,79 @@ export function parseTrackerDelta(text: string): TrackerDelta {
  *  otherwise on a word boundary; marks the cut with an ellipsis. Exported for tests. */
 export function cutAtCap(text: string, cap: number): string {
   if (text.length <= cap) return text;
+  if (!/known only to/iu.test(text)) return cutPlain(text, cap);
+  // A cut never parts a private sentence from its marker (rule 15). Paragraphs stay whole while they fit, with their
+  // separators, so a paragraph's marker keeps covering it; within the paragraph that does not fit, see `cutParagraph`.
+  const room = Math.max(0, cap - 2);
+  const parts = text.split(/(\n\s*\n)/u);
+  let kept = "";
+  for (let i = 0; i < parts.length; i += 2) {
+    const lead = i === 0 ? "" : `${kept}${parts[i - 1]}`;
+    const para = parts[i]!;
+    if (lead.length + para.length <= room) { kept = `${lead}${para}`; continue; }
+    const cut = cutParagraph(para, room - lead.length);
+    if (!cut.text) return kept ? `${kept} …` : "…";
+    return cut.complete && i === parts.length - 1 ? `${lead}${cut.text}` : `${lead}${cut.text} …`;
+  }
+  return kept;
+}
+
+/** A knowledge marker in a thread's text (rule 15). */
+const THREAD_MARKER = /\((?:KNOWN ONLY TO|Known only to|known only to) [^()\n]+\)/u;
+
+/** `text` cut to `room` characters, back to the last word boundary when the cut fell inside a word. */
+function wordCut(text: string, room: number): string {
+  if (text.length <= room) return text;
+  const slice = text.slice(0, Math.max(0, room));
+  return (/\S/u.test(text[slice.length] ?? "") ? slice.replace(/\s*\S*$/u, "") : slice).trimEnd();
+}
+
+/** One paragraph cut to `room`: a paragraph its marker covers keeps the marker and is cut after it; otherwise whole
+ *  sentences stay while they fit and the first that does not is cut by `cutSentence`. `complete` when nothing after the
+ *  kept text was left out but punctuation. */
+function cutParagraph(para: string, room: number): { text: string; complete: boolean } {
+  if (para.length <= room) return { text: para, complete: true };
+  const own = paragraphMarkerOf(para);
+  if (own) {
+    const body = wordCut(para.slice(own.end), room - own.end);
+    return room - own.end >= 12 && body ? { text: `${para.slice(0, own.end)}${body}`, complete: false } : { text: "", complete: false };
+  }
+  let keptEnd = 0;
+  let cursor = 0;
+  for (const sentence of sentencesOf(para)) {
+    const at = para.indexOf(sentence, cursor);
+    if (at < 0) break;
+    const end = at + sentence.length;
+    if (end <= room) { keptEnd = end; cursor = end; continue; }
+    const cut = cutSentence(sentence, room - at);
+    if (!cut.text) return { text: para.slice(0, keptEnd), complete: false };
+    return { text: `${para.slice(0, at)}${cut.text}`, complete: cut.complete && para.slice(end).trim() === "" };
+  }
+  return { text: para.slice(0, keptEnd), complete: false };
+}
+
+/** One sentence cut to `room`. Text up to and through a marker stays together: when it fits, what follows the marker is
+ *  cut as its own text; when it does not, the text before the marker is shortened and the marker kept after it, or the
+ *  sentence is left out when even that does not fit. */
+function cutSentence(sentence: string, room: number): { text: string; complete: boolean } {
+  if (sentence.length <= room) return { text: sentence, complete: true };
+  const marker = THREAD_MARKER.exec(sentence);
+  if (!marker) {
+    const text = wordCut(sentence, room);
+    return { text: text.length >= 12 ? text : "", complete: false };
+  }
+  const end = marker.index + marker[0].length;
+  const tail = sentence.slice(end);
+  if (end <= room) {
+    if (/^[\s.!?;:,)"”’]*$/u.test(tail)) return { text: sentence.slice(0, end), complete: true };
+    const rest = cutSentence(tail, room - end);
+    return { text: `${sentence.slice(0, end)}${rest.text}`, complete: rest.complete };
+  }
+  const body = wordCut(sentence.slice(0, marker.index).trimEnd(), room - marker[0].length - 3);
+  return body.length >= 12 ? { text: `${body} … ${marker[0]}`, complete: /^[\s.!?;:,)"”’]*$/u.test(tail) } : { text: "", complete: false };
+}
+
+function cutPlain(text: string, cap: number): string {
   const room = Math.max(0, cap - 2);
   const head = text.slice(0, room);
   const sentenceEnd = Math.max(head.lastIndexOf(". "), head.lastIndexOf("; "), head.lastIndexOf(".\n"));
@@ -255,7 +435,7 @@ export function cutAtCap(text: string, cap: number): string {
 
 /** Log and involved lists are normalized on EVERY accepted record (lossless per
  *  the prompt's own rule 10): the opened line + the most recent N-1, each line
- *  bounded. Exported for tests and the compaction tool. */
+ *  bounded. Exported for tests. */
 export function normalizeThreadLists(t: ThreadRecord): ThreadRecord {
   const caps = THREAD_FIELD_CAPS;
   let log = t.log.map((l) => cutAtCap(l, caps.logLine));
@@ -265,7 +445,7 @@ export function normalizeThreadLists(t: ThreadRecord): ThreadRecord {
 
 /** Code-side compaction for the fallback path: every string field cut to its cap.
  *  Used only after the model failed the caps twice — the tracker keeps moving,
- *  and the system event names what was cut. Exported for tests and the tool. */
+ *  and the system event names what was cut. Exported for tests. */
 export function compactThreadRecord(t: ThreadRecord): ThreadRecord {
   const caps = THREAD_FIELD_CAPS;
   return normalizeThreadLists({
@@ -331,7 +511,11 @@ export function mergeTrackerDelta(delta: TrackerDelta, prior: ThreadRecord[]): T
   const priorById = new Map(prior.map((p) => [p.id, p]));
   const changedIds = new Set(delta.changed.map((t) => t.id));
   const carried = prior.filter((p) => !changedIds.has(p.id));
-  const changed = delta.changed.map((t) => ({ ...normalizeThreadLists(t), entryId: priorById.get(t.id)?.entryId }));
+  const changed = delta.changed.map((t) => {
+    const prior = priorById.get(t.id);
+    const knownBy = t.knownBy !== undefined ? t.knownBy : prior?.knownBy;
+    return { ...normalizeThreadLists({ ...t, ...(knownBy !== undefined ? { knownBy } : {}) }), entryId: prior?.entryId };
+  });
   return [...carried, ...changed];
 }
 
@@ -378,6 +562,8 @@ export class ThreadTrackerWorker {
     // Passes whose ledger writes have committed: a cancel or a
     // failure after one of them leaves those writes standing.
     const committed: TrackerPassRecord[] = [];
+    // The knower lists the committed passes kept against their records, or let shrink on a record's reason.
+    const runKnowerChanges: ThreadKnowerChange[] = [];
     let passCount = 0;
     try {
       const inputs = pipelineInputsForRun(this.messages, run);
@@ -385,6 +571,8 @@ export class ThreadTrackerWorker {
       assertSource();
       const campaign = this.campaigns.findById(run.userId, run.campaignId);
       if (!campaign) { this.runs.markFailed(run.id, now, "campaign not found", null); return; }
+      // The scene names the campaign has used, for the threads' knower lists.
+      const roster = parseRoster(campaign.characterRoster);
       if (!run.sessionId) { completeRun(this.runs, run.id, now, "no session — thread tracking skipped", null); return; }
       const sessionId = run.sessionId;
 
@@ -423,15 +611,17 @@ export class ThreadTrackerWorker {
 
       // The span: every settled message after the point the
       // previous tracker run of this session reached, read in passes, every
-      // message whole. It used to be the last twelve, each cut to 2,000
-      // characters (on 2026-09-07 a 17.7k-character message was read as its
-      // first 2,000 characters). A session's first run, or the first after
-      // legacy runs without a marker, reads the last twelve, whole.
-      const allMessages = inputs.readSession(sessionId).filter(m => m.role !== "cold-start");
+      // message whole. A session's first run, or the first after
+      // legacy runs without a marker, reads the last twelve, whole. The opening
+      // scene is read as the story's first scene once the player has answered it,
+      // and a session that opens with it is read from it the first time.
+      const read = canonRead(inputs.readSession(sessionId));
+      const allMessages = read.rows;
       const readAt = new Date().toISOString();
       const ownMarker = readCoverageMarker(details);
-      const previous = ownMarker ?? latestCoverageMarker(this.db, { userId: run.userId, campaignId: run.campaignId, sessionId, kind: "thread_tracker", excludeRunId: run.id });
-      const span = selectSpan(allMessages, previous, TRACKER_FALLBACK_WINDOW);
+      const coverage = { userId: run.userId, campaignId: run.campaignId, sessionId, kind: "thread_tracker", excludeRunId: run.id };
+      const previous = ownMarker ?? latestCoverageMarker(this.db, coverage);
+      const span = selectSpan(allMessages, previous, TRACKER_FALLBACK_WINDOW, { fromStart: firstCoverageFromOpening(this.db, coverage, read, previous) });
       const passes = planPasses(span.rows, TRACKER_PASS_CAPS, (row) => renderTrackerMessage(row).length);
       passCount = passes.length;
       const earlierPasses = ownMarker && Array.isArray(details.passes) ? details.passes : [];
@@ -445,7 +635,7 @@ export class ThreadTrackerWorker {
       if (passes.length === 0) {
         completeRun(this.runs, run.id, now, "Thread tracker unchanged (no new settled messages since its previous run)", JSON.stringify({
           threads: parsePriorThreadRecords(initial.rawIndexComment).length, written: false, spanMode: span.mode, passes: earlierPasses,
-          ...(previous ? { coveredThroughSortOrder: previous.throughSortOrder, coveredReadAt: readAt } : {}),
+          ...(previous ? { coveredThroughSortOrder: previous.throughSortOrder, coveredReadAt: previous.readAt } : {}),
         }));
         return;
       }
@@ -470,6 +660,7 @@ export class ThreadTrackerWorker {
         // The ledger as it stands now: each pass reads the previous pass's commit.
         const { threadEntries, indexEntry, rawIndexComment } = passIndex === 0 ? initial : readLedger();
         const priorThreads = this.parsePriorThreads(rawIndexComment);
+        seedThreadKnowers(priorThreads, threadEntries);
         // Ledger versions as READ: the owner hand-curates
         // the constant index and per-thread entries; a rewrite authored against a
         // ledger read minutes earlier must not overwrite an edit that landed
@@ -477,13 +668,23 @@ export class ThreadTrackerWorker {
         const ledgerVersions = new Map(threadEntries.map((e) => [e.id, canonSourceVersion(e)]));
 
         // The engine's turn: the settling message for the last pass; for an
-        // earlier pass, the user message that followed its last reply.
-        const turnNumber = isLast
-          ? workerTurnNumber(this.messages, run.userId, sessionId, inputs.source)
-          : workerTurnNumber(this.messages, run.userId, sessionId, inputs.source, passes[passIndex + 1]![0]!.sortOrder);
-        const currentDate = this.latestSceneDate(allMessages.filter((m) => m.sortOrder <= passEnd));
-        // Canon writer: OOC planning text is stripped (see stripOoc.ts).
-        const recent = passRows.map(renderTrackerMessage).join("\n\n");
+        // earlier pass, the user message that followed its last reply. That
+        // message opens the next pass, or is a row of this pass when the pass
+        // ends with player turns (its first row when it holds no reply).
+        const afterLastReply = passRows[passRows.map((row) => row.role === "user").lastIndexOf(false) + 1] ?? passes[passIndex + 1]?.[0];
+        const turnNumber = workerTurnNumber(this.messages, run.userId, sessionId, inputs.source, isLast ? undefined : afterLastReply?.sortOrder);
+        // The pass's in-world date is the latest header date up to its last row. A pass that holds the player's turns
+        // only is dated up to the reply that follows it instead, the reply its line above the turns describes.
+        const laterRows = passes.slice(passIndex + 1).flat();
+        const replyAfter = passRows.every((row) => row.role === "user") ? laterRows.find((row) => row.role === "assistant") : undefined;
+        const currentDate = this.latestSceneDate(allMessages.filter((m) => m.sortOrder <= (replyAfter?.sortOrder ?? passEnd)));
+        // Canon writer: OOC planning text is stripped (see stripOoc.ts). Each reply carries its scene line (location, the
+        // header's time of day when it has one, who was present); the calendar the headers give comes first, and rule 5
+        // dates each log line from it and takes a clock time from the scene line. A pass that holds the player's turns
+        // only has no header, and reads them under the day and time of the scene the next reply opens, which a later
+        // pass holds; a pass that ends with player turns after its replies reads one more line that gives that scene
+        // for those turns.
+        const recent = withSceneCalendar(passRows.map(renderTrackerMessage).join("\n\n"), passRows, laterRows);
         passRecord.chars = recent.length;
 
         const priorBlock = priorThreads.length > 0
@@ -506,7 +707,7 @@ export class ThreadTrackerWorker {
             temperature: 0, thinkingMode: workerThinkingModeFor(modelId, workerEffort), thinkingBudget: null, effort: workerEffort, cacheTtl: "off", speed,
             requestId: `thread-tracker-${run.id}${tag}-${attempt}`,
             signal: dl,
-          }, { onStart: () => {}, onDelta: (d) => { responseText += d; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { responseText = ""; }, signal), signal);
+          }, { onStart: () => {}, onDelta: (d) => { responseText += d; }, onReset: () => { responseText = ""; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { responseText = ""; }, signal), signal);
 
           const parsed = parseTrackerDelta(responseText);
           const verdict = validateTrackerDelta(parsed, priorThreads);
@@ -550,14 +751,21 @@ export class ThreadTrackerWorker {
             completeRun(this.runs, run.id, new Date().toISOString(), `Thread tracker unchanged (validation failed: ${lastError})`, JSON.stringify({
               threads: priorThreads.length, written: committed.length > 0, ...(lastStats ?? {}), modelId,
               coveredFromSortOrder, coveredThroughSortOrder: passEnd, coveredReadAt: readAt, spanMode: span.mode, passes: [...earlierPasses, ...committed], skippedPasses: skipped,
+              ...(runKnowerChanges.length > 0 ? { knowerLists: runKnowerChanges } : {}),
             }));
             return;
           }
           continue;
         }
 
-        const accepted = mergeTrackerDelta(acceptedDelta, priorThreads);
+        const merged = mergeTrackerDelta(acceptedDelta, priorThreads);
         const changedIds = new Set(acceptedDelta.changed.map((t) => t.id));
+        // Knower lists in the campaign's scene names, as every other writer stores them.
+        for (const t of merged) {
+          if (changedIds.has(t.id) && Array.isArray(t.knownBy) && t.knownBy.length > 0) t.knownBy = canonicalKnowerNames(t.knownBy, roster).names;
+        }
+        // A list loses a name only on the record's stated reason (rule 14).
+        const { threads: accepted, changes: passKnowerChanges } = settleThreadKnowers(merged, priorThreads, changedIds, roster);
         passRecord.changed = changedIds.size;
         // Terminal status commits WITH the ledger: the
         // completed row and the thread/index writes are one transaction — a
@@ -577,9 +785,10 @@ export class ThreadTrackerWorker {
               this.recordPassProgress(run, details, coverage);
               return;
             }
+            const knowerLists = [...runKnowerChanges, ...passKnowerChanges];
             const completed = this.runs.markCompleted(run.id, doneAt,
               `Thread tracker: ${changedIds.size} changed, ${stats.active} active, ${stats.grace} in grace, ${stats.graduated} graduated (${accepted.length} total)${passes.length > 1 ? ` in ${passes.length} passes` : ""}`,
-              JSON.stringify({ ...lastStats, modelId, ...coverage }));
+              JSON.stringify({ ...lastStats, modelId, ...coverage, ...(knowerLists.length > 0 ? { knowerLists } : {}) }));
             if (!completed) throw new DOMException("thread tracker canceled before its writes committed", "AbortError");
             this.runs.updateRun(run.id, { approvedAt: doneAt });
           });
@@ -597,10 +806,15 @@ export class ThreadTrackerWorker {
           completeRun(this.runs, run.id, new Date().toISOString(), "Thread tracker unchanged (ledger edited during the run — your edit stands)", JSON.stringify({
             threads: priorThreads.length, written: committed.length > 0, heldEntryIds: error.entryIds, modelId,
             ...(coverageSoFar()), coveredFromSortOrder, spanMode: span.mode, passes: [...earlierPasses, ...committed],
+            ...(runKnowerChanges.length > 0 ? { knowerLists: runKnowerChanges } : {}),
           }));
           return;
         }
         committed.push(passRecord);
+        if (passKnowerChanges.length > 0) {
+          runKnowerChanges.push(...passKnowerChanges);
+          this.recordKnowerChanges(run, passKnowerChanges);
+        }
         if (written.embedTargets.length) {
           await withTimeout(this.embedding.indexEntries(written.embedTargets, embedModelId), WORKER_LLM_DEADLINE_MS, "thread-tracker re-embed")
             .catch((err) => {
@@ -631,6 +845,29 @@ export class ThreadTrackerWorker {
     }
   }
 
+  /** A warn for the lists a pass kept against its records (the model dropped names with no reason, against rule 14), and
+   *  an info for the lists it let shrink on a record's reason, each naming the threads, so a curator can check them. */
+  private recordKnowerChanges(run: { id: string; userId: string; campaignId: string; sessionId?: string | null }, changes: readonly ThreadKnowerChange[]): void {
+    const label = (c: ThreadKnowerChange) => `${c.id} "${c.title}"`;
+    const count = (n: number) => (n === 1 ? "a thread" : `${n} threads`);
+    const kept = changes.filter((c) => !c.reason);
+    const shrunk = changes.filter((c) => c.reason);
+    if (kept.length > 0) {
+      recordSystemEvent({
+        userId: run.userId, source: "thread_tracker", severity: "warn", campaignId: run.campaignId, sessionId: run.sessionId ?? null,
+        message: `thread tracker kept who knows of ${count(kept.length)} (${kept.map(label).join(", ")}): the model dropped names without saying what made the thread public`,
+        details: { runId: run.id, threads: kept },
+      });
+    }
+    if (shrunk.length > 0) {
+      recordSystemEvent({
+        userId: run.userId, source: "thread_tracker", severity: "info", campaignId: run.campaignId, sessionId: run.sessionId ?? null,
+        message: `thread tracker narrowed or cleared who knows of ${count(shrunk.length)}: ${shrunk.map((c) => `${label(c)}, ${c.stored ? `now ${c.stored.join(", ")}` : "now public"}, because ${c.reason}`).join("; ")}`,
+        details: { runId: run.id, threads: shrunk },
+      });
+    }
+  }
+
   /** An intermediate pass's progress marker, written in the pass's
    *  ledger transaction. A row that is no longer running (the owner canceled
    *  it) aborts the transaction, so the pass's writes roll back with it. */
@@ -643,7 +880,6 @@ export class ThreadTrackerWorker {
   private parsePriorThreads(commentJson: string | null): ThreadRecord[] {
     return parsePriorThreadRecords(commentJson);
   }
-
 
   /**
    * Atomically write the tracker.
@@ -704,6 +940,7 @@ export class ThreadTrackerWorker {
             keys: JSON.stringify(this.threadKeys(t)),
             isEnabled: 1, sticky: 0,
             tokensEstimate: estimateTokens(content), updatedAt: now,
+            ...knownByColumn(t),
           });
           entryId = priorEntryId;
         } else {
@@ -722,6 +959,7 @@ export class ThreadTrackerWorker {
             name: `Thread — ${t.title}`, tag: "events", content,
             keys: JSON.stringify(this.threadKeys(t)),
             isEnabled: 1, sticky: 0, tokensEstimate: estimateTokens(content), updatedAt: now,
+            ...knownByColumn(t),
           });
           embedTargets.push({ id: priorEntryId, userId, content });
         } else {
@@ -776,12 +1014,12 @@ export class ThreadTrackerWorker {
       name: `Thread — ${t.title}`, tag, content,
       comment: `thread ${t.id}`,
       keys: JSON.stringify(this.threadKeys(t)), keysSecondary: "[]",
-      selectiveLogic: "and_any", scanDepth: 6, position: "before_main", insertionOrder: 95,
+      selectiveLogic: "and_any", scanDepth: 6, scanDepthOverride: 1, position: "before_main", insertionOrder: 95,
       probability: 100, isConstant: 0, isEnabled: 1,
       sticky, cooldown: 0, delay: 0,
       excludeRecursion: 1, preventRecursion: 1, delayUntilRecursion: 0,
       tokensEstimate: estimateTokens(content),
-      knownBy: null, matchOptionsJson: null, legacySource: null,
+      knownBy: knownByColumn(t).knownBy ?? null, matchOptionsJson: null, legacySource: null,
       createdAt: now, updatedAt: now,
     });
     return id;
@@ -816,9 +1054,8 @@ export class ThreadTrackerWorker {
 
 }
 
-
-/** The per-thread lorebook entry text. Module-level and exported (2026-09-25) so
- *  the compaction tool renders byte-identically to the worker. */
+/** The per-thread lorebook entry text. Module-level and exported so it can be
+ *  rendered outside the worker, byte for byte. */
 export function renderThreadEntryText(t: ThreadRecord): string {
   const lines = [
     `THREAD ${t.id} — ${t.title} [${t.status}]`,
@@ -835,8 +1072,8 @@ export function renderThreadEntryText(t: ThreadRecord): string {
 
 /** The constant Thread Index text: one bounded line per pending thread. The
  *  pending-dates tail is cut to THREAD_FIELD_CAPS.indexPendingDates here because
- *  the index rides EVERY turn as a constant (one campaign's reached 36k chars /
- *  10.3k tokens carrying each thread's full pending-dates field). */
+ *  the index rides EVERY turn as a constant (with each thread's full
+ *  pending-dates field it grows to tens of thousands of characters). */
 export function renderIndexText(threads: ThreadRecord[], currentDate: string, turnNumber: number): string {
   const pending = threads.filter(t => PENDING_STATUS.has(t.status));
   // `threads` is the working set (pending + grace), so closed is already
@@ -850,11 +1087,17 @@ export function renderIndexText(threads: ThreadRecord[], currentDate: string, tu
   ];
   for (const t of pending) {
     const dates = t.pendingDates ? cutAtCap(t.pendingDates, THREAD_FIELD_CAPS.indexPendingDates) : "";
-    lines.push(`[${t.id}] ${t.title} — ${t.headline} — ${t.status}${dates ? ` — ${dates}` : ""}`);
+    lines.push(`[${t.id}] ${t.title} — ${t.headline} — ${t.status}${dates ? ` — ${dates}` : ""}${indexMarker(t)}`);
   }
   if (closed.length > 0) {
     lines.push(``, `Recently closed:`);
-    for (const t of closed) lines.push(`[${t.id}] ${t.title} — ${t.status}`);
+    for (const t of closed) lines.push(`[${t.id}] ${t.title} — ${t.status}${indexMarker(t)}`);
   }
   return lines.join("\n");
+}
+
+/** The index rides every turn as general knowledge, so a line about a thread only some characters know ends with a
+ *  marker naming them, which tells the composer the line is theirs. */
+function indexMarker(t: ThreadRecord): string {
+  return t.knownBy && t.knownBy.length > 0 ? ` (KNOWN ONLY TO ${knowerListText(t.knownBy)})` : "";
 }

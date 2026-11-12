@@ -5,7 +5,7 @@ import { createFirstAdminRequestSchema, verifySetupCodeRequestSchema, type Curre
 import type { AuditService } from "../../domain/audit/auditService";
 import type { SetupService } from "../../domain/setup/setupService";
 import { HttpError } from "../../lib/httpError";
-import { stampSessionExpiry } from "../../services/sessionCookie";
+import { beginSessionClock } from "../../services/sessionCookie";
 import { getAuditContext } from "../auditContext";
 import { describeIssues } from "../describeIssues";
 import { checkEndpointRateLimit, recordEndpointAttempt } from "../middleware/loginRateLimiter";
@@ -62,7 +62,7 @@ export function createSetupController(setup: SetupService, audit?: AuditService)
   return { verify, createAdmin };
 }
 
-// The new administrator is signed in at once. A fresh session id (fixation protection) carrying the 3 AM expiry,
+// The new administrator is signed in at once. A fresh session id (fixation protection) with its clock started,
 // saved before the response is sent: the same steps as regenerateAuthedSession in authController.ts.
 async function signIn(req: Request, user: CurrentUser) {
   await new Promise<void>((resolve, reject) => {
@@ -70,7 +70,7 @@ async function signIn(req: Request, user: CurrentUser) {
   });
   req.session.userId = user.id;
   req.session.role = user.role;
-  stampSessionExpiry(req.session);
+  beginSessionClock(req.session);
   await new Promise<void>((resolve, reject) => {
     req.session.save((err) => { if (err) reject(err); else resolve(); });
   });

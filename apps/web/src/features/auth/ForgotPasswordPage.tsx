@@ -14,6 +14,7 @@ export function ForgotPasswordPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [localError, setLocalError] = useState("");
   const requestMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: forgotPassword,
     onSuccess: (response) => {
       setLocalError("");
@@ -32,6 +33,7 @@ export function ForgotPasswordPage() {
     },
   });
   const resendMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: resendPasswordReset,
     onSuccess: (response) => {
       if (!pending) return;
@@ -46,6 +48,7 @@ export function ForgotPasswordPage() {
     },
   });
   const verifyMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: verifyPasswordReset,
     onSuccess: () => {
       if (!pending) return;
@@ -59,6 +62,7 @@ export function ForgotPasswordPage() {
     },
   });
   const resetMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: resetPassword,
     onSuccess: () => {
       clearPendingPasswordReset();

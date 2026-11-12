@@ -1,8 +1,9 @@
 import { parseFirstJson } from "@tracyhill-rp/provider-runtime";
-import { normalizeWizardCorpusName, type WizardLintFinding } from "@tracyhill-rp/contracts";
+import { characterBaseName, isNowEntry, normalizeWizardCorpusName, nowEntryName, type WizardLintFinding } from "@tracyhill-rp/contracts";
 
 import type { ImportSourceEntry, LorebookCorpusEntry, StoredWizardImportSource } from "../../../api/src/domain/wizard/wizardRunRepository";
 import { fillCharMacro, remainingMacros } from "../../../api/src/domain/wizard/sillyTavernImport";
+import { CHARACTER_SINGLE_MAX_CHARS } from "../../../api/src/domain/context/characterNow";
 
 // A SillyTavern lorebook converted into a campaign corpus. The model never rewrites an
 // imported entry's text. It sorts the entries (pass 1), prepares each character the way the wizard prepares its own
@@ -12,8 +13,9 @@ import { fillCharMacro, remainingMacros } from "../../../api/src/domain/wizard/s
 export const IMPORT_TAGS = ["characters", "locations", "factions", "events", "lore", "rules"] as const;
 export type ImportTag = (typeof IMPORT_TAGS)[number];
 
-/** The rolling diff keeps a character entry under this many characters (rollingDiffWorker CHARACTER_ENTRY_MAX_CHARS). */
-const CHARACTER_ENTRY_ADVISORY_CHARS = 12_000;
+/** The upkeep keeps a character's entries under this many characters: one entry, or a core and its Now entry together
+ *  (characterNow.ts). */
+const CHARACTER_ENTRY_ADVISORY_CHARS = CHARACTER_SINGLE_MAX_CHARS;
 /** Native campaigns keep three to five constant entries; past this many the review says what they cost. */
 const CONSTANT_ADVISORY_COUNT = 8;
 
@@ -266,7 +268,9 @@ export function stripCharacterName(title: string, character: string): string {
 /**
  * Deterministic names and tags after sorting. One primary entry per character carries the "characters" tag and the
  * character's name (the player character's as the owner typed it). A character's other entries become satellites
- * named "<Character> — <aspect>", the shape the drive canon check and the presence resolver read as the same subject.
+ * named "<Character> — <aspect>", the shape the drive canon check and the presence resolver read as the same subject,
+ * except their Now entry ("<Name> — Now", the present tense beside the core, as an export of a campaign that keeps one
+ * carries it), which stays a "characters" entry named after the primary.
  * Every name ends up distinct, so approval never meets two entries with one name.
  */
 export function planImportedCorpus(entries: ImportSourceEntry[], sorts: Map<number, ImportSort>, playerCharacterName: string): ImportPlan {
@@ -288,16 +292,31 @@ export function planImportedCorpus(entries: ImportSourceEntry[], sorts: Map<numb
     const key = normalizeWizardCorpusName(item.sort.character);
     groups.set(key, [...(groups.get(key) ?? []), item]);
   }
+  // A "<Name> — Now" entry about anyone but the player character is that character's Now entry. It belongs to the
+  // character its title names when the import has one by that name, else to the one the model named, else to the
+  // title's name. One per character: a second one is a satellite.
+  const nowOf = new Map<number, string>();
+  const characterNames = new Map<string, string>();
+  for (const item of resolved) {
+    if (item.sort.playerCharacter || !isNowEntry({ name: item.entry.title, tag: "characters" })) continue;
+    const titledKey = normalizeWizardCorpusName(characterBaseName(item.entry.title));
+    const key = groups.has(titledKey) || !item.sort.character ? titledKey : normalizeWizardCorpusName(item.sort.character);
+    if (key === pcKey || characterNames.has(key)) continue;
+    nowOf.set(item.entry.index, key);
+    characterNames.set(key, groups.get(key)?.[0]!.sort.character ?? characterBaseName(item.entry.title));
+  }
+
   // A profile only: an entry the model called the character's main profile, else one titled with their name. A
   // character whose entries are all about a power, an item or a rule gets no primary rather than having one of those
-  // renamed into a profile (a real book's "Plot Armour" mechanics entry became the player character's profile so).
-  // Among profiles, one that is on beats one that is off, and the longest wins a tie.
+  // renamed into a profile (a mechanics entry would otherwise become the player character's profile).
+  // A Now entry is never the profile. Among profiles, one that is on beats one that is off, and the longest wins a tie.
   const primaryOf = new Map<string, number>();
   for (const [key, items] of groups) {
     const longest = (list: typeof items) => [...list].sort((a, b) => b.entry.content.length - a.entry.content.length)[0];
     const on = (list: typeof items) => list.filter((item) => item.entry.activation.enabled);
-    const flagged = items.filter((item) => item.sort.primary);
-    const titled = items.filter((item) => normalizeWizardCorpusName(item.entry.title) === key);
+    const profiles = items.filter((item) => !nowOf.has(item.entry.index));
+    const flagged = profiles.filter((item) => item.sort.primary);
+    const titled = profiles.filter((item) => normalizeWizardCorpusName(item.entry.title) === key);
     const choice = longest(on(flagged)) ?? longest(flagged) ?? longest(on(titled)) ?? longest(titled);
     if (choice) primaryOf.set(key, choice.entry.index);
   }
@@ -310,18 +329,30 @@ export function planImportedCorpus(entries: ImportSourceEntry[], sorts: Map<numb
     used.add(normalizeWizardCorpusName(candidate));
     return candidate;
   };
-  // Primary names first, so a satellite or an unrelated entry never takes a character's name.
+  // Primary names first, so a satellite or an unrelated entry never takes a character's name; then the Now entries,
+  // each named after its character's primary, so the two share the base name presence reads as one person.
   const names = new Map<number, string>();
   for (const item of resolved) {
     const character = item.sort.character;
     if (character && primaryOf.get(normalizeWizardCorpusName(character)) === item.entry.index) names.set(item.entry.index, unique(character));
   }
+  const nameOfCharacter = (key: string) => {
+    const primary = primaryOf.get(key);
+    return (primary === undefined ? undefined : names.get(primary)) ?? characterNames.get(key)!;
+  };
+  for (const [index, key] of nowOf) names.set(index, unique(nowEntryName(nameOfCharacter(key))));
   const planned: PlannedEntry[] = resolved.map((item) => {
     const character = item.sort.character;
     const key = character ? normalizeWizardCorpusName(character) : null;
     const isPrimary = key !== null && primaryOf.get(key) === item.entry.index;
     if (isPrimary) {
       return { source: item.entry, name: names.get(item.entry.index)!, tag: "characters", character, subject: character, playerCharacter: item.sort.playerCharacter, antagonist: item.sort.antagonist && !item.sort.playerCharacter };
+    }
+    // A Now entry is about its character without being their primary: pass 2 prepares the character through the primary
+    // and shows the Now entry beside it.
+    const nowKey = nowOf.get(item.entry.index);
+    if (nowKey !== undefined) {
+      return { source: item.entry, name: names.get(item.entry.index)!, tag: "characters", character: null, subject: nameOfCharacter(nowKey), playerCharacter: false, antagonist: false };
     }
     // A character's other entries are satellites; an entry the model tagged "characters" without a named subject
     // describes no one the cast can track, so it becomes lore.
@@ -411,11 +442,19 @@ export function parseRulesResponse(text: string): { rules: GeneratedRule[]; cove
 
 const advisory = (code: string, location: string, message: string): WizardLintFinding => ({ code, scope: "corpus", location, message, excerpt: "", line: null });
 
+/** What the character and rule passes could not do: characters with no preparation, and rule entries never written. */
+export interface ImportGaps { unprepared: string[]; rulesUnwritten: boolean }
+
 /** What the review should say about the converted corpus that no lint covers. */
-export function importAdvisories(source: StoredWizardImportSource, corpus: LorebookCorpusEntry[], unsorted: number): WizardLintFinding[] {
+export function importAdvisories(source: StoredWizardImportSource, corpus: LorebookCorpusEntry[], unsorted: number, gaps: ImportGaps = { unprepared: [], rulesUnwritten: false }): WizardLintFinding[] {
   const findings: WizardLintFinding[] = source.notices.slice(0, 50).map((notice) => advisory("import_notice", "Import", notice));
   if (source.notices.length > 50) findings.push(advisory("import_notice", "Import", `${source.notices.length - 50} more import notes like these.`));
   if (unsorted > 0) findings.push(advisory("import_unsorted", "Import", `The model did not sort ${unsorted} ${unsorted === 1 ? "entry" : "entries"}, so ${unsorted === 1 ? "it was" : "they were"} imported as lore. Retag them in the Lorebook panel after approval if needed.`));
+  if (gaps.unprepared.length > 0) {
+    const listed = `${gaps.unprepared.slice(0, 10).join(", ")}${gaps.unprepared.length > 10 ? ` and ${gaps.unprepared.length - 10} more` : ""}`;
+    findings.push(advisory("import_characters_unprepared", "Import", `The model's answer gave no starting attire, drives, scheme or added sections for ${gaps.unprepared.length === 1 ? "this character" : `these ${gaps.unprepared.length} characters`}: ${listed}. They were imported as written; re-run the import to prepare them.`));
+  }
+  if (gaps.rulesUnwritten) findings.push(advisory("import_rules_unwritten", "Import", "The model's answer could not be read, so none of the four rule entries (Player Character Presentation, Tone Enforcement, Phrase Blacklist, Social Dynamics) was added. Re-run the import, or write them in the Lorebook panel after approval."));
   // One line per macro, however many entries carry it: a book written for a card can use {{char}} in every entry.
   const macroUses = new Map<string, string[]>();
   for (const entry of corpus) {
@@ -429,11 +468,20 @@ export function importAdvisories(source: StoredWizardImportSource, corpus: Loreb
       ? `Kept ${macro} as written in ${names.length} ${names.length === 1 ? "entry" : "entries"} that ${names.length === 1 ? "is" : "are"} about no one character (${listed}). Edit ${names.length === 1 ? "it" : "them"} in the Lorebook panel after approval, or re-run the import with a name for {{char}}.`
       : `Kept ${macro} as written in ${names.length} ${names.length === 1 ? "entry" : "entries"} (${listed}): this app does not fill in SillyTavern macros.`));
   }
-  for (const entry of corpus) {
-    if (entry.origin?.kind !== "imported") continue;
-    if (entry.tag === "characters" && entry.content.length > CHARACTER_ENTRY_ADVISORY_CHARS) {
-      findings.push(advisory("import_long_character_entry", entry.name, `This character entry is ${entry.content.length.toLocaleString("en-US")} characters. The campaign's upkeep keeps a character entry under ${CHARACTER_ENTRY_ADVISORY_CHARS.toLocaleString("en-US")} and moves older history into "${entry.name} — …" entries; consider splitting it after approval.`));
-    }
+  // A character's core and Now entry load together, so they are measured together, at the core.
+  const characterEntries = corpus.filter((entry) => entry.origin?.kind === "imported" && entry.tag === "characters");
+  const baseKey = (name: string) => normalizeWizardCorpusName(characterBaseName(name));
+  const nowByBase = new Map(characterEntries.filter(isNowEntry).map((entry) => [baseKey(entry.name), entry] as const));
+  const coreBases = new Set(characterEntries.filter((entry) => !isNowEntry(entry)).map((entry) => baseKey(entry.name)));
+  const cap = CHARACTER_ENTRY_ADVISORY_CHARS.toLocaleString("en-US");
+  for (const entry of characterEntries) {
+    if (isNowEntry(entry) && coreBases.has(baseKey(entry.name))) continue;
+    const now = isNowEntry(entry) ? undefined : nowByBase.get(baseKey(entry.name));
+    const total = entry.content.length + (now?.content.length ?? 0);
+    if (total <= CHARACTER_ENTRY_ADVISORY_CHARS) continue;
+    findings.push(advisory("import_long_character_entry", entry.name, now
+      ? `This character's core and Now entry come to ${total.toLocaleString("en-US")} characters together. The campaign's upkeep keeps the two under ${cap} together and moves older history into "${characterBaseName(entry.name)} — …" entries; consider splitting them after approval.`
+      : `This character entry is ${total.toLocaleString("en-US")} characters. The campaign's upkeep keeps a character entry under ${cap} and moves older history into "${characterBaseName(entry.name)} — …" entries; consider splitting it after approval.`));
   }
   const constants = corpus.filter((entry) => entry.isConstant && entry.activation?.enabled !== false);
   if (constants.length > CONSTANT_ADVISORY_COUNT) {
@@ -463,6 +511,7 @@ export function importedCorpusEntry(planned: PlannedEntry, charName = ""): Loreb
     position: source.position,
     insertionOrder: source.insertionOrder,
     scanDepth: source.scanDepth,
+    scanDepthOverride: source.scanDepthOverride,
     activation: source.activation,
     origin: { kind: "imported", source: source.title },
   };

@@ -20,6 +20,7 @@ export function MfaDialog({ open, onClose }: MfaDialogProps) {
   // Revoking asks first, inside this dialog: the device id awaiting confirmation, or "all".
   const [confirmingRevoke, setConfirmingRevoke] = useState<number | "all" | null>(null);
   const revokeDeviceMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: revokeTrustedDevice,
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["account", "mfa-status"] });
@@ -27,6 +28,7 @@ export function MfaDialog({ open, onClose }: MfaDialogProps) {
     },
   });
   const revokeAllDevicesMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: revokeAllTrustedDevices,
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["account", "mfa-status"] });
@@ -53,6 +55,7 @@ export function MfaDialog({ open, onClose }: MfaDialogProps) {
     verifyEmailMutation.reset();
   };
   const requestEmailMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: requestEmailChange,
     onSuccess: (response) => {
       setEmailPassword("");
@@ -65,6 +68,7 @@ export function MfaDialog({ open, onClose }: MfaDialogProps) {
     },
   });
   const verifyEmailMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: verifyEmailChange,
     onSuccess: async () => {
       resetEmailFlow();

@@ -66,10 +66,10 @@ export function createAdminRoutes(admin: AdminService, audit: AuditService, requ
   router.delete("/users/:userId", controller.deleteUser);
   router.put("/users/:userId/password", controller.resetUserPassword);
   router.put("/users/:userId/role", controller.updateUserRole);
+  router.put("/users/:userId/default-model", controller.updateUserDefaultModel);
   router.get("/users/:userId/sessions", controller.listUserSessions);
   router.get("/users/:userId/sessions/:sessionId", controller.getUserSessionDetail);
   router.get("/audit-events", controller.listAuditEvents);
   router.get("/storage", controller.storage);
-  router.delete("/images", controller.purgeImages);
   return router;
 }

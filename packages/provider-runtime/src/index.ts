@@ -1,7 +1,11 @@
 import { hkdfSync } from "node:crypto";
 
 import { buildCustomChatModels, parseCustomChatModelId, type AttachmentContentMode, type ChatRole, type ChatUsage, type CustomEndpointSummary, type SessionCacheTtl, type SessionEffort, type SessionThinkingMode, type StopDetails } from "@tracyhill-rp/contracts";
-import { WIRE_SERVED_EQUIVALENTS, getChatModel, getImageModel, wireChatModelId } from "@tracyhill-rp/model-catalog";
+import {
+  WIRE_SERVED_EQUIVALENTS,
+  getChatModel,
+  wireChatModelId,
+} from "@tracyhill-rp/model-catalog";
 
 export type ChatPromptAttachment = {
   filename: string;
@@ -21,6 +25,10 @@ export type ChatSpeed = "fast" | "standard";
 export type ChatStreamCallbacks = {
   onStart: () => void;
   onDelta: (delta: string) => void;
+  // The provider answered again from the start after a dropped stream it retried (the subscription runner's Codex
+  // bridge): every delta received so far is not part of the reply. A caller that collects deltas starts over. A Codex
+  // bridge call without it fails rather than return a reply made of two answers.
+  onReset?: () => void;
   onThinkingDelta: (delta: string) => void;
   onComplete: (result: {
     usage: ChatUsage;
@@ -64,41 +72,56 @@ export type ChatRuntime = {
   }, callbacks: ChatStreamCallbacks) => Promise<void>;
 };
 
-export type ImageGenerationRuntime = {
-  generateImage: (input: {
-    modelId: string;
-    prompt: string;
-    requestId: string;
-    // LOW tail: optional caller abort. Threaded into withTimeout so a cancelled
-    // request tears down the in-flight image fetch instead of running to the
-    // 3-min ceiling. Backward-compatible — callers that omit it are unaffected.
-    signal?: AbortSignal;
-  }) => Promise<{
-    mimeType: string;
-    bytes: Uint8Array;
-  }>;
+/** The three coding panels, keyed as the app's settings and readiness answers name them. */
+export type CodingPanelKey = "claudeCode" | "kimi" | "codex";
+
+/** How the app reaches the coding-agent service for one panel. */
+export type CodingAgentConnection = {
+  host: string;
+  port: number;
+  secret: string;
+  caPath: string;
+  servername: string;
+  /** "panel" when the panel's own settings name its service, "shared" for the CODING_AGENT_* connection. */
+  source: "panel" | "shared";
 };
 
-export type CodexAgentConnection = {
-  codexAgentHost: string;
-  codexAgentPort: number;
-  codexAgentSecret: string;
-  codexAgentCaPath: string;
-  codexAgentServername: string;
+// Each panel's own settings, with the defaults that apply when its _HOST is set. Codex keeps the port and certificate
+// name its service has always used.
+const PANEL_CONNECTION_SETTINGS: Record<CodingPanelKey, { prefix: string; port: number; servername: string }> = {
+  claudeCode: { prefix: "CLAUDE_CODE", port: 7702, servername: "coding-agent" },
+  kimi: { prefix: "KIMI_CODE", port: 7702, servername: "coding-agent" },
+  codex: { prefix: "CODEX", port: 7701, servername: "codex-agent" },
 };
 
-// Single resolver for the CODEX_* connection env — the api, the dedicated
-// worker, and the maintenance tools all spread this into their runtime
-// defaults. A new CODEX_* variable lands here once instead of in five copies
-// that drift.
-export function resolveCodexAgentConnection(env: Record<string, string | undefined> = process.env): CodexAgentConnection {
-  return {
-    codexAgentHost: env.CODEX_HOST ?? "",
-    codexAgentPort: parseEnvPort(env.CODEX_PORT, 7701),
-    codexAgentSecret: env.CODEX_SECRET ?? "",
-    codexAgentCaPath: env.CODEX_CA_PATH ?? "",
-    codexAgentServername: env.CODEX_SERVERNAME ?? "codex-agent",
+/**
+ * The coding-agent connection of each panel. CODING_AGENT_* is the one connection every panel uses; a panel whose own
+ * _HOST is set (CLAUDE_CODE_HOST, KIMI_CODE_HOST, CODEX_HOST) uses its own settings instead, all of them, so a secret
+ * meant for one service never goes to another. Blank values count as unset (Compose renders `${VAR:-}` as "").
+ */
+export function resolveCodingAgentConnections(env: Record<string, string | undefined> = process.env): Record<CodingPanelKey, CodingAgentConnection> {
+  const value = (name: string) => (env[name] ?? "").trim();
+  const shared: CodingAgentConnection = {
+    host: value("CODING_AGENT_HOST"),
+    port: parseEnvPort(env.CODING_AGENT_PORT, 7702),
+    secret: value("CODING_AGENT_SECRET"),
+    caPath: value("CODING_AGENT_CA_PATH"),
+    servername: value("CODING_AGENT_SERVERNAME") || "coding-agent",
+    source: "shared",
   };
+  const own = (panel: CodingPanelKey): CodingAgentConnection => {
+    const { prefix, port, servername } = PANEL_CONNECTION_SETTINGS[panel];
+    if (!value(`${prefix}_HOST`)) return shared;
+    return {
+      host: value(`${prefix}_HOST`),
+      port: parseEnvPort(env[`${prefix}_PORT`], port),
+      secret: value(`${prefix}_SECRET`),
+      caPath: value(`${prefix}_CA_PATH`),
+      servername: value(`${prefix}_SERVERNAME`) || servername,
+      source: "panel",
+    };
+  };
+  return { claudeCode: own("claudeCode"), kimi: own("kimi"), codex: own("codex") };
 }
 
 export type RunnerConnection = { runnerUrl: string; runnerSecret: string };
@@ -182,17 +205,6 @@ function chunkText(value: string, size: number) {
 
 function wait(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function createMockImageGenerationRuntime(): ImageGenerationRuntime {
-  return {
-    async generateImage() {
-      return {
-        mimeType: "image/png",
-        bytes: base64ToBytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yF9sAAAAASUVORK5CYII="),
-      };
-    },
-  };
 }
 
 export function createOpenAIResponsesRuntime(apiKey: string, fetchImpl: typeof fetch = fetch): ChatRuntime {
@@ -369,10 +381,10 @@ function createOpenAICompatibleResponsesRuntime(
 // Google's documented per-request filter configuration (v1beta
 // `safetySettings`). We previously sent NOTHING, which silently ran every
 // Gemini call at Google's default thresholds — the strictest posture — and is
-// why Gemini looked unusable for adult fiction here while the same models are
+// why Gemini looked unusable for adult fiction while the same models are
 // used for it elsewhere. This is first-party API configuration, not a prompt
-// trick: the caller declares the filtering appropriate to a private,
-// adult, single-tenant deployment, and Google's own non-configurable floors
+// trick: the caller declares the filtering appropriate to its
+// deployment, and Google's own non-configurable floors
 // still apply underneath (they are not ours to move and we do not try).
 //
 // "OFF" is the newer threshold (Gemini 2.0+) and disables the configurable
@@ -445,7 +457,7 @@ export function createGoogleGeminiRuntime(apiKey: string, fetchImpl: typeof fetc
         }
         if (payload.modelVersion) servedModel = payload.modelVersion;
         if (payload.candidates?.[0]?.finishReason) stopReason = payload.candidates[0].finishReason;
-        if (payload.candidates?.[0]?.finishReason === "MAX_TOKENS") outputTruncated = true;
+        if (finish && classifyFinish("gemini", finish) === "truncated") outputTruncated = true;
         for (const part of payload.candidates?.[0]?.content?.parts ?? []) {
           if (typeof part.text !== "string") continue;
           if (part.thought) callbacks.onThinkingDelta(part.text);
@@ -509,7 +521,7 @@ export function createAnthropicMessagesRuntimeWithEndpoint(
     // dial is what runs; the direct API keeps omitting the API default (equal
     // behavior and cache-safe per the docs). Only for models whose catalog
     // entry supports effort: resolveAnthropicEffort yields null for the rest
-    // (Haiku bridge), so nothing is sent there.
+    // (the Haiku 4.5 bridge), so nothing is sent there.
     alwaysSendEffort?: boolean;
     // Extra request headers, e.g. the subscription runner's per-user id.
     extraHeaders?: Record<string, string>;
@@ -627,9 +639,9 @@ export function createAnthropicMessagesRuntimeWithEndpoint(
           delta?: { text?: string; stop_reason?: string; stop_details?: { type?: string; category?: string | null; explanation?: string | null } | null; served_model?: string };
           message?: { model?: string; usage?: AnthropicWireUsage };
           usage?: AnthropicWireUsage;
-          error?: { message?: string };
+          error?: { message?: string; type?: string };
         };
-        if (payload.error?.message) throw new Error(payload.error.message);
+        if (payload.error?.message) throw streamErrorEvent(payload.error.message, payload.error.type);
         if (event.name === "content_block_start") {
           activeBlockType = (payload as { content_block?: { type?: string } }).content_block?.type ?? null;
         }
@@ -807,7 +819,7 @@ export function createXaiChatCompletionsRuntime(apiKey: string, fetchImpl: typeo
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content ?? "";
@@ -871,7 +883,7 @@ export function createDeepSeekChatCompletionsRuntime(apiKey: string, fetchImpl: 
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length" || payload.choices?.[0]?.finish_reason === "insufficient_system_resource") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content
@@ -940,7 +952,7 @@ function createOpenAICompatibleChatCompletionsRuntime(
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content
@@ -1036,7 +1048,7 @@ export function createZaiChatCompletionsRuntime(apiKey: string, fetchImpl: typeo
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content
@@ -1107,7 +1119,7 @@ export function createXiaomiChatCompletionsRuntime(apiKey: string, fetchImpl: ty
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content
@@ -1193,7 +1205,7 @@ export function createMoonshotChatCompletionsRuntime(apiKey: string, fetchImpl: 
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content ?? "";
@@ -1217,8 +1229,8 @@ export function createMoonshotChatCompletionsRuntime(apiKey: string, fetchImpl: 
 // Automatic prompt caching, no cache key.
 //
 // A served-model echo in the provider's own wire vocabulary (the exact wire id,
-// or its repo basename — GMICloud reports "mimo-v2.5-pro" for
-// "XiaomiMiMo/MiMo-V2.5-Pro") is "served exactly what was requested": normalize
+// or its repo basename — GMICloud reports "mimo-v2.6-flash" for
+// "XiaomiMiMo/MiMo-V2.6-Flash") is "served exactly what was requested": normalize
 // it back to the catalog id so the transparency badge only flags REAL
 // substitutions. A router wire id (Fireworks kimi-k3-fast) echoes the model it
 // routed to; the catalog's WIRE_SERVED_EQUIVALENTS lists those expected echoes.
@@ -1270,8 +1282,8 @@ export function createFireworksChatCompletionsRuntime(apiKey: string, fetchImpl:
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: resolveMaxOutputTokens(input.modelId, input.maxOutputTokens, 8192),
-          // Kimi K3 has no dial (sampling fixed upstream; the catalog hides it): never forward a caller's value, a
-          // worker's 0 included. K2.6 keeps the caller's temperature.
+          // The caller's temperature, a worker's 0 included, unless the catalog entry says the model has no
+          // temperature dial (supportsTemperature: false); the Fireworks Kimi entries keep the dial.
           ...(model?.supportsTemperature !== false && input.temperature != null ? { temperature: input.temperature } : {}),
           ...(effort !== undefined ? { reasoning_effort: effort } : {}),
         }),
@@ -1296,7 +1308,7 @@ export function createFireworksChatCompletionsRuntime(apiKey: string, fetchImpl:
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content ?? "";
@@ -1363,7 +1375,7 @@ export function createGMICloudChatCompletionsRuntime(apiKey: string, fetchImpl: 
         if (payload.error?.message) throw new Error(payload.error.message);
         if (payload.model) servedModel = payload.model;
         if (payload.choices?.[0]?.finish_reason) stopReason = payload.choices[0].finish_reason ?? stopReason;
-        if (payload.choices?.[0]?.finish_reason === "length") outputTruncated = true;
+        if (payload.choices?.[0]?.finish_reason && classifyFinish("chat", payload.choices[0].finish_reason) === "truncated") outputTruncated = true;
         const delta = payload.choices?.[0]?.delta?.content;
         if (delta) callbacks.onDelta(delta);
         const reasoning = payload.choices?.[0]?.delta?.reasoning_content
@@ -1386,6 +1398,19 @@ function createCustomEndpointRuntime(endpoint: Pick<CustomEndpointSummary, "base
   return endpoint.apiFormat === "responses"
     ? createOpenAICompatibleResponsesRuntime(endpoint, fetchImpl, { stripUpstreamErrors: true })
     : createOpenAICompatibleChatCompletionsRuntime(endpoint, { stripUpstreamErrors: true }, fetchImpl);
+}
+
+/** An error event inside an Anthropic Messages stream, carrying the event's error type when it names one. */
+function streamErrorEvent(message: string, errorType?: string): Error {
+  return Object.assign(new Error(message), errorType ? { errorType } : {});
+}
+
+/**
+ * The subscription runner's word that the Claude sign-in it ran the turn under is missing or has expired: its stream's
+ * error event has the type "authentication_error". A caller that knows whose sign-in it was can say who must sign in.
+ */
+export function isSubscriptionSignInError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { errorType?: unknown }).errorType === "authentication_error");
 }
 
 /**
@@ -1443,7 +1468,7 @@ export function createRegistryChatRuntime(input: {
     xiaomi: input.xiaomiApiKey ? createXiaomiChatCompletionsRuntime(input.xiaomiApiKey, input.fetchImpl) : null,
     zai: input.zaiApiKey ? createZaiChatCompletionsRuntime(input.zaiApiKey, input.fetchImpl) : null,
   } as const;
-  if (!runtimes.anthropic && !runtimes["claude-code"] && !runtimes["codex-bridge"] && !runtimes.deepseek && !runtimes.fireworks && !runtimes.gmicloud && !runtimes.google && !runtimes.moonshot && !openaiResponses && !openaiChatCompletions && !runtimes.xai && !runtimes.xiaomi && !runtimes.zai) return null;
+  if (!openaiResponses && !openaiChatCompletions && !Object.values(runtimes).some(Boolean)) return null;
   return {
     async streamChat(payload, callbacks) {
       const model = getChatModel(payload.modelId);
@@ -1452,7 +1477,7 @@ export function createRegistryChatRuntime(input: {
         ? (model.supportsEffort ? openaiResponses : openaiChatCompletions)
         : runtimes[model.provider];
       if (!runtime) {
-        if (model.provider === "claude-code" || model.provider === "codex-bridge") throw new Error(SUBSCRIPTION_NOT_CONNECTED_MESSAGES[model.provider]);
+        if (model.provider in SUBSCRIPTION_NOT_CONNECTED_MESSAGES) throw new Error(SUBSCRIPTION_NOT_CONNECTED_MESSAGES[model.provider as keyof typeof SUBSCRIPTION_NOT_CONNECTED_MESSAGES]);
         throw new Error(`${model.provider} runtime is not configured`);
       }
       await runtime.streamChat(payload, callbacks);
@@ -1486,42 +1511,6 @@ export function createChatRuntimeWithCustomEndpoints(
   };
 }
 
-// The four image factories below are internal — callers go through
-// createRegistryImageRuntime (no external consumer imports them by name).
-function createOpenAIImageGenerationRuntime(apiKey: string, fetchImpl: typeof fetch = fetch): ImageGenerationRuntime {
-  return {
-    async generateImage(input) {
-      const response = await fetchImpl("https://api.openai.com/v1/images/generations", {
-        method: "POST",
-        signal: withTimeout(input.signal, IMAGE_TIMEOUT_MS),
-        headers: {
-          "authorization": `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "x-client-request-id": input.requestId,
-        },
-        body: JSON.stringify({
-          model: input.modelId,
-          prompt: input.prompt,
-          size: "1536x1024",
-          // The catalog names a model's own setting (GPT Image 2.5: "max"); "high" is
-          // GPT Image 2's top.
-          quality: getImageModel(input.modelId)?.quality ?? "high",
-        }),
-      });
-      if (!response.ok) {
-        throw await providerHttpError("openai image", response, { secret: apiKey });
-      }
-      const payload = await response.json() as { data?: Array<{ b64_json?: string }> };
-      const b64 = payload.data?.[0]?.b64_json;
-      if (!b64) throw new Error("openai image response missing image payload");
-      return {
-        mimeType: "image/png",
-        bytes: base64ToBytes(b64),
-      };
-    },
-  };
-}
-
 /**
  * Read an upstream error response body capped at `maxBytes` so a misbehaving
  * upstream can't pin RAM with a multi-MB error page. Cancels the reader on the
@@ -1548,6 +1537,20 @@ async function readBoundedErrorBody(response: Response, maxBytes = 16_384): Prom
   } catch { /* whatever we have is fine */ }
   try { await reader.cancel(); } catch { /* already closed */ }
   return parts.join("").slice(0, maxBytes);
+}
+
+const NORMAL_FINISH: Record<"chat" | "gemini", ReadonlySet<string>> = {
+  chat: new Set(["stop", "tool_calls", "function_call"]),
+  gemini: new Set(["STOP"]),
+};
+
+/**
+ * How a reply ended, from the finish value its dialect reported: "ok" for the dialect's normal ends, "truncated" for
+ * every other value (an output cap, a content filter, a recitation stop, a value this runtime does not know), so a
+ * reply a provider cut short is never stored as a finished one. Gemini's safety stops are thrown before this is asked.
+ */
+export function classifyFinish(dialect: "chat" | "gemini", reason: string): "ok" | "truncated" {
+  return NORMAL_FINISH[dialect].has(reason) ? "ok" : "truncated";
 }
 
 /**
@@ -1578,6 +1581,16 @@ export class ProviderHttpError extends Error {
  *  in-band SSE error payload, …). The classification hook for retryHelper. */
 export function getProviderHttpStatus(error: unknown): number | null {
   return error instanceof ProviderHttpError ? error.status : null;
+}
+
+/**
+ * The upstream HTTP status named by a stored error text that a ProviderHttpError wrote ("<provider> request failed
+ * with <status>"), or null when the text has no such prefix. Only the first match counts: it comes before the
+ * provider's own body, so digits inside the body ("1429102 tokens", a request id) are never read as a status.
+ */
+export function providerHttpStatusFromMessage(message: string | null | undefined): number | null {
+  const match = /\brequest failed with (\d{3})\b/.exec(message ?? "");
+  return match ? Number(match[1]) : null;
 }
 
 // Build the ProviderHttpError for a non-OK response: read the (bounded) body,
@@ -1989,161 +2002,6 @@ function extractMockWizardName(prompt: string) {
   return "Wizard Campaign";
 }
 
-function createXaiImageGenerationRuntime(apiKey: string, fetchImpl: typeof fetch = fetch): ImageGenerationRuntime {
-  return {
-    async generateImage(input) {
-      // Grok Imagine 2.0 takes a quality and an aspect ratio from its catalog entry; 1.0 is
-      // sent neither, as before.
-      const settings = getImageModel(input.modelId);
-      const response = await fetchImpl("https://api.x.ai/v1/images/generations", {
-        method: "POST",
-        signal: withTimeout(input.signal, IMAGE_TIMEOUT_MS),
-        headers: {
-          "authorization": `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "x-client-request-id": input.requestId,
-        },
-        body: JSON.stringify({
-          model: input.modelId,
-          prompt: input.prompt,
-          resolution: "2k",
-          ...(settings?.quality ? { quality: settings.quality } : {}),
-          ...(settings?.aspectRatio ? { aspect_ratio: settings.aspectRatio } : {}),
-        }),
-      });
-      if (!response.ok) {
-        throw await providerHttpError("xai image", response, { secret: apiKey });
-      }
-      const payload = await response.json() as { data?: Array<{ b64_json?: string; url?: string }> };
-      const item = payload.data?.[0];
-      if (!item) throw new Error("xai image response missing image payload");
-      if (item.b64_json) {
-        return {
-          mimeType: "image/jpeg",
-          bytes: base64ToBytes(item.b64_json),
-        };
-      }
-      if (item.url) {
-        const imageResponse = await fetchImpl(item.url, { signal: withTimeout(input.signal, IMAGE_TIMEOUT_MS) });
-        if (!imageResponse.ok) throw new Error(`xai image download failed with ${imageResponse.status}`);
-        return {
-          mimeType: imageResponse.headers.get("content-type") || "image/jpeg",
-          bytes: new Uint8Array(await imageResponse.arrayBuffer()),
-        };
-      }
-      throw new Error("xai image response missing image payload");
-    },
-  };
-}
-
-function createGoogleImageGenerationRuntime(apiKey: string, fetchImpl: typeof fetch = fetch): ImageGenerationRuntime {
-  return {
-    async generateImage(input) {
-      const imageSize = getImageModel(input.modelId)?.imageSize;
-      const response = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${input.modelId}:generateContent`, {
-        method: "POST",
-        signal: withTimeout(input.signal, IMAGE_TIMEOUT_MS),
-        headers: {
-          "content-type": "application/json",
-          "x-goog-api-key": apiKey,
-          "x-client-request-id": input.requestId,
-        },
-        body: JSON.stringify({
-          contents: [{
-            parts: [{ text: input.prompt }],
-          }],
-          generationConfig: {
-            imageConfig: {
-              aspectRatio: "16:9",
-              ...(imageSize ? { imageSize } : {}),
-            },
-          },
-        }),
-      });
-      if (!response.ok) {
-        throw await providerHttpError("google image", response, { secret: apiKey });
-      }
-      const payload = await response.json() as {
-        candidates?: Array<{
-          content?: {
-            parts?: Array<{
-              thought?: boolean;
-              inlineData?: { data?: string; mimeType?: string };
-              inline_data?: { data?: string; mime_type?: string };
-            }>;
-          };
-        }>;
-      };
-      // Gemini 3 Pro Image thinks before it draws, and Google documents interim images
-      // inside that thinking (parts marked `thought`). They are drafts, never the answer.
-      const part = payload.candidates?.[0]?.content?.parts?.find((item) => !item.thought && (item.inlineData?.data || item.inline_data?.data));
-      const inlineData = part?.inlineData ?? part?.inline_data;
-      if (!inlineData?.data) throw new Error("google image response missing image payload");
-      const mimeType = "mimeType" in inlineData ? inlineData.mimeType : "mime_type" in inlineData ? inlineData.mime_type : undefined;
-      return {
-        mimeType: mimeType ?? "image/png",
-        bytes: base64ToBytes(inlineData.data),
-      };
-    },
-  };
-}
-
-function createZaiImageGenerationRuntime(apiKey: string, fetchImpl: typeof fetch = fetch): ImageGenerationRuntime {
-  return {
-    async generateImage(input) {
-      const response = await fetchImpl("https://api.z.ai/api/paas/v4/images/generations", {
-        method: "POST",
-        signal: withTimeout(input.signal, IMAGE_TIMEOUT_MS),
-        headers: {
-          "authorization": `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "x-client-request-id": input.requestId,
-        },
-        body: JSON.stringify({
-          model: input.modelId,
-          prompt: input.prompt,
-          size: "1280x1280",
-        }),
-      });
-      if (!response.ok) {
-        throw await providerHttpError("zai image", response, { secret: apiKey });
-      }
-      const payload = await response.json() as { data?: Array<{ url?: string }> };
-      const url = payload.data?.[0]?.url;
-      if (!url) throw new Error("zai image response missing image payload");
-      const imageResponse = await fetchImpl(url, { signal: withTimeout(input.signal, IMAGE_TIMEOUT_MS) });
-      if (!imageResponse.ok) throw new Error(`zai image download failed with ${imageResponse.status}`);
-      return {
-        mimeType: imageResponse.headers.get("content-type") || "image/png",
-        bytes: new Uint8Array(await imageResponse.arrayBuffer()),
-      };
-    },
-  };
-}
-
-export function createRegistryImageRuntime(input: {
-  googleApiKey?: string;
-  openaiApiKey?: string;
-  xaiApiKey?: string;
-  zaiApiKey?: string;
-  fetchImpl?: typeof fetch;
-}): ImageGenerationRuntime | null {
-  const google = input.googleApiKey ? createGoogleImageGenerationRuntime(input.googleApiKey, input.fetchImpl) : null;
-  const openai = input.openaiApiKey ? createOpenAIImageGenerationRuntime(input.openaiApiKey, input.fetchImpl) : null;
-  const xai = input.xaiApiKey ? createXaiImageGenerationRuntime(input.xaiApiKey, input.fetchImpl) : null;
-  const zai = input.zaiApiKey ? createZaiImageGenerationRuntime(input.zaiApiKey, input.fetchImpl) : null;
-  if (!google && !openai && !xai && !zai) return null;
-  return {
-    async generateImage(payload) {
-      const model = getImageModel(payload.modelId);
-      if (!model) throw new Error("unsupported image model");
-      const runtime = model.provider === "google" ? google : model.provider === "openai" ? openai : model.provider === "xai" ? xai : model.provider === "zai" ? zai : null;
-      if (!runtime) throw new Error(`${model.provider} image runtime is not configured`);
-      return runtime.generateImage(payload);
-    },
-  };
-}
-
 function parseSseChunk(raw: string, currentEventName: string, currentDataLines: string[]) {
   let nextEventName = currentEventName;
   let nextDataLines = currentDataLines;
@@ -2253,7 +2111,6 @@ export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncGen
 // hang is caught far sooner by SSE_INACTIVITY_TIMEOUT_MS (10 min), and the user
 // can Stop at any time — this is only the last-resort backstop.
 const CHAT_STREAM_TIMEOUT_MS = 35 * 60 * 1000;
-const IMAGE_TIMEOUT_MS = 3 * 60 * 1000;
 // Per-read (bytes-stalled) inactivity ceiling — resets on every chunk, so it
 // bounds gaps BETWEEN bytes, not the total turn. Kept generous (well above the
 // slowest known first-token latency) so it only fires on a genuinely dead
@@ -2544,10 +2401,6 @@ function resolveMaxOutputTokens(modelId: string, explicit: number | null | undef
     return cap != null ? Math.min(explicit, cap) : explicit;
   }
   return cap ?? fallback;
-}
-
-function base64ToBytes(value: string) {
-  return Uint8Array.from(Buffer.from(value, "base64"));
 }
 
 export { parseFirstJson } from "./extractJson";

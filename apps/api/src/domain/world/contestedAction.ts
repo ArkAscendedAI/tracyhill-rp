@@ -5,8 +5,7 @@ import type { ContestedOutcome } from "./adversarialWorldRepository";
 import { headAndTail, scanJsonObject } from "./worldStateExtraction";
 
 /**
- * Contested actions — the PRODUCER for resolveContested.
- * Adversarial World phase 7.
+ * Contested actions — the PRODUCER for resolveContested (Adversarial World).
  *
  * ─── THE ARCHITECTURAL POINT ─────────────────────────────────────────────────
  *
@@ -20,12 +19,12 @@ import { headAndTail, scanJsonObject } from "./worldStateExtraction";
  *     → the outcome is injected as a constraint the turn must render
  *
  * One pass. The render model never sees a choice point — it is told what happened
- * and writes it. That is the whole mechanism: models are documented fudging rolls
- * and retconning defeats, so the model must not be holding the dice.
+ * and writes it. That is the whole mechanism: a model that holds the dice tends
+ * to fudge rolls and retcon defeats, so the model must not be holding them.
  *
  * NPC-initiated contests come free from the antagonist-intent pass, which already
  * authors "what does she do, by what means" — see runAntagonistIntent's `contest`
- * field. Phases 2 and 3 compose.
+ * field.
  *
  * ─── AUTHORITY TRANSFER (the reason the framing matters) ──────────────────────
  *
@@ -38,7 +37,7 @@ import { headAndTail, scanJsonObject } from "./worldStateExtraction";
  *
  * Bias direction on the classifier is favourable: a biased reader UNDER-detects
  * contests, and a missed contest just means the turn resolves the way it would
- * have before phase 7.
+ * have without this pass.
  */
 
 export type ContestKind = "physical" | "social" | "stealth" | "deception";
@@ -121,7 +120,7 @@ export function baseTargetFor(contest: ClassifiedContest): number {
 
 /**
  * Classify the player's turn. Never throws — a failure means the turn resolves
- * without a contest, which is the pre-phase-7 behaviour.
+ * without a contest.
  */
 export async function classifyContestedAction(input: {
   runtime: ChatRuntime | null;
@@ -178,6 +177,7 @@ export async function classifyContestedAction(input: {
     }, {
       onStart: () => {},
       onDelta: (delta) => { text += delta; },
+      onReset: () => { text = ""; },
       onThinkingDelta: () => {},
       onComplete: (result) => {
         usage = { modelId, inputTokens: result.usage.inputTokens ?? 0, outputTokens: result.usage.outputTokens ?? 0 };
@@ -228,8 +228,7 @@ export function buildContestedBlock(input: {
 
 // NPC-side contests are rendered INSIDE <antagonist_intent> (antagonistIntent.ts),
 // one line per intent, so the turn is never handed "carry this out" and "this
-// failed" as two competing blocks. The standalone `buildNpcContestedBlock` that
-// used to live here had no caller but its own test and was removed 2026-09-02.
+// failed" as two competing blocks.
 
 /**
  * Standing modifiers for social contests. Trust makes persuasion easier, grudge

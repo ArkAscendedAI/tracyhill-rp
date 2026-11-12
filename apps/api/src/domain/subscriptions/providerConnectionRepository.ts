@@ -1,9 +1,15 @@
 import { and, eq } from "drizzle-orm";
 
-import { providerConnections, serverSubscriptionConnections, type DatabaseClient } from "@tracyhill-rp/db";
-import type { SubscriptionConnectionStatus, SubscriptionProvider } from "@tracyhill-rp/contracts";
+import { providerConnections, serverSubscriptionConnections, subscriptionLinks, users, type DatabaseClient } from "@tracyhill-rp/db";
+import { SUBSCRIPTION_PROVIDERS, type SubscriptionConnectionStatus, type SubscriptionProvider } from "@tracyhill-rp/contracts";
 
 export type ProviderConnectionRow = typeof providerConnections.$inferSelect;
+
+/** The account whose sign-in serves another account for one provider. */
+export type SubscriptionLink = { sourceUserId: string; sourceUsername: string };
+
+/** A linked provider as the status responses show it: the source account's name and its connection. */
+export type LinkedSignIn = { sourceUsername: string; sourceRow: ProviderConnectionRow | undefined };
 
 export type ProviderConnectionPatch = {
   status: SubscriptionConnectionStatus;
@@ -72,6 +78,38 @@ export class ProviderConnectionRepository {
   delete(userId: string, provider: SubscriptionProvider) {
     this.db.delete(providerConnections)
       .where(and(eq(providerConnections.userId, userId), eq(providerConnections.provider, provider)))
+      .run();
+  }
+
+  /** The account whose sign-in serves this one for the provider, when an operator linked them. */
+  linkFor(userId: string, provider: SubscriptionProvider): SubscriptionLink | undefined {
+    return this.db.select({ sourceUserId: subscriptionLinks.sourceUserId, sourceUsername: users.username })
+      .from(subscriptionLinks)
+      .innerJoin(users, eq(users.id, subscriptionLinks.sourceUserId))
+      .where(and(eq(subscriptionLinks.userId, userId), eq(subscriptionLinks.provider, provider)))
+      .get();
+  }
+
+  /** Every linked provider of the account, with the source account's connection, for the status responses. */
+  linkedSignIns(userId: string): Partial<Record<SubscriptionProvider, LinkedSignIn>> {
+    const linked: Partial<Record<SubscriptionProvider, LinkedSignIn>> = {};
+    for (const provider of SUBSCRIPTION_PROVIDERS) {
+      const link = this.linkFor(userId, provider);
+      if (link) linked[provider] = { sourceUsername: link.sourceUsername, sourceRow: this.find(link.sourceUserId, provider) };
+    }
+    return linked;
+  }
+
+  setLink(userId: string, provider: SubscriptionProvider, sourceUserId: string, now = new Date().toISOString()) {
+    this.db.insert(subscriptionLinks).values({ userId, provider, sourceUserId, createdAt: now }).onConflictDoUpdate({
+      target: [subscriptionLinks.userId, subscriptionLinks.provider],
+      set: { sourceUserId, createdAt: now },
+    }).run();
+  }
+
+  removeLink(userId: string, provider: SubscriptionProvider) {
+    this.db.delete(subscriptionLinks)
+      .where(and(eq(subscriptionLinks.userId, userId), eq(subscriptionLinks.provider, provider)))
       .run();
   }
 }

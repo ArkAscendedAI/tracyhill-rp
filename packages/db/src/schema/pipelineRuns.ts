@@ -27,4 +27,5 @@ export const pipelineRuns = sqliteTable("pipeline_runs", {
 }, (table) => ({
   campaignIdx: index("idx_pipeline_runs_campaign").on(table.campaignId),
   kindStatusIdx: index("idx_pipeline_runs_kind_status").on(table.kind, table.status),
+  statusPriorityIdx: index("idx_pipeline_runs_status_priority").on(table.status, table.priority, table.requestedAt),
 }));

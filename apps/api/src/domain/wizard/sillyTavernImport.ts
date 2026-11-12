@@ -30,13 +30,13 @@ export type PreparedSillyTavernImport = {
  * character's example lines are written "{{char}}: …"). Any other macro stays as written.
  */
 export function resolveSillyTavernNames(text: string, names: { user: string; char: string }): string {
-  const out = text.replace(/\{\{\s*user\s*\}\}/gi, names.user).replace(/<USER>/g, names.user);
+  const out = text.replace(/\{\{\s*user\s*\}\}/gi, () => names.user).replace(/<USER>/g, () => names.user);
   return names.char.trim() ? fillCharMacro(out, names.char) : out;
 }
 
 /** {{char}} (and the legacy <BOT>/<CHAR>) filled in with one name. */
 export function fillCharMacro(text: string, name: string): string {
-  return text.replace(/\{\{\s*char\s*\}\}/gi, name).replace(/<(?:BOT|CHAR)>/g, name);
+  return text.replace(/\{\{\s*char\s*\}\}/gi, () => name).replace(/<(?:BOT|CHAR)>/g, () => name);
 }
 
 /** The macros a text still carries after names are resolved ({{random::a::b}}, {{time}}, an unresolved {{char}}). */
@@ -86,7 +86,7 @@ export function prepareSillyTavernImport(json: unknown, names: { playerCharacter
     };
     entries.push({
       index,
-      // A title can carry an author's spacing ("Borchi guild      *change key…*"); one space keeps it readable as a name.
+      // A title can carry an author's spacing ("Harbor guild      (draft)"); one space keeps it readable as a name.
       title: resolve(row.name).replace(/\s+/g, " ").trim(),
       content: resolve(row.content),
       keys: (JSON.parse(row.keys ?? "[]") as string[]).map(resolve),
@@ -95,6 +95,7 @@ export function prepareSillyTavernImport(json: unknown, names: { playerCharacter
       position: row.position ?? "before_main",
       insertionOrder: row.insertionOrder ?? 100,
       scanDepth: row.scanDepth ?? 4,
+      scanDepthOverride: row.scanDepthOverride === 1,
       activation,
       group: row.tag ?? null,
     });

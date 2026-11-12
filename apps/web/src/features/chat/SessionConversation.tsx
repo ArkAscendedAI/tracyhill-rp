@@ -1,14 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import type { ChatMessage, PromptTemplate, SceneOutlineEntry, SessionDetailResponse, SessionStats, SessionSummary } from "@tracyhill-rp/contracts";
-import { IMAGE_MODELS, composerEffortOnWire, estimateCacheSavingsUsd, estimateUsageCostUsd, getChatModel, supportsOpenAIFastMode, wireChatModelId } from "@tracyhill-rp/model-catalog";
+import { effectiveWindowDial, modelTurnBudget, type ChatMessage, type ChatStreamEvent, type PromptTemplate, type SceneOutlineEntry, type SessionDetailResponse, type SessionStats, type SessionSummary } from "@tracyhill-rp/contracts";
+import { composerEffortOnWire, estimateCacheSavingsUsd, estimateUsageCostUsd, getChatModel, getPricingModel, supportsOpenAIFastMode, wireChatModelId } from "@tracyhill-rp/model-catalog";
 
 import { ApiError } from "../../shared/api/client";
+import { cancelJob, followJob, isAbortError, listJobs } from "../../shared/api/jobs";
 import { useRollOverride } from "./useRollOverride";
 import { renderMarkdown, attachCodeBlockCopyHandlers } from "../../shared/markdown/renderMarkdown";
 import { NumericInput } from "../../shared/ui/NumericInput";
 import { EngineSettingsDialog } from "./EngineSettingsDialog";
+import { SwitchPerspectiveDialog } from "./SwitchPerspectiveDialog";
 import { Popover } from "../../shared/ui/Popover";
 
 import {
@@ -18,12 +20,11 @@ import {
   getMessageContextSnapshot,
   getSceneOutline,
   getSessionDetail,
-  generateSessionImage,
   isChatChangedRefusal,
   regenerateMessageStream,
   reconcileMessageRange,
   refreshMessageRange,
-  resolveSceneValidation,
+  startSceneResolveJob,
   stopSessionResponse,
   streamSessionResponse,
   switchMessageVariant,
@@ -32,6 +33,7 @@ import {
 } from "./chatApi";
 import {
   SPOTLIGHT_PENDING_PREFIX,
+  applyStreamTextEvent,
   buildSpotlightPendingLabel,
   createEmptySessionStreamState,
   isPendingPromptPersisted,
@@ -47,9 +49,13 @@ import {
   updatePromptTemplate,
 } from "../templates/templateApi";
 import { buildAvailableChatModels, getProviderKeys, getSavedChatModel } from "../auth/providerKeyApi";
-import { enqueueWizardRun, getActiveWizardRuns } from "../wizard/wizardApi";
+import { enqueueWizardRun, getActiveWizardRuns, getWizardDocument } from "../wizard/wizardApi";
+import { CampaignDocument, WithCampaignDocument } from "../wizard/CampaignDocument";
+import { dockedDocumentNow, useDockedDocument } from "../wizard/useDockedDocument";
+import { documentSummary, lookupsRunning } from "../wizard/wizardDocumentView";
 import { updateSession } from "../workspace/workspaceApi";
 import { useCampaigns } from "../campaigns/useCampaigns";
+import { CampaignLinkSelect, campaignLinkChoices, linkCampaignButton } from "../campaigns/campaignLink";
 import { enqueueRecap, getAuditFindings, getRecapStatus } from "../pipeline/pipelineApi";
 import { AuditFindingsDialog } from "../pipeline/AuditFindingsDialog";
 import { CampaignAuditDialog } from "../pipeline/CampaignAuditDialog";
@@ -61,8 +67,9 @@ import { getWorldStatus } from "../world/worldApi";
 import { ScheduledBeatsList } from "../world/ScheduledBeatsList";
 import { WorldClockLine } from "../world/WorldClockLine";
 import { WorldTickDialog } from "../world/WorldTickDialog";
-import { useSessionDetail } from "./useSessionDetail";
-import { autoRegenReplay, describeSkippedAutoRegen, describeUnreadableSpotlightReplay, resolveAutoRegenTarget } from "./sceneResolution";
+import { installSessionDetail, useSessionDetail } from "./useSessionDetail";
+import { SCENE_RESOLVE_PICK_UP_TEXT, autoRegenReplay, describeSkippedAutoRegen, describeUnreadableSpotlightReplay, resolveAutoRegenTarget, sceneResolvePickUp, type SceneResolvePickUp } from "./sceneResolution";
+import { cutTargetLabel, deleteTargetLabel, messageReplay, messageRoleLabel, sceneEditable } from "./messageRole";
 import { resolveDisplayedContextSettings } from "./contextSettingsDisplay";
 import {
   GAP_FILL_FAILED_TEXT,
@@ -84,16 +91,21 @@ import { ATTIRE_NONE_TEXT, AUTO_REGEN_OLDER_REPLY_HINT } from "./chatCopy";
 import { ContextPreviewContent } from "./ContextPreviewContent";
 import { SceneEditForm } from "./SceneEditForm";
 import { sceneEditAfterSave, sceneEditFields, sceneEditPayload, sceneEditProblem, type SceneEditFields, type SceneEditPayload, type SceneEditResult } from "./sceneEdit";
-import { ATTIRE_DESCRIPTION_MAX, MESSAGE_EDIT_MAX, PROMPT_TEMPLATE_CONTENT_MAX, PROMPT_TEMPLATE_NAME_MAX, imagePromptProblem } from "./chatInputLimits";
+import { ATTIRE_DESCRIPTION_MAX, MESSAGE_EDIT_MAX, PROMPT_TEMPLATE_CONTENT_MAX, PROMPT_TEMPLATE_NAME_MAX } from "./chatInputLimits";
 import { SceneOutlineContent } from "./SceneOutlineContent";
 import { ThreadsContent, parseThreadTracker } from "./ThreadsContent";
 import { RECAP_QUEUED_TOAST, StorySoFarSection } from "./StorySoFarSection";
 import { chipContextEmptyText, chipContextSource, contextPreviewTitle, liveContextView, newestReplyId, snapshotContextView, type ContextPreviewView, type ContextReply } from "./contextPreviewView";
 import { resolveSpotlightChoice } from "./spotlightChoice";
-import { addCosts, describeMessageCostBasis, describeSessionCostBasis, sessionOverheadCost } from "./costEstimates";
+import { replayAfterCut, streamStops } from "./streamStops";
+import { presentInScene as presentInSceneOf, sanitizeCharacterName } from "./sceneNames";
+import { FINDINGS_UNREAD_TITLE, findingsChipState } from "./findingsChip";
+import { TRANSCRIPT_STALE_TEXT, TRANSCRIPT_UNREAD_LABEL, transcriptRead } from "./transcriptRead";
+import { QueryError } from "../../shared/ui/QueryError";
+import { addCosts, describeMessageCostBasis, describeSessionCostBasis, describeUnpriced, sessionOverheadCost, unpricedCountsOf, unpricedSuffix } from "./costEstimates";
 import { describeAlwaysOnThinking, describeFastTurn } from "./dialLabels";
 import { attachmentContentProblem, describeDroppedAttachments, isEnterKey, mergeAttachments } from "./composerInput";
-import { composerRestoreStash, failedSendRestore, spotlightFieldsAfterRestore, type FailedSendRestore } from "./composerRestore";
+import { spotlightFieldsAfterRestore, type ChatDraftStore, type FailedSendRestore } from "./composerRestore";
 import { removalAfterFailure, replayTextLost, rowStillThere } from "./replayRestore";
 import { showTemperatureControlFor } from "./temperatureGate";
 import { buildChatModelGroups } from "./chatModelGroups";
@@ -103,6 +115,7 @@ import { describeNotifyUnavailable, isNotifyOnCompleteEnabled, notifyTurnComplet
 import { getCharacterAttire, updateCharacterAttire } from "./characterAttireApi";
 import { Icon } from "../../shared/ui/Icon";
 import { Dialog } from "../../shared/ui/Dialog";
+import { ElapsedTimer } from "../../shared/ui/ElapsedTimer";
 import { cutPlan, messagesPhrase } from "./truncateGuard";
 
 type SessionConversationProps = {
@@ -112,6 +125,10 @@ type SessionConversationProps = {
   onOpenDrives?: (campaignId: string, character?: string) => void;
   /** The signed-in user is an admin: the Engine dialog's adversarial-world rows are editable. */
   isAdmin: boolean;
+  /** The campaigns that already have a live session: Link to Campaign shows them but does not offer them. */
+  campaignIdsWithSession: ReadonlySet<string>;
+  /** The shell's composer drafts, one per session: this composer starts from its session's and writes every change back. */
+  drafts: ChatDraftStore;
 };
 
 type MessageListActions = {
@@ -130,38 +147,50 @@ type MessageListActions = {
 // NOTE: AppShell mounts this component with `key={activeSession.id}`, and that
 // remount is LOAD-BEARING — every piece of instance state below (draft, search,
 // edit/confirm dialogs, windowing buffers, the localStorage-seeded rollOverride
-// initializer, the stash consumption above) assumes `session.id` never changes
+// initializer, the draft read from the shell's store) assumes `session.id` never changes
 // for a mounted instance. There is deliberately no "reset on session switch"
 // effect any more (it could only ever run once, at mount).
-export function SessionConversation({ session, streamState, updateSessionStream, onOpenDrives, isAdmin }: SessionConversationProps) {
+export function SessionConversation({
+  session,
+  streamState,
+  updateSessionStream,
+  onOpenDrives,
+  isAdmin,
+  campaignIdsWithSession,
+  drafts,
+}: SessionConversationProps) {
   const queryClient = useQueryClient();
   const detail = useSessionDetail(session.id);
-  const [draft, setDraft] = useState(() => composerRestoreStash.get(session.id)?.draft ?? "");
-  const [attachments, setAttachments] = useState<ComposerAttachmentInput[]>(() => composerRestoreStash.get(session.id)?.attachments ?? []);
+  const [draft, setDraft] = useState(() => drafts.get(session.id).draft);
+  const [attachments, setAttachments] = useState<ComposerAttachmentInput[]>(() => drafts.get(session.id).attachments);
   // Mirror of `attachments` for the async add paths (paste / file picker /
   // template): they finish after an await, when the render-time closure may be
   // stale. The state itself is updated through the updater form; the ref only
   // feeds the "N files not added" toast.
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
-  // Whether THIS instance is still mounted — decides between setState and the
-  // stash when a send's finally block runs after a session switch.
+  // Whether THIS instance is still mounted (late async work checks it before touching local state).
   const mountedRef = useRef(false);
+  // The scene resolutions this instance follows; leaving the session stops following them (the jobs run on, and a
+  // missed regenerate is offered when the session is opened again).
+  const resolveFollowsRef = useRef(new Set<AbortController>());
   useEffect(() => {
     mountedRef.current = true;
-    composerRestoreStash.delete(session.id);
-    return () => { mountedRef.current = false; };
+    const follows = resolveFollowsRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const follow of follows) follow.abort();
+      follows.clear();
+    };
   }, [session.id]);
   // Owner roll override (🎲 next to Send): default off, applies to the NEXT
   // turn-generating action (send OR regenerate), and disarms after it succeeds —
   // a persistent god-mode left on by accident would silently defeat the whole
   // adversarial layer. The ARMED state is persisted per-session in localStorage:
-  // it must survive page reloads and remounts, because an armed override that
-  // silently disarms is how an unprotected turn went out seven seconds
-  // after a reload on 2026-08-01 (the state lived only in React memory). On
-  // failure it stays armed alongside the restored draft.
+  // it must survive page reloads and remounts, because an override held only in
+  // React memory would disarm silently on a reload and the next turn would go
+  // out without it. On failure it stays armed alongside the restored draft.
   const { armed: rollOverride, setArmed: setRollOverride, getOwner: getRollArmOwner, consume: consumeRollOverride } = useRollOverride(session.id);
-  const [generatingImage, setGeneratingImage] = useState(false);
   const [startingWizardRun, setStartingWizardRun] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
@@ -184,7 +213,6 @@ export function SessionConversation({ session, streamState, updateSessionStream,
   const [confirmingRemoval, setConfirmingRemoval] = useState<null | { count: number; action: string }>(null);
   const removalAnswerRef = useRef<((confirmed: boolean) => void) | null>(null);
   const [confirmingTemplateDelete, setConfirmingTemplateDelete] = useState<PromptTemplate | null>(null);
-  const [imageModelId, setImageModelId] = useState(IMAGE_MODELS[0]?.id ?? "gpt-image-2");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelMenuProvider, setModelMenuProvider] = useState<string | null>(null);
   const [localSearchOpen, setLocalSearchOpen] = useState(false);
@@ -201,13 +229,28 @@ export function SessionConversation({ session, streamState, updateSessionStream,
   const [findingsDialogOpen, setFindingsDialogOpen] = useState(false);
   const [castPopoverOpen, setCastPopoverOpen] = useState(false);
   const [spotlightMenuOpen, setSpotlightMenuOpen] = useState(false);
-  // A hand-off that failed after a switch away waits in the stash with the composer text.
-  const [spotlightChar, setSpotlightChar] = useState(() => composerRestoreStash.get(session.id)?.spotlight?.characterName ?? "");
-  const [spotlightSteer, setSpotlightSteer] = useState(() => composerRestoreStash.get(session.id)?.spotlight?.steer ?? "");
+  // The spotlight popover's fields are part of the session's draft, with the composer text.
+  const [spotlightChar, setSpotlightChar] = useState(() => drafts.get(session.id).spotlight.characterName);
+  const [spotlightSteer, setSpotlightSteer] = useState(() => drafts.get(session.id).spotlight.steer);
   // Mirror of the popover's fields for a failed hand-off's restore, which runs after an await.
   const spotlightFieldsRef = useRef({ characterName: spotlightChar, steer: spotlightSteer });
   spotlightFieldsRef.current = { characterName: spotlightChar, steer: spotlightSteer };
+  // Every change to the composer goes back to the shell's store, so a session switch and back finds it.
+  useEffect(() => {
+    drafts.save(session.id, { draft, attachments, spotlight: { characterName: spotlightChar, steer: spotlightSteer } });
+  }, [drafts, session.id, draft, attachments, spotlightChar, spotlightSteer]);
+  // While mounted, this composer takes its session's failed-send restores; never over text typed since.
+  useEffect(() => drafts.mount(session.id, (restore) => {
+    setDraft((current) => (current ? current : restore.draft));
+    setAttachments((current) => (current.length > 0 ? current : restore.attachments));
+    if (restore.spotlight) {
+      const fields = spotlightFieldsAfterRestore(spotlightFieldsRef.current, restore.spotlight);
+      setSpotlightChar(fields.characterName);
+      setSpotlightSteer(fields.steer);
+    }
+  }), [drafts, session.id]);
   const [worldDialogOpen, setWorldDialogOpen] = useState(false);
+  const [perspectiveDialogOpen, setPerspectiveDialogOpen] = useState(false);
   const [beatsPopoverOpen, setBeatsPopoverOpen] = useState(false);
   const [scenesPopoverOpen, setScenesPopoverOpen] = useState(false);
   const [sceneSearch, setSceneSearch] = useState("");
@@ -233,6 +276,9 @@ export function SessionConversation({ session, streamState, updateSessionStream,
   const beatsChipRef = useRef<HTMLButtonElement | null>(null);
   const scenesChipRef = useRef<HTMLButtonElement | null>(null);
   const [auditDialogOpen, setAuditDialogOpen] = useState(false);
+  // The scene resolution running from this page (its Cancel), and a missed regenerate the person dismissed.
+  const [resolvingJob, setResolvingJob] = useState<{ messageId: string; jobId: string } | null>(null);
+  const [pickUpDismissed, setPickUpDismissed] = useState<string | null>(null);
   const [sendError, setSendError] = useState("");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const messageRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -258,8 +304,12 @@ export function SessionConversation({ session, streamState, updateSessionStream,
   // stream open while the scene validator runs (seconds to tens of seconds),
   // and the composer used to stay locked with a stuck Stop button for all of it.
   const sending = streamState.sending && !streamState.completed;
+  // While a reply streams the conversation holds still: no edits, cuts or settings changes until it lands.
+  const conversationBusy = sending;
   const stopping = sending && streamState.stopRequested;
   const visibleError = streamState.error || sendError;
+  // A failed first read shows the failure with Retry, never the new-session empty state, and Send waits for a read.
+  const transcriptState = transcriptRead(detail);
 
   // --- Transcript windowing ---
   // The detail query only carries the newest window; older windows the user has
@@ -335,6 +385,20 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     enabled: isWizardSession,
     refetchInterval: (query) => query.state.data?.runs.some((run) => run.status === "queued" || run.status === "running") ? 250 : false,
   });
+  // The wizard session's campaign document, read again after each reply and every few seconds while a lookup runs.
+  const wizardDocument = useQuery({
+    queryKey: ["wizard-document", session.id],
+    queryFn: () => getWizardDocument(session.id),
+    enabled: isWizardSession,
+    refetchInterval: (query) => (lookupsRunning(query.state.data?.document) ? 3000 : false),
+  });
+  // On a wide window the document sits open beside the conversation, and it follows the window across that width;
+  // narrower, it opens as a dialog on request.
+  const documentDocked = useDockedDocument();
+  const [wizardDocumentShown, setWizardDocumentShown] = useState(dockedDocumentNow);
+  useEffect(() => {
+    setWizardDocumentShown(documentDocked);
+  }, [documentDocked]);
   const promptTemplates = useQuery({
     queryKey: ["prompt-templates"],
     queryFn: getPromptTemplates,
@@ -349,6 +413,8 @@ export function SessionConversation({ session, streamState, updateSessionStream,
   // Contract defaults, then the override on the contract's chat-model dial list, then
   // the session's overrides — the engine's own resolution order (contextSettingsDisplay.ts).
   const resolvedContextSettings = useMemo(() => resolveDisplayedContextSettings(session.contextOverrides, defaultModelOverride), [session.contextOverrides, defaultModelOverride]);
+  // With perspective switching on, the composer names the character played (the first player character name).
+  const playedCharacter = resolvedContextSettings.playerCharacterKeys?.[0]?.trim() || null;
   const localSearchNeedle = localSearchQuery.trim().toLocaleLowerCase();
   // The user message is persisted server-side as soon as the stream request lands,
   // so any session-detail refetch mid-stream (window-focus refetch, scene-validation
@@ -391,7 +457,6 @@ export function SessionConversation({ session, streamState, updateSessionStream,
         content: attachment.content,
         createdAt: new Date().toISOString(),
       })),
-      generatedImages: [],
     }] : []),
     ...(streamState.streamingText || streamState.streamingThinking ? [{
       id: "pending-assistant",
@@ -416,7 +481,6 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       attachments: [],
-      generatedImages: [],
     }] : []),
   ], [messages, streamState.pendingPrompt, streamState.pendingAttachments, streamState.streamingText, streamState.streamingThinking, pendingAlreadyPersisted, session.id, session.modelId]);
   // Scene-bearing messages were excluded from match count/navigation while
@@ -428,14 +492,20 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       .map((message) => message.id)
     : [], [renderedMessages, localSearchNeedle]);
   const activeSearchMessageId = localSearchMatches.length ? localSearchMatches[activeSearchIndex] ?? localSearchMatches[0] ?? null : null;
+  // Ready when the campaign document has every required section; the interview's marker still counts, for a
+  // conversation from before the document.
   const wizardReady = isWizardSession && (
-    messages.some((message) => message.role === "assistant" && message.content.includes("[WIZARD_READY]"))
+    wizardDocument.data?.ready === true
+    || messages.some((message) => message.role === "assistant" && message.content.includes("[WIZARD_READY]"))
     || (streamState.streamingText?.includes("[WIZARD_READY]") ?? false)
   );
   const wizardRun = isWizardSession
     ? activeWizardRuns.data?.runs.find((run) => run.review.wizardSessionId === session.id && !run.approvedAt) ?? null
     : null;
   const campaignsQuery = useCampaigns();
+  // A campaign has one session: a campaign that already has a live one is listed, disabled.
+  const campaignChoices = campaignLinkChoices(campaignsQuery.data?.campaigns ?? [], campaignIdsWithSession);
+  const linkButton = linkCampaignButton(campaignChoices);
   const [linkingCampaign, setLinkingCampaign] = useState(false);
   const linkCampaignMutation = useMutation({
     mutationFn: (campaignId: string) => updateSession(session.id, { campaignId }),
@@ -462,6 +532,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     },
   });
   const recapMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: () => enqueueRecap(session.campaignId!, session.id),
     onSuccess: () => {
       emitGlobalToast(RECAP_QUEUED_TOAST, "info");
@@ -518,8 +589,9 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     refetchInterval: (query) => (query.state.data?.processing ? 4000 : 60000),
     refetchIntervalInBackground: true,
   });
-  const findingsOpenCount = auditFindingsQuery.data?.openCount ?? 0;
-  const findingsProcessing = auditFindingsQuery.data?.processing ?? false;
+  const findingsChip = findingsChipState(auditFindingsQuery);
+  const findingsOpenCount = findingsChip.openCount;
+  const findingsProcessing = findingsChip.processing;
   // Living World — Cast chip: drive sheets for the current campaign, shown for the
   // characters present in the latest scene (agenda visibility without scrolling).
   const drivesQuery = useQuery({
@@ -528,19 +600,18 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     enabled: !!session.campaignId && !isWizardSession,
     refetchInterval: 60000,
   });
-  const presentInScene = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const raw = messages[i]?.sceneData;
-      if (!raw) continue;
-      try {
-        const s = JSON.parse(raw) as { present?: string[]; presentUnaware?: string[] };
-        const present = (s.present ?? []).filter(Boolean);
-        const unaware = (s.presentUnaware ?? []).filter((n) => n && !present.includes(n));
-        return { present, unaware };
-      } catch { /* keep scanning older scenes */ }
-    }
-    return { present: [] as string[], unaware: [] as string[] };
-  }, [messages]);
+  // As names ("Ryn", not "Ryn (unconscious)"): the drive sheets, the spotlight and the server key on the name.
+  const presentInScene = useMemo(() => presentInSceneOf(messages), [messages]);
+  // A scene resolution that ended while this session was not open never ran its regenerate: offer it once.
+  const sceneResolveJobs = useQuery({
+    queryKey: ["scene-resolve-jobs", session.id],
+    queryFn: () => listJobs({ kind: "scene-resolve", sessionId: session.id }),
+    enabled: !isWizardSession,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const missedRegen = resolvingJob ? null : sceneResolvePickUp(sceneResolveJobs.data ?? [], messages, resolvedContextSettings.sceneValidatorAutoRegen, Date.now());
+  const missedRegenShown = missedRegen && missedRegen.messageId !== pickUpDismissed ? missedRegen : null;
   // Living World: world clock + scheduled beats for the campaign.
   const worldStatusQuery = useQuery({
     queryKey: ["world-status", session.campaignId],
@@ -603,10 +674,12 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     reasoningTokens: sessionStats.reasoningTokens,
   } : sumMessageUsage(messages), [sessionStats, messages]);
   const overheadCost = useMemo(() => sessionOverheadCost(sessionStats, messages, rollingDiffOverhead), [sessionStats, messages, rollingDiffOverhead]);
+  // Calls the server could not price (a model no longer in the catalog): the figure says it leaves them out.
+  const unpricedCounts = unpricedCountsOf(sessionStats);
   const estimatedCost = useMemo(() => addCosts(sessionStats ? sessionStats.messageCost : sumMessageCost(messages, session.cacheTtl), overheadCost), [sessionStats, messages, session.cacheTtl, overheadCost]);
   const cacheHitRate = useMemo(() => calculateCacheHitRate(usageTotals), [usageTotals]);
   const cacheSavings = useMemo(() => sessionStats ? sessionStats.cacheSavings : calculateCacheSavings(messages, session.cacheTtl), [sessionStats, messages, session.cacheTtl]);
-  const estimatedContextTokens = useMemo(() => estimateSessionContextTokens(messages, campaign, campaign ? resolvedContextSettings.contextBudgetTokens : undefined, sessionStats, hasOlder), [messages, campaign, resolvedContextSettings.contextBudgetTokens, sessionStats, hasOlder]);
+  const estimatedContextTokens = useMemo(() => estimateSessionContextTokens(messages, campaign, campaign ? effectiveWindowDial(resolvedContextSettings.contextBudgetTokens, modelTurnBudget(selectedModel)) : undefined, sessionStats, hasOlder), [messages, campaign, resolvedContextSettings.contextBudgetTokens, selectedModel, sessionStats, hasOlder]);
   const contextWarning = useMemo(() => buildContextLimitWarning(selectedModel, estimatedContextTokens), [selectedModel, estimatedContextTokens]);
   const contextMetrics = useMemo(() => computeContextMetrics(messages, campaign, sessionStats), [messages, campaign, sessionStats]);
   const chatModelGroups = useMemo(() => buildChatModelGroups(availableChatModels), [availableChatModels]);
@@ -833,7 +906,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
 
   const syncDetail = async (sessionId: string, next: Awaited<ReturnType<typeof updateChatMessage>>, generation: number) => {
     if (generation !== messageMutationGenerationRef.current) return;
-    queryClient.setQueryData(["session-detail", sessionId], next);
+    if (!await installSessionDetail(queryClient, sessionId, next, () => generation === messageMutationGenerationRef.current)) return;
     await refreshLoadedHistory(generation);
     await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
   };
@@ -872,24 +945,13 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     if (preview.dropped > 0) emitGlobalToast(describeDroppedAttachments(preview.dropped), "info");
   };
 
-  // Hand a failed send's text back to the composer — this instance when it is
-  // still mounted, the module stash for the session's next mount otherwise.
-  // Never overwrites text the user has typed since the send cleared it.
-  // A spotlight hand-off goes back to the popover the same way.
+  // Hand a failed send's text back to the composer: the session's mounted
+  // composer when there is one (this instance, or a later mount of the same
+  // session), its stored draft otherwise. Never overwrites text the user has
+  // typed since the send cleared it. A spotlight hand-off goes back to the
+  // popover the same way.
   const restoreComposer = (sessionId: string, sent: FailedSendRestore) => {
-    const restore = failedSendRestore(sent);
-    if (!restore) return;
-    if (mountedRef.current) {
-      setDraft((current) => (current ? current : restore.draft));
-      setAttachments((current) => (current.length > 0 ? current : restore.attachments));
-      if (restore.spotlight) {
-        const fields = spotlightFieldsAfterRestore(spotlightFieldsRef.current, restore.spotlight);
-        setSpotlightChar(fields.characterName);
-        setSpotlightSteer(fields.steer);
-      }
-      return;
-    }
-    composerRestoreStash.set(sessionId, restore);
+    drafts.restoreFailedSend(sessionId, sent);
   };
 
   // Did the server persist the user turn before the stream failed? The server
@@ -902,7 +964,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
   const userTurnPersisted = async (sessionId: string, prompt: string, afterSortOrder: number | null) => {
     try {
       const next = await getSessionDetail(sessionId);
-      queryClient.setQueryData(["session-detail", sessionId], next);
+      await installSessionDetail(queryClient, sessionId, next);
       return isPendingPromptPersisted(next.messages, prompt, afterSortOrder);
     } catch {
       // Can't tell (network down) — err toward giving the text back: losing it
@@ -913,6 +975,30 @@ export function SessionConversation({ session, streamState, updateSessionStream,
 
   const patchSessionStream = (sessionId: string, requestId: string, patch: Partial<SessionStreamState>) => {
     updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, ...patch } : current);
+  };
+
+  // Sends a stop to the server; "no longer active" only when the server has nothing to stop.
+  const sendStop = async (sessionId: string, requestId: string) => {
+    try {
+      const result = await stopSessionResponse(sessionId, requestId);
+      if (!result.stopped) {
+        patchSessionStream(sessionId, requestId, { stopRequested: false });
+        if (mountedRef.current) setSendError("chat stream is no longer active");
+      }
+    } catch (error) {
+      patchSessionStream(sessionId, requestId, { stopRequested: false });
+      if (mountedRef.current) setSendError(error instanceof Error ? error.message : "chat stop failed");
+    }
+  };
+
+  // Opens a stream's request for Stop and wraps its event handler: a stop held before the server knew the turn is
+  // sent again with the stream's first event.
+  const stopAwareEvents = (sessionId: string, requestId: string, handle: (event: ChatStreamEvent) => void) => {
+    streamStops.open(requestId);
+    return (event: ChatStreamEvent) => {
+      if (streamStops.release(requestId)) void sendStop(sessionId, requestId);
+      handle(event);
+    };
   };
 
   // Guarded: a finishing stream may only reset state it still owns — once the
@@ -945,7 +1031,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     const sessionId = session.id;
     const spotlight = opts?.spotlight;
     const prompt = spotlight ? "" : draft.trim();
-    if ((!prompt && !attachments.length && !spotlight) || sending) return;
+    if ((!prompt && !attachments.length && !spotlight) || sending || transcriptState === "unread") return;
     // A new turn always lands at the live tail — leave the historical view first.
     if (historicalView) exitHistoricalView();
     const requestId = buildRequestId();
@@ -985,19 +1071,18 @@ export function SessionConversation({ session, streamState, updateSessionStream,
         attachments: spotlight ? [] : attachments,
         ...(rollOverride ? { rollOverride: true } : {}),
         ...(spotlight ? { spotlight } : {}),
-      }, (event) => {
+      }, stopAwareEvents(sessionId, requestId, (event) => {
         if (event.type !== "response.error") sawTurnEvent = true;
         if (event.type === "response.started") patchSessionStream(sessionId, requestId, { responseStarted: true });
         if (event.type === "response.context") patchSessionStream(sessionId, requestId, { contextPreview: event.preview, contextDebug: event.debug, contextBudgetTokens: event.budgetTokens, contextNotes: event.notes, contextInfoNotes: event.infoNotes });
         if (event.type === "response.scene_validation") refreshSceneValidation();
-        if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); notifyTurnComplete(session.name); }
-        if (event.type === "response.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingText: current.streamingText + event.delta } : current);
-        if (event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingThinking: current.streamingThinking + event.delta } : current);
+        if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); void queryClient.invalidateQueries({ queryKey: ["wizard-document", sessionId] }); notifyTurnComplete(session.name); }
+        if (event.type === "response.delta" || event.type === "response.reset" || event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => applyStreamTextEvent(current, requestId, event));
         if (event.type === "response.error") {
           finalError = event.error;
           patchSessionStream(sessionId, requestId, { error: event.error });
         }
-      });
+      }));
     } catch (error) {
       finalError = error instanceof Error ? error.message : "chat request failed";
       patchSessionStream(sessionId, requestId, { error: finalError });
@@ -1012,6 +1097,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       }
       await queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
       await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
+      streamStops.end(requestId);
       resetSessionStreamIfOwner(sessionId, requestId, finalError);
     }
   };
@@ -1148,43 +1234,45 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     let removed = false;
     let failure: unknown = null;
     try {
-      if (messageIndex === 0) {
-        const next = await truncateChatMessages(sessionId, message.id, { expectLastMessageId: plan.lastId, confirmDeleteCount: plan.removed });
-        await syncDetail(sessionId, next, mutationGeneration);
-        const afterDelete = await deleteChatMessage(sessionId, message.id);
-        removed = true;
-        // No loaded predecessor: the tail after the delete is the floor, not -1.
-        pendingAfterSortOrder = replayFloorAfterRemoval(afterDelete.messages);
-        patchSessionStream(sessionId, requestId, { pendingAfterSortOrder });
-        await syncDetail(sessionId, afterDelete, mutationGeneration);
-      } else {
-        // Name the row this replaces. The server refuses (409) when another row sits between, which is how a
-        // transcript holding rows it never loaded used to delete them here.
-        const next = await truncateChatMessages(sessionId, messages[messageIndex - 1]!.id, { expectNextMessageId: message.id, expectLastMessageId: plan.lastId, confirmDeleteCount: plan.removed });
-        removed = true;
-        await syncDetail(sessionId, next, mutationGeneration);
-      }
-      await streamSessionResponse(sessionId, requestId, {
+      const outcome = await replayAfterCut({ stopRequested: () => streamStops.isHeld(requestId), cut: async () => {
+        if (messageIndex === 0) {
+          const next = await truncateChatMessages(sessionId, message.id, { expectLastMessageId: plan.lastId, confirmDeleteCount: plan.removed });
+          await syncDetail(sessionId, next, mutationGeneration);
+          const afterDelete = await deleteChatMessage(sessionId, message.id);
+          removed = true;
+          // No loaded predecessor: the tail after the delete is the floor, not -1.
+          pendingAfterSortOrder = replayFloorAfterRemoval(afterDelete.messages);
+          patchSessionStream(sessionId, requestId, { pendingAfterSortOrder });
+          await syncDetail(sessionId, afterDelete, mutationGeneration);
+        } else {
+          // Name the row this replaces. The server refuses (409) when another row sits between, which is how a
+          // transcript holding rows it never loaded used to delete them here.
+          const next = await truncateChatMessages(sessionId, messages[messageIndex - 1]!.id, { expectNextMessageId: message.id, expectLastMessageId: plan.lastId, confirmDeleteCount: plan.removed });
+          removed = true;
+          await syncDetail(sessionId, next, mutationGeneration);
+        }
+      }, stream: () => streamSessionResponse(sessionId, requestId, {
         prompt: replayPrompt,
         modelId: session.modelId,
         attachments: replayAttachments,
         // Resend is a fresh user message (new id → new contest seed), so an ARMED
-        // 🎲 must ride it exactly like a composer send — this path missing the
-        // flag is how an armed override silently did nothing on 2026-08-02.
+        // 🎲 rides it exactly like a composer send; without the flag here an
+        // armed override would silently do nothing.
         ...(rollOverride ? { rollOverride: true } : {}),
-      }, (event) => {
+      }, stopAwareEvents(sessionId, requestId, (event) => {
         if (event.type !== "response.error") sawTurnEvent = true;
         if (event.type === "response.started") patchSessionStream(sessionId, requestId, { responseStarted: true });
         if (event.type === "response.context") patchSessionStream(sessionId, requestId, { contextPreview: event.preview, contextDebug: event.debug, contextBudgetTokens: event.budgetTokens, contextNotes: event.notes, contextInfoNotes: event.infoNotes });
         if (event.type === "response.scene_validation") refreshSceneValidation();
-        if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); notifyTurnComplete(session.name); }
-        if (event.type === "response.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingText: current.streamingText + event.delta } : current);
-        if (event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingThinking: current.streamingThinking + event.delta } : current);
+        if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); void queryClient.invalidateQueries({ queryKey: ["wizard-document", sessionId] }); notifyTurnComplete(session.name); }
+        if (event.type === "response.delta" || event.type === "response.reset" || event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => applyStreamTextEvent(current, requestId, event));
         if (event.type === "response.error") {
           finalError = event.error;
           patchSessionStream(sessionId, requestId, { error: event.error });
         }
-      });
+      })) });
+      // Stopped while the old turn was cut: nothing was sent, so its text goes back to the composer.
+      if (outcome === "stopped") restoreComposer(sessionId, { draft: replayPrompt, attachments: replayAttachments });
     } catch (error) {
       failure = error;
       finalError = error instanceof Error ? error.message : "message replay failed";
@@ -1208,6 +1296,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       }
       await queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
       await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
+      streamStops.end(requestId);
       resetSessionStreamIfOwner(sessionId, requestId, finalError);
     }
   };
@@ -1217,9 +1306,13 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     if (!requestId || !sending || stopping) return;
     patchSessionStream(session.id, requestId, { stopRequested: true, error: "" });
     setSendError("");
+    // A replay still cutting the old turn has no stream yet: it checks the held stop before streaming.
+    if (!streamStops.isOpen(requestId)) { streamStops.hold(requestId); return; }
     try {
       const result = await stopSessionResponse(session.id, requestId);
       if (!result.stopped) {
+        // Before the first event the server may not have registered the turn: send the stop again with that event.
+        if (!streamState.responseStarted && streamStops.isOpen(requestId)) { streamStops.hold(requestId); return; }
         patchSessionStream(session.id, requestId, { stopRequested: false });
         setSendError("chat stream is no longer active");
         return;
@@ -1265,23 +1358,23 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       // persisted row once the refetch shows that id); a response.error may
       // carry the HTTP status the failure would have had — the message is what
       // the composer error slot shows either way.
-      await regenerateMessageStream(sessionId, target.id, requestId, { modelId: session.modelId ?? undefined, ...(rollOverride ? { rollOverride: true } : {}) }, (event) => {
+      await regenerateMessageStream(sessionId, target.id, requestId, { modelId: session.modelId ?? undefined, ...(rollOverride ? { rollOverride: true } : {}) }, stopAwareEvents(sessionId, requestId, (event) => {
         if (event.type === "response.started") patchSessionStream(sessionId, requestId, { responseStarted: true });
         if (event.type === "response.context") patchSessionStream(sessionId, requestId, { contextPreview: event.preview, contextDebug: event.debug, contextBudgetTokens: event.budgetTokens, contextNotes: event.notes, contextInfoNotes: event.infoNotes });
         if (event.type === "response.scene_validation") refreshSceneValidation();
-        if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); notifyTurnComplete(session.name); }
-        if (event.type === "response.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingText: current.streamingText + event.delta } : current);
-        if (event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingThinking: current.streamingThinking + event.delta } : current);
+        if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); void queryClient.invalidateQueries({ queryKey: ["wizard-document", sessionId] }); notifyTurnComplete(session.name); }
+        if (event.type === "response.delta" || event.type === "response.reset" || event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => applyStreamTextEvent(current, requestId, event));
         if (event.type === "response.error") {
           finalError = event.error;
           patchSessionStream(sessionId, requestId, { error: event.error });
         }
-      });
+      }));
     } catch (error) {
       finalError = error instanceof Error ? error.message : "regenerate failed";
       patchSessionStream(sessionId, requestId, { error: finalError });
     } finally {
       await queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
+      streamStops.end(requestId);
       resetSessionStreamIfOwner(sessionId, requestId, finalError);
     }
   };
@@ -1449,22 +1542,47 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     choice: "main" | "validator" | "user",
     userPresent?: string,
     userPresentUnaware?: string,
+    // A resolution that ended while nobody followed it: its corrected scene, for the regenerate it missed.
+    pickedUp?: SceneResolvePickUp["correctedScene"],
   ) => {
     if (sending || mutatingMessageId) return;
     const sessionId = session.id;
     const mutationGeneration = ++messageMutationGenerationRef.current;
     setMutatingMessageId(messageId);
     setSendError("");
+    const follow = new AbortController();
+    resolveFollowsRef.current.add(follow);
     try {
-      const result = await resolveSceneValidation(sessionId, messageId, { choice, userPresent, userPresentUnaware });
-      await syncDetail(sessionId, result.detail, mutationGeneration);
+      // The choice runs as a job (the person's list is read by a model); the reply's settled scene is then read with
+      // the session, and the job's corrected scene steers the regenerate below. Leaving the session stops following
+      // the job (it runs on) and never starts the regenerate unwatched.
+      let correctedScene = pickedUp;
+      if (!correctedScene) {
+        const job = await startSceneResolveJob(sessionId, messageId, { choice, userPresent, userPresentUnaware });
+        if (mountedRef.current) setResolvingJob({ messageId, jobId: job.id });
+        let resolution: typeof job;
+        try {
+          resolution = await followJob(job, { signal: follow.signal });
+        } catch (error) {
+          if (isAbortError(error)) return;
+          throw error;
+        }
+        // Cancel was pressed: the person stopped it, which is not a failure to report.
+        if (resolution.state === "canceled") return;
+        const resolved = resolution.state === "done" ? resolution.result : null;
+        if (!resolved) throw new Error(resolution.error ?? "The scene couldn't be resolved.");
+        correctedScene = resolved.correctedScene;
+      }
+      if (!mountedRef.current) return;
+      const resolvedDetail = await getSessionDetail(sessionId);
+      await syncDetail(sessionId, resolvedDetail, mutationGeneration);
       if (choice === "main" || !resolvedContextSettings.sceneValidatorAutoRegen) return;
       // Auto-regenerate the reply with the corrected scene as a one-shot
       // constraint — ONLY when it is the live tail. The replay below truncates
       // to before the reply's user turn (a server-side hard delete of every
       // later row), so for an older reply the resolution stays applied and the
       // user is told that Cut is the deliberate route.
-      const target = resolveAutoRegenTarget(result.detail, messageId);
+      const target = resolveAutoRegenTarget(resolvedDetail, messageId);
       if (target.kind !== "regen") {
         emitGlobalToast(describeSkippedAutoRegen(target), "info");
         return;
@@ -1514,44 +1632,46 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       let removed = false;
       let failure: unknown = null;
       try {
-        // Truncate to BEFORE the user message — the stream re-persists the user
-        // turn, so truncating AT it left the original in place and every
-        // auto-regen produced two identical consecutive user messages.
-        if (truncateToId === null) {
-          const truncResult = await truncateChatMessages(sessionId, userMessage.id, { expectLastMessageId: cutPlan(result.detail.messages, 0).lastId });
-          await syncDetail(sessionId, truncResult, mutationGeneration);
-          const afterDelete = await deleteChatMessage(sessionId, userMessage.id);
-          removed = true;
-          // No loaded predecessor: the tail after the delete is the floor, not -1.
-          pendingAfterSortOrder = replayFloorAfterRemoval(afterDelete.messages);
-          patchSessionStream(sessionId, requestId, { pendingAfterSortOrder });
-          await syncDetail(sessionId, afterDelete, mutationGeneration);
-        } else {
-          // Name the turn this replaces; the server refuses (409) if the chat changed in between.
-          const truncResult = await truncateChatMessages(sessionId, truncateToId, { expectNextMessageId: userMessage.id, expectLastMessageId: cutPlan(result.detail.messages, 0).lastId });
-          removed = true;
-          await syncDetail(sessionId, truncResult, mutationGeneration);
-        }
-        await streamSessionResponse(sessionId, requestId, {
+        const outcome = await replayAfterCut({ stopRequested: () => streamStops.isHeld(requestId), cut: async () => {
+          // Truncate to BEFORE the user message — the stream re-persists the user
+          // turn, so truncating AT it left the original in place and every
+          // auto-regen produced two identical consecutive user messages.
+          if (truncateToId === null) {
+            const truncResult = await truncateChatMessages(sessionId, userMessage.id, { expectLastMessageId: cutPlan(resolvedDetail.messages, 0).lastId });
+            await syncDetail(sessionId, truncResult, mutationGeneration);
+            const afterDelete = await deleteChatMessage(sessionId, userMessage.id);
+            removed = true;
+            // No loaded predecessor: the tail after the delete is the floor, not -1.
+            pendingAfterSortOrder = replayFloorAfterRemoval(afterDelete.messages);
+            patchSessionStream(sessionId, requestId, { pendingAfterSortOrder });
+            await syncDetail(sessionId, afterDelete, mutationGeneration);
+          } else {
+            // Name the turn this replaces; the server refuses (409) if the chat changed in between.
+            const truncResult = await truncateChatMessages(sessionId, truncateToId, { expectNextMessageId: userMessage.id, expectLastMessageId: cutPlan(resolvedDetail.messages, 0).lastId });
+            removed = true;
+            await syncDetail(sessionId, truncResult, mutationGeneration);
+          }
+        }, stream: () => streamSessionResponse(sessionId, requestId, {
           prompt: replayPrompt,
           modelId: session.modelId,
           attachments: replayAttachments,
-          sceneConstraintOverride: result.correctedScene,
+          sceneConstraintOverride: correctedScene,
           ...(replay.kind === "spotlight" ? { spotlight: replay.spotlight } : {}),
           ...(replayRollOverride ? { rollOverride: true } : {}),
-        }, (event) => {
+        }, stopAwareEvents(sessionId, requestId, (event) => {
           if (event.type !== "response.error") sawTurnEvent = true;
           if (event.type === "response.started") patchSessionStream(sessionId, requestId, { responseStarted: true });
           if (event.type === "response.context") patchSessionStream(sessionId, requestId, { contextPreview: event.preview, contextDebug: event.debug, contextBudgetTokens: event.budgetTokens, contextNotes: event.notes, contextInfoNotes: event.infoNotes });
           if (event.type === "response.scene_validation") refreshSceneValidation();
-          if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); notifyTurnComplete(session.name); }
-          if (event.type === "response.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingText: current.streamingText + event.delta } : current);
-          if (event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => current.requestId === requestId ? { ...current, streamingThinking: current.streamingThinking + event.delta } : current);
+          if (event.type === "response.completed") { reconcileCompletedMessage(event.message); consumeRollOverride(rollArmOwner); patchSessionStream(sessionId, requestId, { completed: true, completedMessageId: event.message.id }); void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] }); void queryClient.invalidateQueries({ queryKey: ["wizard-document", sessionId] }); notifyTurnComplete(session.name); }
+          if (event.type === "response.delta" || event.type === "response.reset" || event.type === "response.thinking.delta") updateSessionStream(sessionId, (current) => applyStreamTextEvent(current, requestId, event));
           if (event.type === "response.error") {
             finalError = event.error;
             patchSessionStream(sessionId, requestId, { error: event.error });
           }
-        });
+        })) });
+        // Stopped while the old turn was cut: nothing was sent, so the turn goes back (a hand-off to the popover).
+        if (outcome === "stopped") restoreComposer(sessionId, { draft: replayPrompt, attachments: replayAttachments, ...(replay.kind === "spotlight" ? { spotlight: replay.spotlight } : {}) });
       } catch (error) {
         failure = error;
         finalError = error instanceof Error ? error.message : "scene regen failed";
@@ -1578,11 +1698,14 @@ export function SessionConversation({ session, streamState, updateSessionStream,
         }
         await queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
         await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
+        streamStops.end(requestId);
         resetSessionStreamIfOwner(sessionId, requestId, finalError);
       }
     } catch (error) {
       setSendError(error instanceof Error ? error.message : "scene resolution failed");
     } finally {
+      resolveFollowsRef.current.delete(follow);
+      if (mountedRef.current) setResolvingJob((current) => (current?.messageId === messageId ? null : current));
       setMutatingMessageId(null);
     }
   };
@@ -1594,31 +1717,6 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       window.setTimeout(() => setCopiedMessageId((current) => current === message.id ? null : current), 1500);
     } catch {
       setSendError("clipboard write failed");
-    }
-  };
-
-  const generateImage = async () => {
-    const prompt = draft.trim();
-    if (!prompt || generatingImage) return;
-    // The composer text is the prompt; one over the contract's cap is named and stays in the composer.
-    const tooLong = imagePromptProblem(prompt);
-    if (tooLong) { setSendError(tooLong); return; }
-    const submittedDraft = draft;
-    setDraft("");
-    setGeneratingImage(true);
-    setSendError("");
-    try {
-      await generateSessionImage(session.id, {
-        prompt,
-        modelId: imageModelId,
-      });
-      await queryClient.invalidateQueries({ queryKey: ["session-detail", session.id] });
-      await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
-    } catch (error) {
-      restoreComposer(session.id, { draft: submittedDraft, attachments: [] });
-      setSendError(error instanceof Error ? error.message : "image request failed");
-    } finally {
-      setGeneratingImage(false);
     }
   };
 
@@ -1655,15 +1753,19 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     }
   };
 
-  const saveSessionSettings = async (payload: Record<string, unknown>) => {
+  // Resolves to the failure's text (also shown under the composer) when the change was not saved, null when it was.
+  const saveSessionSettings = async (payload: Record<string, unknown>): Promise<string | null> => {
     setSavingSessionSettings(true);
     setSendError("");
     try {
       await updateSession(session.id, payload);
       await queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
       await queryClient.invalidateQueries({ queryKey: ["session-detail", session.id] });
+      return null;
     } catch (error) {
-      setSendError(error instanceof Error ? error.message : "session update failed");
+      const message = error instanceof Error ? error.message : "session update failed";
+      setSendError(message);
+      return message;
     } finally {
       setSavingSessionSettings(false);
     }
@@ -1745,17 +1847,20 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     setContextReply({ messageId: m.id, createdAt: m.createdAt, newest: m.id === newestReplyId(messages) });
   };
 
-  messageActionsRef.current = { copyMessage, startEdit, resendFrom, regenerateFrom, switchVariant, saveEdit, cancelEdit, resolveScene, saveSceneEdit, openContext };
+  messageActionsRef.current = {
+    copyMessage,
+    startEdit,
+    resendFrom,
+    regenerateFrom,
+    switchVariant,
+    saveEdit,
+    cancelEdit,
+    resolveScene,
+    saveSceneEdit,
+    openContext,
+  };
 
   const renderMessage = (message: ChatMessage, index: number) => {
-    if (message.role === "cold-start") {
-      return (
-        <div key={message.id} ref={(node) => { messageRefs.current[message.id] = node; }} className="message-card role-cold-start">
-          <div className="message-heading"><p className="message-role" style={{ color: "var(--accent)" }}>Cold Start</p></div>
-          <div className="message-body" style={{ whiteSpace: "pre-wrap" }}>{message.content}</div>
-        </div>
-      );
-    }
     // Living World — a GM-spotlight marker renders as a slim divider, never a user bubble.
     if (message.directiveKind === "gm_spotlight") {
       const m = /^\[GM SPOTLIGHT [—-] ([^:\]]+?)(?::\s*([\s\S]+?))?\]$/.exec(message.content.trim());
@@ -1775,6 +1880,8 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     const isLongMessage = (message.content || "").split("\n").length > 20;
     const messageCost = calculateMessageCost(message, session.cacheTtl);
     const turnHitRate = calculateTurnCacheHitRate(message);
+    // Resend on the player's message, Regen on a reply, neither on the opening scene (a cold-start row).
+    const replay = messageReplay(message.role);
     // Long turns (> 20 lines) render the bar twice: a floating one at the top and a
     // static one under the text; short turns render the floating one only. The
     // placement class keeps both visible (an earlier version pinned every bar to the
@@ -1789,12 +1896,12 @@ export function SessionConversation({ session, streamState, updateSessionStream,
             <Icon name="book-open" size={13} /> Context
           </button>
         ) : null}
-        {!sending && !generatingImage ? (
+        {!conversationBusy ? (
           <>
             <button type="button" className="ghost-button" onClick={() => messageActionsRef.current.startEdit(message)} disabled={Boolean(mutatingMessageId)}>
               <Icon name="pencil" size={13} /> Edit
             </button>
-            {message.role === "user" ? (
+            {replay === null ? null : replay === "resend" ? (
               // index === -1 marks a historical-view render: resend/regen/cut
               // index into the LIVE messages array, so they're gated off there.
               index >= 0 ? (
@@ -1827,7 +1934,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
               <button
                 type="button"
                 className="ghost-button"
-                onClick={() => setConfirmingAction({ type: "truncate", messageId: message.id, label: message.role === "user" ? "this turn" : "this response" })}
+                onClick={() => setConfirmingAction({ type: "truncate", messageId: message.id, label: cutTargetLabel(message.role) })}
                 disabled={Boolean(mutatingMessageId)}
               >
                 <Icon name="scissors" size={13} /> Cut
@@ -1836,7 +1943,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
             <button
               type="button"
               className="ghost-button danger-copy"
-              onClick={() => setConfirmingAction({ type: "delete", messageId: message.id, label: message.role === "user" ? "this user message" : "this assistant message" })}
+              onClick={() => setConfirmingAction({ type: "delete", messageId: message.id, label: deleteTargetLabel(message.role) })}
               disabled={Boolean(mutatingMessageId)}
             >
               <Icon name="trash" size={13} /> Delete
@@ -1847,10 +1954,13 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     ) : null;
     const sceneInfo = message.sceneData ? (() => { try { return JSON.parse(message.sceneData!) as { location: string; present: string[]; presentUnaware?: string[]; notPresent?: string[]; reason?: string | null; date?: string | null; time?: string | null }; } catch { return null; } })() : null;
     const isPendingMessage = message.id.startsWith("pending-");
+    // Validator verdicts belong to replies; Edit scene works on the opening scene too.
     const editableMessage = message.role === "assistant" && !isPendingMessage;
+    const sceneEditableMessage = sceneEditable(message.role) && !isPendingMessage;
+    // A row: the scene divider, then the card.
     return (
-    <div key={message.id}>
-    {sceneInfo ? <SceneDivider
+    <div key={message.id} className="message-row">
+    {sceneInfo ? <div className="message-row-divider"><SceneDivider
       location={sceneInfo.location}
       present={sceneInfo.present}
       presentUnaware={sceneInfo.presentUnaware ?? []}
@@ -1861,7 +1971,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       validator={message.sceneValidator ?? null}
       resolution={message.sceneResolution ?? null}
       onResolve={editableMessage ? (choice, p, pu) => messageActionsRef.current.resolveScene(message.id, choice, p, pu) : null}
-      onEditSave={editableMessage ? (edits) => messageActionsRef.current.saveSceneEdit(message.id, edits) : null}
+      onEditSave={sceneEditableMessage ? (edits) => messageActionsRef.current.saveSceneEdit(message.id, edits) : null}
       autoRegen={resolvedContextSettings.sceneValidatorAutoRegen}
       // Only the live tail may auto-regenerate; historical renders
       // pass index -1 and are never the tail. resolveScene re-checks against the
@@ -1871,7 +1981,8 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       campaignId={session.campaignId ?? null}
       attireEnabled={resolvedContextSettings.attireTrackingEnabled}
       nextTurn={nextTurn}
-    /> : null}
+    /></div> : null}
+    <div className="message-row-main">
     <article
       ref={(node) => {
         messageRefs.current[message.id] = node;
@@ -1879,8 +1990,8 @@ export function SessionConversation({ session, streamState, updateSessionStream,
       className={`message-card role-${message.role}${localSearchNeedle && message.content.toLocaleLowerCase().includes(localSearchNeedle) ? " search-hit" : ""}${activeSearchMessageId === message.id ? " active-match" : ""}${message.stopReason === "refusal" ? " is-refusal" : ""}`}
     >
       <div className="message-heading">
-        <p className="message-role">{message.role === "user" ? "You" : "Assistant"}</p>
-        {message.modelId ? <span className="muted small-copy">{findChatModel(availableChatModels, message.modelId)?.label ?? getChatModel(message.modelId)?.label ?? message.modelId}</span> : null}
+        <p className="message-role">{messageRoleLabel(message.role)}</p>
+        {message.modelId ? <span className="muted small-copy">{findChatModel(availableChatModels, message.modelId)?.label ?? getPricingModel(message.modelId)?.label ?? message.modelId}</span> : null}
         {message.fastMode ? <span className="msg-fast-badge" title={describeFastTurn(message.modelId ? getChatModel(message.modelId) : null)}><Icon name="zap" size={12} /> FAST</span> : null}
         {message.rollOverride && message.role === "user" ? <span className="msg-roll-override-badge" title="Owner roll override — this turn's contested rolls resolved in your favor (regenerates honor it too)"><Icon name="dice" size={12} /> OVERRIDE</span> : null}
         {(() => {
@@ -1895,7 +2006,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
           const requestedWireId = wireChatModelId(message.modelId);
           // Bidirectional prefix match, case-insensitive: providers report snapshot
           // ids (gpt-5.4 -> gpt-5.4-2026-03-05), base ids for dated requests, or
-          // repo-basename echoes (XiaomiMiMo/MiMo-V2.5-Pro -> mimo-v2.5-pro) —
+          // repo-basename echoes (XiaomiMiMo/MiMo-V2.6-Flash -> mimo-v2.6-flash) —
           // none of those are substitutions. Real substitutions still badge.
           const s = served.toLowerCase();
           const candidates = [message.modelId, requestedWireId, requestedWireId.split("/").pop() ?? requestedWireId].map((v) => v.toLowerCase());
@@ -1980,19 +2091,10 @@ export function SessionConversation({ session, streamState, updateSessionStream,
           ))}
         </div>
       ) : null}
-      {message.generatedImages.length ? (
-        <div className="generated-image-list">
-          {message.generatedImages.map((image) => (
-            <figure key={image.id} className="generated-image-card">
-              <img src={image.url} alt={image.prompt} className="generated-image" />
-              <figcaption className="muted small-copy">{image.prompt}</figcaption>
-            </figure>
-          ))}
-        </div>
-      ) : null}
       {!isEditing && !isLongMessage ? renderActionBar("float") : null}
       {!isEditing && isLongMessage ? renderActionBar("bottom") : null}
     </article>
+    </div>
     </div>
   );};
 
@@ -2005,7 +2107,9 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     // saveSceneEdit which capture session.modelId; without it in the deps, switching
     // the model and then using "Agree with validator & regenerate" streamed on the
     // STALE model captured at the last memo computation.
-    [messages, editingMessageId, mutatingMessageId, copiedMessageId, localSearchNeedle, activeSearchMessageId, sending, generatingImage, session.cacheTtl, session.campaignId, session.modelId, availableChatModels, resolvedContextSettings.sceneValidatorAutoRegen, resolvedContextSettings.attireTrackingEnabled, nextTurn],
+    [
+      messages, editingMessageId, mutatingMessageId, copiedMessageId, localSearchNeedle, activeSearchMessageId, sending, conversationBusy, session.cacheTtl, session.campaignId, session.modelId, availableChatModels, resolvedContextSettings.sceneValidatorAutoRegen, resolvedContextSettings.attireTrackingEnabled, nextTurn,
+    ],
   );
 
   // Historical (scene jump) renders pass index = -1: the live-array-indexed
@@ -2015,7 +2119,9 @@ export function SessionConversation({ session, streamState, updateSessionStream,
     () => (historicalView ? historicalView.pages.map((m) => renderMessage(m, -1)) : null),
     // Same dep rationale as historicalElements above (renderMessage closures).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [historicalView, editingMessageId, mutatingMessageId, copiedMessageId, localSearchNeedle, activeSearchMessageId, sending, generatingImage, session.cacheTtl, session.campaignId, session.modelId, availableChatModels, resolvedContextSettings.sceneValidatorAutoRegen, resolvedContextSettings.attireTrackingEnabled, nextTurn],
+    [
+      historicalView, editingMessageId, mutatingMessageId, copiedMessageId, localSearchNeedle, activeSearchMessageId, sending, conversationBusy, session.cacheTtl, session.campaignId, session.modelId, availableChatModels, resolvedContextSettings.sceneValidatorAutoRegen, resolvedContextSettings.attireTrackingEnabled, nextTurn,
+    ],
   );
 
   const pendingElements = useMemo(() => {
@@ -2035,7 +2141,6 @@ export function SessionConversation({ session, streamState, updateSessionStream,
           contentMode: attachment.contentMode, content: attachment.content,
           createdAt: new Date().toISOString(),
         })),
-        generatedImages: [],
       }, i++));
     }
     if (streamState.sending && !streamState.completed && !streamState.streamingText && !streamState.streamingThinking) {
@@ -2076,11 +2181,12 @@ export function SessionConversation({ session, streamState, updateSessionStream,
         variantGroupId: null, variantIndex: 0, variantCount: 1, variantSiblingIds: [],
         sortOrder: Number.MAX_SAFE_INTEGER,
         createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-        attachments: [], generatedImages: [],
+        attachments: [],
       }, i++));
     }
     return out;
-  }, [streamState.pendingPrompt, streamState.pendingAttachments, streamState.streamingText, streamState.streamingThinking, streamState.sending, streamState.responseStarted, streamState.completedMessageId, pendingAlreadyPersisted, messages, session.id, session.modelId, availableChatModels]);
+  }, [streamState.pendingPrompt, streamState.pendingAttachments, streamState.streamingText, streamState.streamingThinking, streamState.sending, streamState.responseStarted, streamState.completedMessageId, pendingAlreadyPersisted, messages, session.id, session.modelId, availableChatModels,
+  ]);
 
   return (
     <section className="detail-panel conversation-shell">
@@ -2092,7 +2198,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
               type="button"
               aria-label="Chat model"
               className="model-picker-btn"
-              disabled={savingModel || sending || generatingImage}
+              disabled={savingModel || conversationBusy}
               onClick={() => {
                 setModelMenuOpen((open) => !open);
                 setModelMenuProvider((current) => current ?? selectedModel?.provider ?? chatModelGroups[0]?.provider ?? null);
@@ -2177,21 +2283,11 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                 </>
               ) : linkingCampaign ? (
                 <>
-                  <select
-                    aria-label="Link to campaign"
-                    className="tb-btn"
-                    defaultValue=""
-                    onChange={(event) => {
-                      if (event.target.value) linkCampaignMutation.mutate(event.target.value);
-                    }}
-                    disabled={linkCampaignMutation.isPending || !campaignsQuery.data?.campaigns.length}
-                    autoFocus
-                  >
-                    <option value="" disabled>Select campaign...</option>
-                    {campaignsQuery.data?.campaigns.map((campaign) => (
-                      <option key={campaign.id} value={campaign.id}>{campaign.name}</option>
-                    ))}
-                  </select>
+                  <CampaignLinkSelect
+                    choices={campaignChoices}
+                    disabled={linkCampaignMutation.isPending || !linkButton.enabled}
+                    onPick={(campaignId) => linkCampaignMutation.mutate(campaignId)}
+                  />
                   <button type="button" className="tb-btn" onClick={() => setLinkingCampaign(false)} disabled={linkCampaignMutation.isPending}>
                     Cancel
                   </button>
@@ -2201,16 +2297,13 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                   type="button"
                   className="tb-btn"
                   onClick={() => setLinkingCampaign(true)}
-                  disabled={sending || !campaignsQuery.data?.campaigns.length}
-                  title={campaignsQuery.data?.campaigns.length ? "Link this session to an existing campaign" : "No campaigns available — create one first"}
+                  disabled={sending || !linkButton.enabled}
+                  title={linkButton.title}
                 >
                   <Icon name="link" size={13} /> Link to Campaign
                 </button>
               )}
-              <select aria-label="Image model" className="tb-btn" value={imageModelId} onChange={(event) => setImageModelId(event.target.value)} disabled={generatingImage || sending} style={{ cursor: "pointer" }}>
-                {IMAGE_MODELS.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
-              </select>
-              <button type="button" className="tb-btn" onClick={exportConversation} disabled={exporting || sending || generatingImage}>
+              <button type="button" className="tb-btn" onClick={exportConversation} disabled={exporting || conversationBusy}>
                 {exporting ? "…" : <><Icon name="download" size={13} /> Export</>}
               </button>
             </>
@@ -2249,10 +2342,9 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                 className={`chat-status-chip${enginePopoverOpen ? " active" : ""}`}
                 onClick={() => setEnginePopoverOpen((o) => !o)}
                 disabled={savingSessionSettings}
-                /* 2026-09-24: first "R:… · L:…/4" read as a code, then the words made the
-                   chip "huge" — the label is just the name now; the researcher model lives in the
-                   tooltip and every model on the dialog's pages. Catalog labels, not id-splitting.
-                   The rolling-diff clause went with its switch and cadence. */
+                /* The label is just the name, which keeps the chip small; the researcher model
+                   lives in the tooltip and every model on the dialog's pages. Catalog labels, not
+                   id-splitting. */
                 title={`Context Engine settings\nResearcher: ${resolvedContextSettings.researcherEnabled ? chatModelLabel(availableChatModels, resolvedContextSettings.researcherModel) : "off"}`}
               >
                 <Icon name="sliders" size={12} /><span>Context Engine</span>
@@ -2302,18 +2394,20 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                 <span className="chat-status-chip-divider">·</span>
                 <span>{threadsUnread ? <Icon name="alert" size={12} /> : threadData.active}</span>
               </button>
-              {(findingsOpenCount > 0 || findingsProcessing) && (
+              {findingsChip.shown && (
                 <button
                   type="button"
-                  className={`chat-status-chip audit-findings-chip${findingsOpenCount > 0 ? " glow" : ""}${findingsDialogOpen ? " active" : ""}`}
+                  className={`chat-status-chip audit-findings-chip${findingsOpenCount > 0 ? " glow" : ""}${findingsDialogOpen ? " active" : ""}${findingsChip.unread ? " degraded" : ""}`}
                   onClick={() => setFindingsDialogOpen(true)}
-                  title={findingsProcessing && findingsOpenCount === 0
+                  title={findingsChip.unread
+                    ? FINDINGS_UNREAD_TITLE
+                    : findingsProcessing && findingsOpenCount === 0
                     ? "Your rulings are being executed"
                     : "The campaign audit flagged findings it couldn't settle — your ruling needed"}
                 >
                   <span><Icon name="scale" size={13} /> Findings</span>
                   <span className="chat-status-chip-divider">·</span>
-                  <span>{findingsProcessing && findingsOpenCount === 0 ? "…" : findingsOpenCount}</span>
+                  <span>{findingsChip.unread ? <Icon name="alert" size={12} /> : findingsProcessing && findingsOpenCount === 0 ? "…" : findingsOpenCount}</span>
                 </button>
               )}
               {(castCards.length > 0 || castUnread) && (
@@ -2385,7 +2479,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
               type="button"
               className={`toggle-pill ${session.autoScroll ? "active" : ""}`}
               onClick={() => saveSessionSettings({ autoScroll: !session.autoScroll })}
-              disabled={savingSessionSettings || sending || generatingImage}
+              disabled={savingSessionSettings || conversationBusy}
             >
               ⇩ Auto-scroll
             </button>
@@ -2413,7 +2507,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                   <select
                     aria-label="Cache TTL"
                     value={session.cacheTtl}
-                    disabled={savingSessionSettings || sending || generatingImage}
+                    disabled={savingSessionSettings || conversationBusy}
                     onChange={(event) => saveSessionSettings({ cacheTtl: event.target.value })}
                   >
                     <option value="off">Off</option>
@@ -2452,7 +2546,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                   <select
                     aria-label="Thinking mode"
                     value={session.thinkingMode}
-                    disabled={savingSessionSettings || sending || generatingImage}
+                    disabled={savingSessionSettings || conversationBusy}
                     onChange={(event) => saveSessionSettings({ thinkingMode: event.target.value })}
                   >
                     <option value="off">Off</option>
@@ -2470,7 +2564,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                         min={budget.min}
                         max={budget.max}
                         value={effectiveThinkingBudget(selectedModel, session.thinkingBudget)}
-                        disabled={savingSessionSettings || sending || generatingImage}
+                        disabled={savingSessionSettings || conversationBusy}
                         onChange={(v) => saveSessionSettings({ thinkingBudget: v })}
                       />
                     </div>
@@ -2485,7 +2579,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                   <select
                     aria-label="Thinking mode"
                     value={session.thinkingMode === "off" ? "off" : "adaptive"}
-                    disabled={savingSessionSettings || sending || generatingImage}
+                    disabled={savingSessionSettings || conversationBusy}
                     onChange={(event) => saveSessionSettings({ thinkingMode: event.target.value })}
                   >
                     <option value="off">Off</option>
@@ -2501,7 +2595,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                   <select
                     aria-label="Thinking mode"
                     value={session.thinkingMode === "off" ? "off" : "enabled"}
-                    disabled={savingSessionSettings || sending || generatingImage}
+                    disabled={savingSessionSettings || conversationBusy}
                     onChange={(event) => saveSessionSettings({ thinkingMode: event.target.value })}
                   >
                     <option value="off">Off</option>
@@ -2524,7 +2618,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                       saved={session.effort}
                       thinkingMode={session.thinkingMode}
                       ariaLabel={selectedModel.provider === "google" ? "Thinking level" : "Reasoning effort"}
-                      disabled={savingSessionSettings || sending || generatingImage}
+                      disabled={savingSessionSettings || conversationBusy}
                       onChange={(settings) => saveSessionSettings(settings)}
                     />
                   ) : null}
@@ -2565,7 +2659,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                           ? `Fast mode ON — faster output at ${cost}. Click to disable.${selectedModel?.provider === "anthropic" ? " Toggling invalidates prompt cache." : ""}${scope}`
                           : `Fast mode OFF — toggle on for fast inference (${cost}).${selectedModel?.provider === "anthropic" ? " Requires account approval." : ""}${scope}`;
                       })()}
-                      disabled={savingSessionSettings || sending || generatingImage}
+                      disabled={savingSessionSettings || conversationBusy}
                       onClick={() => saveSessionSettings({ contextOverrides: { [dialKey]: !isOn } })}
                     >
                       <span className="bolt"><Icon name="zap" size={13} /></span> Fast
@@ -2585,7 +2679,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                     max={2}
                     step={0.05}
                     value={session.temperature}
-                    disabled={savingSessionSettings || sending || generatingImage}
+                    disabled={savingSessionSettings || conversationBusy}
                     onChange={(v) => saveSessionSettings({ temperature: v })}
                   />
                 </div>
@@ -2784,14 +2878,53 @@ export function SessionConversation({ session, streamState, updateSessionStream,
             <span className="muted small-copy">{wizardReady ? "Ready to generate" : "Still collecting details"}</span>
           </div>
           <p className="muted small-copy">
-            This session uses the dedicated campaign wizard prompt and your saved example templates. Keep chatting until the assistant emits `[WIZARD_READY]`, then launch document generation from this session.
+            This session uses the dedicated campaign wizard prompt and your saved example templates. The interview fills in the campaign document as you answer, and Generate Campaign builds the campaign from it once its required sections are filled.
           </p>
+          <div className="wizard-document-summary">
+            <span className="small-copy">{documentSummary(wizardDocument.data)}</span>
+            {documentDocked && wizardDocumentShown ? null : (
+              <button type="button" className="secondary-button" onClick={() => setWizardDocumentShown(true)} disabled={!wizardDocument.data}>
+                {documentDocked ? "Show document" : "Open document"}
+              </button>
+            )}
+          </div>
+          {wizardDocument.data && !wizardDocument.data.ready ? (
+            <p className="muted small-copy">Still to fill in: {wizardDocument.data.missing.join(", ")}.</p>
+          ) : null}
+          <div className="ctrl-bar">
+            <div className="ctrl-group">
+              <span className="lbl">Model</span>
+              <span className="small-copy">{selectedModel?.label ?? session.modelId}</span>
+            </div>
+            {selectedModel?.supportsEffort && selectedCatalogModel ? (
+              <>
+                <div className="ctrl-divider" />
+                <div className="ctrl-group">
+                  <span className="lbl">{selectedModel.provider === "google" ? "Thinking" : "Effort"}</span>
+                  <EffortSelect
+                    model={selectedCatalogModel}
+                    saved={session.effort}
+                    thinkingMode={session.thinkingMode}
+                    ariaLabel={selectedModel.provider === "google" ? "Wizard thinking level" : "Wizard reasoning effort"}
+                    disabled={savingSessionSettings || sending || Boolean(wizardRun)}
+                    onChange={(settings) => saveSessionSettings(settings)}
+                  />
+                </div>
+              </>
+            ) : null}
+          </div>
+          <p className="muted small-copy">The interview and the campaign's generation run on this model at this effort.</p>
           {wizardRun ? (
             <p className="muted small-copy">Wizard run status: {wizardRun.status}. Open the dedicated wizard review from the shell activity panel once the run is ready.</p>
           ) : null}
         </div>
       ) : null}
 
+      <WithCampaignDocument
+        pane={isWizardSession ? (
+          <CampaignDocument sessionId={session.id} response={wizardDocument.data} docked={documentDocked} shown={wizardDocumentShown} onHide={() => setWizardDocumentShown(false)} />
+        ) : null}
+      >
       <div className="conversation-panel">
         {localSearchOpen ? (
           <div className="message-search-panel">
@@ -2839,6 +2972,8 @@ export function SessionConversation({ session, streamState, updateSessionStream,
         ) : null}
         <div className="message-list" ref={messageListRef}>
           {detail.isLoading ? <p className="muted">Loading conversation...</p> : null}
+          {transcriptState === "unread" ? <QueryError query={detail} label={TRANSCRIPT_UNREAD_LABEL} /> : null}
+          {transcriptState === "stale" ? <p className="muted small-copy" role="status">{TRANSCRIPT_STALE_TEXT}</p> : null}
           {historicalView ? (
             // Scene-jump historical view — replaces the live transcript until the
             // user exits back to latest. Pages both directions from the jump cursor.
@@ -2874,7 +3009,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                   </button>
                 </div>
               ) : null}
-              {!detail.isLoading && renderedMessages.length === 0 ? <div className="conversation-empty"><img className="conversation-empty-art" src="/brand/thinking-motif.webp" alt="" width="720" height="720" loading="lazy" /><p className="muted">{isWizardSession ? "The wizard will guide campaign setup through chat." : "Send the first message to start the session."}</p></div> : null}
+              {transcriptState !== "loading" && transcriptState !== "unread" && renderedMessages.length === 0 ? <div className="conversation-empty"><img className="conversation-empty-art" src="/brand/thinking-motif.webp" alt="" width="720" height="720" loading="lazy" /><p className="muted">{isWizardSession ? "The wizard will guide campaign setup through chat." : "Send the first message to start the session."}</p></div> : null}
               {gapFill ? withGapMarkers(historicalElements, messages, gapMarkerIndexes(messages, gapFill.gaps)) : historicalElements}
               {pendingElements}
             </>
@@ -2962,7 +3097,7 @@ export function SessionConversation({ session, streamState, updateSessionStream,
             <div className="composer-actions">
               <div className="composer-actions-group">
                 {!isWizardSession ? (
-                  <button type="button" className="composer-btn" onClick={openTemplateDialog} disabled={sending || generatingImage} title="Prompt templates">
+                  <button type="button" className="composer-btn" onClick={openTemplateDialog} disabled={conversationBusy} title="Prompt templates">
                     <Icon name="clipboard" size={18} />
                   </button>
                 ) : null}
@@ -2993,9 +3128,17 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                 </label>
               </div>
               <div className="composer-actions-group">
-                {!isWizardSession ? (
-                  <button type="button" className="composer-btn" onClick={generateImage} disabled={!draft.trim() || generatingImage || sending} title="Generate image from the prompt">
-                    <Icon name="image" size={18} />
+                {!isWizardSession && session.campaignId && resolvedContextSettings.perspectiveSwitching ? (
+                  <button
+                    type="button"
+                    className="composer-btn is-perspective"
+                    onClick={() => { setSpotlightMenuOpen(false); setPerspectiveDialogOpen(true); }}
+                    disabled={sending}
+                    aria-label="Switch perspective"
+                    title={playedCharacter ? `Playing ${playedCharacter}. Switch to another character` : "Choose the character you play"}
+                  >
+                    <Icon name="eye" size={16} />
+                    <span className="composer-perspective-name">{playedCharacter ?? "Choose"}</span>
                   </button>
                 ) : null}
                 {!isWizardSession && session.campaignId ? (
@@ -3045,8 +3188,8 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                       wizardRun
                         ? "Wizard pipeline already running — open the review from the activity panel"
                         : wizardReady
-                          ? "The wizard has enough context — click to generate campaign documents"
-                          : "Keep chatting until the assistant emits [WIZARD_READY]"
+                          ? "The campaign document is complete — click to generate the campaign from it"
+                          : "Keep chatting until the campaign document's required sections are filled"
                     }
                   >
                     {startingWizardRun ? "Starting..." : <><Icon name="sparkles" size={14} /> Generate Campaign</>}
@@ -3055,17 +3198,34 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                 {sending ? (
                   <button type="button" className="composer-btn is-send is-stop" onClick={stopStreaming} disabled={stopping} title="Stop"><Icon name="stop" size={16} /></button>
                 ) : (
-                  <button type="button" className="composer-btn is-send" onClick={() => sendMessage()} disabled={!draft.trim() && !attachments.length} title="Send"><Icon name="arrow-up" size={18} /></button>
+                  <button type="button" className="composer-btn is-send" onClick={() => sendMessage()} disabled={(!draft.trim() && !attachments.length) || transcriptState === "unread"} title="Send"><Icon name="arrow-up" size={18} /></button>
                 )}
               </div>
             </div>
           </div>
           {visibleError ? <p className="error" style={{ maxWidth: 900, margin: "8px auto 0", fontSize: 12 }}>{visibleError}</p> : null}
+          {resolvingJob ? (
+            <p className="muted small-copy" role="status" style={{ maxWidth: 900, margin: "8px auto 0" }}>
+              Resolving the scene…{" "}
+              <button type="button" className="ghost-button" onClick={() => { void cancelJob(resolvingJob.jobId).catch((error: unknown) => setSendError(error instanceof Error ? error.message : "Cancel failed")); }}>Cancel</button>
+            </p>
+          ) : null}
+          {missedRegenShown ? (
+            <p className="muted small-copy" role="status" style={{ maxWidth: 900, margin: "8px auto 0" }}>
+              {SCENE_RESOLVE_PICK_UP_TEXT}{" "}
+              <button type="button" className="ghost-button" disabled={sending || Boolean(mutatingMessageId)} onClick={() => {
+                const tail = messages[messages.length - 1];
+                setPickUpDismissed(missedRegenShown.messageId);
+                if (tail?.sceneResolution === "validator" || tail?.sceneResolution === "user") void resolveScene(missedRegenShown.messageId, tail.sceneResolution, undefined, undefined, missedRegenShown.correctedScene);
+              }}>Regenerate</button>{" "}
+              <button type="button" className="ghost-button" onClick={() => setPickUpDismissed(missedRegenShown.messageId)}>Dismiss</button>
+            </p>
+          ) : null}
         </div>
 
         <div className="status-bar">
           <button type="button" className="status-bar-toggle" onClick={() => setStatusBarOpen((current) => !current)}>
-            <Icon name={statusBarOpen ? "chevron-down" : "chevron-right"} size={13} /> Stats{!statusBarOpen ? ` · ${formatEstimateValue(estimatedCost)}${selectedModel?.supportsCacheTtl && cacheHitRate != null ? ` · Hit ${formatPercent(cacheHitRate)}` : ""}` : ""}
+            <Icon name={statusBarOpen ? "chevron-down" : "chevron-right"} size={13} /> Stats{!statusBarOpen ? ` · ${formatEstimateValue(estimatedCost)}${unpricedSuffix(unpricedCounts)}${selectedModel?.supportsCacheTtl && cacheHitRate != null ? ` · Hit ${formatPercent(cacheHitRate)}` : ""}` : ""}
           </button>
           {statusBarOpen ? (
             <div className="status-bar-content">
@@ -3081,9 +3241,9 @@ export function SessionConversation({ session, streamState, updateSessionStream,
                 <span className="label">In / Out</span>
                 <span className="value">{usageTotals.inputTokens.toLocaleString()} / {usageTotals.outputTokens.toLocaleString()}</span>
               </div>
-              <div className="status-stat" title={describeSessionCostBasis(Boolean(selectedModel?.supportsCacheTtl), session.cacheTtl)}>
+              <div className="status-stat" title={describeSessionCostBasis(Boolean(selectedModel?.supportsCacheTtl), session.cacheTtl) + describeUnpriced(unpricedCounts)}>
                 <span className="label">Session</span>
-                <span className="value">{formatEstimateValue(estimatedCost)}</span>
+                <span className="value">{formatEstimateValue(estimatedCost)}{unpricedSuffix(unpricedCounts)}</span>
               </div>
               <div className="status-stat">
                 <span className="label">Context</span>
@@ -3119,11 +3279,12 @@ export function SessionConversation({ session, streamState, updateSessionStream,
           ) : null}
         </div>
       </div>
+      </WithCampaignDocument>
 
       {showTemplateDialog ? (
         <Dialog open onClose={() => setShowTemplateDialog(false)} label="Prompt templates" eyebrow="Prompt Templates" title={editingTemplateId ? "Edit Template" : "Create Template"} icon="clipboard" size="wide" className="template-dialog" closeDisabled={savingTemplate}>
             <div className="stack stack-tight">
-              <p className="muted small-copy">Use a saved template as a text attachment so it lands in the message exactly like `v1`.</p>
+              <p className="muted small-copy">Use adds a saved template to your message as a text attachment.</p>
               <div className="template-dialog-grid">
                 <div className="template-list-pane stack stack-tight">
                   <div className="section-head">
@@ -3271,6 +3432,14 @@ export function SessionConversation({ session, streamState, updateSessionStream,
         />
       ) : null}
       {campaign && session.campaignId ? (
+        <SwitchPerspectiveDialog
+          open={perspectiveDialogOpen}
+          onClose={() => setPerspectiveDialogOpen(false)}
+          campaignId={session.campaignId}
+          sessionId={session.id}
+        />
+      ) : null}
+      {campaign && session.campaignId ? (
         <CampaignAuditDialog
           open={auditDialogOpen}
           onClose={() => setAuditDialogOpen(false)}
@@ -3314,17 +3483,6 @@ function withGapMarkers(elements: React.ReactNode[], messages: readonly ChatMess
   return elements.flatMap((element, index) => indexes.includes(index)
     ? [<p key={`gap-before-${messages[index]?.id ?? index}`} className="muted small-copy" role="status" style={{ textAlign: "center", margin: "8px 0 12px" }}>{GAP_LOADING_TEXT}</p>, element]
     : [element]);
-}
-
-// Ticks once per second while the waiting indicator is mounted. Self-contained
-// so the per-second re-render stays inside this tiny component.
-function ElapsedTimer() {
-  const [seconds, setSeconds] = useState(0);
-  useEffect(() => {
-    const timer = setInterval(() => setSeconds((s) => s + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  return <span className="msg-waiting-elapsed">{seconds}s</span>;
 }
 
 function isImageAttachment(attachment: { mimeType: string; contentMode: string }) {
@@ -3506,7 +3664,9 @@ function computeContextMetrics(messages: ChatMessage[], campaign: SessionDetailR
 
 function countLines(s: string) { return s ? s.split("\n").length : 0; }
 
-function estimateSessionContextTokens(messages: ChatMessage[], campaign: SessionDetailResponse["campaign"], contextBudgetTokens?: number, stats?: SessionStats | null, hasOlder?: boolean) {
+/** The status strip's approximate context size: the system prompt plus the newest messages that fit the transcript
+ *  budget, the opening scene included (the composer receives it). Exported for its test. */
+export function estimateSessionContextTokens(messages: ChatMessage[], campaign: SessionDetailResponse["campaign"], contextBudgetTokens?: number, stats?: SessionStats | null, hasOlder?: boolean) {
   const syspromptChars = campaign ? campaign.systemPrompt.length + 32 : 0;
   if (!contextBudgetTokens) {
     // Server aggregate spans ALL active messages incl. attachment estimates —
@@ -3529,7 +3689,6 @@ function estimateSessionContextTokens(messages: ChatMessage[], campaign: Session
   let stoppedAtBudget = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
-    if ((m as { role: string }).role === "cold-start") continue;
     let msgChars = m.content.length + 24;
     for (const a of m.attachments) msgChars += estimateAttachmentContextChars(a);
     const msgTokens = Math.ceil(msgChars / 4);
@@ -3584,7 +3743,7 @@ function sumMessageCost(messages: ChatMessage[], cacheTtl: "off" | "5m" | "1h") 
 // captured and only uses the TTL to pick the 5m/1h Anthropic rate.
 function calculateMessageCost(message: ChatMessage, cacheTtl: "off" | "5m" | "1h") {
   if (!message.usage) return null;
-  return estimateUsageCostUsd(message.modelId ? getChatModel(message.modelId) : null, message.usage, { cacheTtl, fastMode: message.fastMode === true });
+  return estimateUsageCostUsd(message.modelId ? getPricingModel(message.modelId) : null, message.usage, { cacheTtl, fastMode: message.fastMode === true, at: message.createdAt });
 }
 
 function calculateCacheHitRate(usage: ReturnType<typeof sumMessageUsage>) {
@@ -3611,7 +3770,7 @@ function calculateCacheSavings(messages: ChatMessage[], cacheTtl: "off" | "5m" |
   let found = false;
   for (const message of messages) {
     if (!message.usage) continue;
-    const saved = estimateCacheSavingsUsd(message.modelId ? getChatModel(message.modelId) : null, message.usage, message.fastMode === true);
+    const saved = estimateCacheSavingsUsd(message.modelId ? getPricingModel(message.modelId) : null, message.usage, message.fastMode === true, message.createdAt);
     if (saved == null) continue;
     found = true;
     savings += saved;
@@ -3679,13 +3838,15 @@ function CharacterAttireChip({ campaignId, name, attireEnabled, nextTurn }: { ca
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
+  // The chip shows the scene's text; the attire record is kept under the character's name.
+  const lookupName = sanitizeCharacterName(name) ?? name.trim();
 
   useEffect(() => {
     if (!open || !campaignId || !attireEnabled) return;
     let canceled = false;
     setLoading(true);
     setError(null);
-    getCharacterAttire(campaignId, name)
+    getCharacterAttire(campaignId, lookupName)
       .then((r) => { if (!canceled) { setRecord(r); setDraft(r.attireDescription); } })
       .catch((err: unknown) => {
         if (canceled) return;
@@ -3701,7 +3862,7 @@ function CharacterAttireChip({ campaignId, name, attireEnabled, nextTurn }: { ca
       })
       .finally(() => { if (!canceled) setLoading(false); });
     return () => { canceled = true; };
-  }, [open, campaignId, name, attireEnabled]);
+  }, [open, campaignId, lookupName, attireEnabled]);
 
   const save = async () => {
     if (!campaignId) return;
@@ -3710,7 +3871,7 @@ function CharacterAttireChip({ campaignId, name, attireEnabled, nextTurn }: { ca
       // `turn`: stamp the manual edit at the loaded tail + 1 (the composer
       // knows its transcript; the server resolves the campaign's current turn
       // only when the field is absent).
-      const updated = await updateCharacterAttire(campaignId, name, { attireDescription: draft.trim(), reason: "manual edit", turn: nextTurn });
+      const updated = await updateCharacterAttire(campaignId, lookupName, { attireDescription: draft.trim(), reason: "manual edit", turn: nextTurn });
       setRecord(updated);
       setEditing(false);
       setError(null);
@@ -3794,7 +3955,8 @@ function CharacterAttireChipList({ campaignId, names, attireEnabled, nextTurn }:
   );
 }
 
-function SceneDivider({ location, present, presentUnaware, notPresent, reason, date, time, validator, resolution, onResolve, onEditSave, autoRegen, isLiveTail, disabled, campaignId, attireEnabled, nextTurn }: {
+/** The divider above a scene-bearing message. Exported for its test. */
+export function SceneDivider({ location, present, presentUnaware, notPresent, reason, date, time, validator, resolution, onResolve, onEditSave, autoRegen, isLiveTail, disabled, campaignId, attireEnabled, nextTurn }: {
   location: string;
   present: string[];
   presentUnaware: string[];

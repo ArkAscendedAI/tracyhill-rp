@@ -15,7 +15,7 @@ import {
   type UpdateProviderKeysRequest,
 } from "@tracyhill-rp/contracts";
 
-import { CUSTOM_ENDPOINT_TEXT_MAX, customEndpointDraftsProblem } from "./customEndpointDrafts";
+import { CUSTOM_ENDPOINT_TEXT_MAX, customEndpointDraftsProblem, newEndpointDraftId, tokenCountForSave } from "./customEndpointDrafts";
 import { getProviderKeys, updateProviderKeys } from "./providerKeyApi";
 import { API_KEY_PROVIDERS } from "./providerList";
 import { SubscriptionCards } from "./SubscriptionCards";
@@ -61,6 +61,7 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
     enabled: open,
   });
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: updateProviderKeys,
     onSuccess: (data) => {
       cacheUserQuery(["provider-keys"], data);
@@ -141,8 +142,8 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
           models: endpoint.models.filter((model) => model.id.trim()).map((model) => ({
             id: model.id.trim(),
             label: model.label.trim(),
-            maxOut: clampNumber(model.maxOut, 1, 2_097_152, 4096),
-            ctx: clampNumber(model.ctx, 1, 10_000_000, 128000),
+            maxOut: tokenCountForSave(model.maxOut, 1, 2_097_152, 4096),
+            ctx: tokenCountForSave(model.ctx, 1, 10_000_000, 128000),
           })),
         }))
         .filter((endpoint) => endpoint.name.trim() && endpoint.baseUrl.trim());
@@ -159,7 +160,7 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
               <h3>Pay-as-you-go providers</h3>
             </div>
           </div>
-          <p className="muted small-copy">A key stored here is used for this account instead of the server's shared key, where the server has one. Replacing a key updates chat, image generation, pipeline, and wizard runtime selection.</p>
+          <p className="muted small-copy">A key stored here is used for this account instead of the server's shared key, where the server has one. Replacing a key updates chat, pipeline, and wizard runtime selection.</p>
           {query.isLoading ? <p className="muted small-copy">Loading provider key status…</p> : null}
           {query.error ? <p className="error">{query.error.message}</p> : null}
           {statusUnknown ? (
@@ -239,7 +240,10 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
                   className="secondary-button"
                   disabled={busy}
                   onClick={() => {
-                    setEndpointDrafts((current) => [...current, createNewEndpointDraft()]);
+                    // The draft (and its random id) is made here, outside the state updater, so nothing in it can throw
+                    // during a render.
+                    const draft = createNewEndpointDraft();
+                    setEndpointDrafts((current) => [...current, draft]);
                     setEndpointsTouched(true);
                   }}
                 >
@@ -282,6 +286,7 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
                     <input
                       aria-label={`Custom endpoint base URL ${index + 1}`}
                       placeholder="https://api.example.com/v1"
+                      maxLength={CUSTOM_ENDPOINT_TEXT_MAX.baseUrl}
                       value={endpoint.baseUrl}
                       onChange={(event) => updateEndpoint(index, { baseUrl: event.target.value })}
                       disabled={busy}
@@ -292,6 +297,7 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
                     <input
                       aria-label={`Custom endpoint API key ${index + 1}`}
                       type="password"
+                      maxLength={CUSTOM_ENDPOINT_TEXT_MAX.apiKey}
                       value={endpoint.apiKeyInput}
                       placeholder={endpoint.keyNeedsReentry ? "Stored key unreadable — re-enter" : endpoint.hasKey && endpoint.apiKeyMode !== "clear" ? "Stored key kept unless replaced" : "Leave blank for local/no-auth servers"}
                       onChange={(event) => updateEndpoint(index, {
@@ -372,6 +378,7 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
                           aria-label={`Custom endpoint model max output ${index + 1}-${modelIndex + 1}`}
                           min={1}
                           max={2_097_152}
+                          step={1}
                           value={model.maxOut}
                           onChange={(v) => updateEndpointModel(index, modelIndex, { maxOut: v })}
                           disabled={busy}
@@ -380,6 +387,7 @@ export function ProviderKeysDialog({ open, onClose }: ProviderKeysDialogProps) {
                           aria-label={`Custom endpoint model context ${index + 1}-${modelIndex + 1}`}
                           min={1}
                           max={10_000_000}
+                          step={1}
                           value={model.ctx}
                           onChange={(v) => updateEndpointModel(index, modelIndex, { ctx: v })}
                           disabled={busy}
@@ -481,7 +489,7 @@ function createEndpointDraft(endpoint: Awaited<ReturnType<typeof getProviderKeys
 
 function createNewEndpointDraft(): CustomEndpointDraft {
   return {
-    id: `ep_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+    id: newEndpointDraftId(),
     name: "",
     baseUrl: "",
     apiFormat: "chat-completions",
@@ -501,11 +509,6 @@ function createEmptyEndpointModel() {
     maxOut: 4096,
     ctx: 128000,
   };
-}
-
-function clampNumber(value: number, min: number, max: number, fallback: number) {
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(value, max));
 }
 
 function createUnknownStatusMap(): ProviderKeyStatusMap {

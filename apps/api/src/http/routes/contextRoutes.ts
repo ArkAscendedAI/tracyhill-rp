@@ -2,7 +2,9 @@ import { DEFAULT_EMBEDDING_MODEL, getChatModel } from "@tracyhill-rp/model-catal
 import { Router } from "express";
 
 import { contextPreviewRequestSchema, contextPreviewResponseSchema, embeddingRebuildRequestSchema, lorebookEmbeddingStatusSchema, promptFragmentsResponseSchema } from "@tracyhill-rp/contracts";
+import { composerTranscript } from "../../domain/chat/chatService";
 import { listPromptFragments } from "../../domain/chat/promptFragments";
+import { OPENING_SCENE_ROLE } from "../../domain/chat/openingScene";
 import { normalizePresentNames } from "../../domain/chat/sceneParser";
 
 import type { ContextEngine } from "../../domain/context/contextEngine";
@@ -12,8 +14,21 @@ import type { UserRepository } from "../../domain/users/userRepository";
 import type { SessionRepository } from "../../domain/workspace/sessionRepository";
 import type { CampaignRepository } from "../../domain/campaigns/campaignRepository";
 import type { MessageRepository } from "../../domain/chat/messageRepository";
+import type { CustomEndpointRepository } from "../../domain/providerKeys/customEndpointRepository";
+import { resolveChatModelConfig } from "../../domain/providerKeys/chatModelConfig";
+import type { ApiJobs } from "../../domain/jobs/apiJobs";
+import { HttpError } from "../../lib/httpError";
 import { describeIssues } from "../describeIssues";
+import { idempotencyKeyOf, sendJob } from "../jobResponses";
 import { createRequireAuth } from "../middleware/requireAuth";
+
+/**
+ * A rebuild's deadline: ten minutes, and two more per batch of 32 entries (a batch's call has 60 s, and a failed batch
+ * is retried entry by entry until three fail in a row).
+ */
+export function embeddingDeadlineMs(entries: number): number {
+  return (10 + 2 * Math.ceil(entries / 32)) * 60_000;
+}
 
 export function createContextRoutes(deps: {
   contextEngine: ContextEngine;
@@ -23,6 +38,8 @@ export function createContextRoutes(deps: {
   sessions: SessionRepository;
   campaigns: CampaignRepository;
   messages: MessageRepository;
+  customEndpoints: CustomEndpointRepository;
+  jobs: ApiJobs;
 }) {
   const router = Router();
   router.use(createRequireAuth(deps.users));
@@ -38,9 +55,13 @@ export function createContextRoutes(deps: {
       if (!session?.campaignId) { res.status(404).json({ error: "session not found or not a campaign session" }); return; }
       const campaign = deps.campaigns.findById(userId, session.campaignId);
       if (!campaign) { res.status(404).json({ error: "campaign not found" }); return; }
-      const history = deps.messages.listForSession(userId, session.id)
-        .filter(m => m.role !== "cold-start")
+      // The live turn's history, built the same way: the opening scene is turn 0 and stays out of the engine's history
+      // and so out of its turn count; the engine scans it on its own while the scan window reaches it.
+      const transcript = deps.messages.listForSession(userId, session.id);
+      const history = transcript
+        .filter(m => m.role !== OPENING_SCENE_ROLE)
         .map(m => ({ role: m.role, content: m.content }));
+      const openingScene = transcript.find(m => m.role === OPENING_SCENE_ROLE)?.content ?? null;
       // Live-turn parity: the same two lists chatService
       // passes. The aware list drives the scene-present guarantee, the budget
       // subtraction for guaranteed entries and knownBy routing; the
@@ -60,10 +81,11 @@ export function createContextRoutes(deps: {
         session: { id: session.id, contextOverridesJson: session.contextOverridesJson },
         campaign: { id: campaign.id },
         history,
+        openingScene,
         userTurnText: parsed.data.prompt,
-        // Defaults true (preview never mutates). A caller can pass dryRun:false to
-        // assemble-and-commit, but the preview surface keeps the safe default. A
-        // dry run records no tracker-freshness event (the engine's rule).
+        // Defaults true (preview never mutates). dryRun:false only adds the two
+        // events a dry run skips (retrieval starvation, a stale Thread Index);
+        // this route never commits activation state either way.
         dryRun: parsed.data.dryRun,
         presentCharacters,
         presentUnawareCharacters,
@@ -97,38 +119,57 @@ export function createContextRoutes(deps: {
       if (!campaign) { res.status(404).json({ error: "campaign not found" }); return; }
       const modelId = typeof req.query.modelId === "string" && req.query.modelId ? req.query.modelId : null;
       const model = modelId ? { id: modelId, provider: getChatModel(modelId)?.provider ?? "custom" } : null;
+      const settings = deps.contextEngine.resolveSettings(session);
+      const antiRepetitionJson = (campaign as { antiRepetitionJson?: string | null }).antiRepetitionJson ?? null;
+      // Whether the next turn's transcript starts at the opening scene, from the live turn's own window over the
+      // session's messages and the next user message (its text does not move the window start).
+      const rows = deps.messages.listForSession(userId, session.id);
+      const openingPresent = rows[0]?.role === OPENING_SCENE_ROLE;
+      const composer = openingPresent ? resolveChatModelConfig(deps.customEndpoints, userId, modelId ?? session.modelId) : null;
+      const leadsNextTurn = composer
+        ? composerTranscript([...rows, { role: "user", content: "" }], { isCampaignSession: true, campaign: { systemPrompt: campaign.systemPrompt, antiRepetitionJson }, contextSettings: settings, model: composer })[0]?.role === OPENING_SCENE_ROLE
+        : false;
       res.json(promptFragmentsResponseSchema.parse({
         fragments: listPromptFragments({
-          settings: deps.contextEngine.resolveSettings(session),
+          settings,
           model,
           campaignPrompt: campaign.systemPrompt ?? null,
-          antiRepetitionJson: (campaign as { antiRepetitionJson?: string | null }).antiRepetitionJson ?? null,
+          antiRepetitionJson,
+          openingScene: { present: openingPresent, leadsNextTurn },
         }),
       }));
     } catch (error) { next(error); }
   });
 
-  // Embedding rebuild
-  router.post("/embeddings/rebuild", async (req, res, next) => {
+  // Embedding rebuild, as a job (202): every enabled entry of the campaign (only the stale ones with staleOnly), with
+  // its count as the job's progress. A page that opens again finds it (GET /api/jobs?kind=embeddings&campaignId=).
+  router.post("/embeddings/rebuild-jobs", async (req, res, next) => {
     try {
       const parsed = embeddingRebuildRequestSchema.safeParse(req.body);
       if (!parsed.success) { res.status(400).json({ error: `invalid rebuild request: ${describeIssues(parsed.error)}` }); return; }
       const userId = req.session.userId!;
-      const entries = deps.lorebook.listEnabledForCampaign(userId, parsed.data.campaignId);
+      const target = { campaignId: parsed.data.campaignId, model: parsed.data.model };
+      const key = idempotencyKeyOf(req);
+      const earlier = deps.jobs.existing(userId, "embeddings", key, target);
+      if (earlier) { await sendJob(res, deps.jobs, userId, earlier); return; }
+      if (!deps.campaigns.findById(userId, target.campaignId)) throw new HttpError(404, "campaign not found");
+      const entries = deps.lorebook.listEnabledForCampaign(userId, target.campaignId);
       const toIndex = entries.map(e => ({ id: e.id, userId: e.userId, content: e.content }));
-      // staleOnly: Android has sent this flag since it shipped; it was
-      // accepted and ignored — every "rebuild stale" was a full paid rebuild.
-      const indexed = await deps.embeddingService.indexEntries(toIndex, parsed.data.model, { staleOnly: parsed.data.staleOnly });
-      res.json({ indexed, total: entries.length });
+      const job = deps.jobs.start({
+        userId, kind: "embeddings", target, idempotencyKey: key, stage: "Embedding the lorebook",
+        deadlineMs: embeddingDeadlineMs(toIndex.length),
+        run: async ({ signal, progress }) => {
+          const indexed = await deps.embeddingService.indexEntries(toIndex, target.model, { staleOnly: parsed.data.staleOnly, signal, onProgress: progress });
+          return { indexed, total: entries.length };
+        },
+      });
+      await sendJob(res, deps.jobs, userId, job);
     } catch (error) { next(error); }
   });
 
-  // Embedding status. The repository counts `total`; the contract and both
-  // clients (web LorebookPanel, Android LorebookEmbeddingStatus) read
-  // `totalEntries`, which this route never sent, so the web's "N/M embedded"
-  // footer never rendered and Android's embedding bar (hidden at a total of 0,
-  // Gson's default) never showed.
-  // Parsed through the contract so the shape cannot drift from the clients again.
+  // Embedding status. The repository counts `total`; the contract and the
+  // clients read `totalEntries`. Parsed through the contract so the shape
+  // cannot drift from what the clients read.
   router.get("/embeddings/status", (req, res, next) => {
     try {
       const userId = req.session.userId!;

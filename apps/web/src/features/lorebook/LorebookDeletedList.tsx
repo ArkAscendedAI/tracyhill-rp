@@ -30,6 +30,7 @@ export function LorebookDeletedList({ campaignId, campaignName, onRestored }: Pr
   });
   // The campaign is pinned at click time, so a switch while it runs refreshes the right lists.
   const restore = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ entry }: { entry: LorebookDeletedEntry; campaignId: string }) => revertEntry(entry.entryId, entry.revisionId),
     onSuccess: (_result, vars) => { setConfirmId(null); setError(""); onRestored(vars.entry, vars.campaignId); },
     onError: (e) => setError(e instanceof Error ? e.message : "restore failed"),

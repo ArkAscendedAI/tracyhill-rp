@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import type { CampaignAuditMode, ProviderKeyListResponse } from "@tracyhill-rp/contracts";
+import type { CampaignAuditMode, CampaignAuditStatusResponse, ProviderKeyListResponse } from "@tracyhill-rp/contracts";
 import type { AvailableChatModel } from "../auth/providerKeyApi";
 import { ModelDialOptions } from "../chat/modelDialOptions";
 
@@ -54,6 +54,7 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
   const report = status?.status === "completed" ? status.report : null;
 
   const runMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: () => enqueueCampaignAudit(campaignId, {
       mode,
       modelId: effectiveModelId,
@@ -71,8 +72,9 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
   return (
     <Dialog open onClose={onClose} label="Campaign Audit" eyebrow="Campaign" title={<>Campaign Audit — {campaignName}</>} icon="search" size="lg" className="audit-dialog" bodyClassName="dialog-body-stack" dismissOnBackdrop>
         <p className="muted small-copy" style={{ margin: 0 }}>
-          Reconciles the lorebook against the whole story from message 1 — no watermarks, nothing is ever “past review.”
-          Fixes auto-apply after an adversarial check (every write is revisioned and revertible); ambiguous findings are flagged, never guessed.
+          A quick audit checks the lorebook's entries against each other for contradictions and outdated facts. A full
+          audit reads the whole story first, for anything the lorebook missed or got wrong, and then runs a quick audit. On
+          a long campaign it can take hours.
         </p>
         {error && <p className="error" role="alert">{error}</p>}
         {/* A failed status read is not "no audit has run": it says so, with Retry, above the form, or above the
@@ -84,11 +86,11 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
             <div className="row gap-sm wrap-row">
               <label className={`world-mode ${mode === "quick" ? "active" : ""}`}>
                 <input type="radio" checked={mode === "quick"} onChange={() => setMode("quick")} />
-                Quick — lorebook coherence only (minutes)
+                Quick
               </label>
               <label className={`world-mode ${mode === "full" ? "active" : ""}`}>
                 <input type="radio" checked={mode === "full"} onChange={() => setMode("full")} />
-                Full — re-read the entire story first (long)
+                Full
               </label>
             </div>
             <div className="row gap-sm">
@@ -102,10 +104,9 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
             </div>
             <div className="row end">
               <span className="muted small-copy">
-                {status?.status === "failed" ? `Last audit failed: ${status.error ?? "unknown"}` :
-                  status?.completedAt ? `Last audit (${status.mode ?? "?"}${status.auto ? ", auto" : ""}) ${new Date(status.completedAt).toLocaleString()}` : ""}
+                {auditStatusLine(status)}
               </span>
-              <button disabled={runMutation.isPending || !effectiveModelId} title={effectiveModelId ? undefined : "No chat model is available — add a provider key first"} onClick={() => runMutation.mutate()}>
+              <button disabled={runMutation.isPending || !effectiveModelId} title={effectiveModelId ? undefined : "No chat model is available. Add a provider key first."} onClick={() => runMutation.mutate()}>
                 {runMutation.isPending ? "Starting…" : "Run audit"}
               </button>
             </div>
@@ -115,7 +116,7 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
             <p className="small-copy">
               Auditing ({status?.mode ?? "?"})… {status?.progress ? <strong>{stageLabel(status.progress.stage)} {status.progress.current}/{status.progress.total}</strong> : "starting"}
             </p>
-            <p className="muted small-copy" style={{ margin: 0 }}>A full audit on a long campaign can take an hour — you can close this dialog; the run continues and the report lands here.</p>
+            <p className="muted small-copy" style={{ margin: 0 }}>You can close this dialog. The audit keeps running, and its report appears here.</p>
           </div>
         )}
 
@@ -135,7 +136,7 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
             ) : null}
             {report.appliedDetails.length > 0 ? (
               <details>
-                <summary className="small-copy"><strong>Applied changes</strong> ({report.appliedDetails.length}) — revertible per entry via lorebook History</summary>
+                <summary className="small-copy"><strong>Applied changes</strong> ({report.appliedDetails.length}), each revertible from its entry's History</summary>
                 <ul className="audit-list">
                   {report.appliedDetails.map((a, i) => <li key={i} className="small-copy">{a.op} — {a.name}</li>)}
                 </ul>
@@ -145,7 +146,7 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
               <details open>
                 {/* A held row is a blast-radius cap, a mid-audit collision or a write the server refused, and
                     each carries its own reason; the heading names none of them. */}
-                <summary className="small-copy error"><strong>Held</strong> ({report.held.length}) — each with its reason</summary>
+                <summary className="small-copy error"><strong>Held</strong> ({report.held.length})</summary>
                 <ul className="audit-list">
                   {report.held.map((h, i) => <li key={i} className="small-copy">{h.reason}</li>)}
                 </ul>
@@ -153,7 +154,7 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
             ) : null}
             {report.ambiguous.length > 0 ? (
               <details>
-                <summary className="small-copy"><strong>Flagged for you</strong> ({report.ambiguous.length}) — ambiguous or unverdicted; never auto-applied. Rule on them via the <Icon name="scale" size={12} /> Findings chip in the status strip.</summary>
+                <summary className="small-copy"><strong>Flagged for you</strong> ({report.ambiguous.length}): rule on them from the <Icon name="scale" size={12} /> Findings chip in the status strip.</summary>
                 <ul className="audit-list">
                   {report.ambiguous.map((a, i) => <li key={i} className="small-copy">{a}</li>)}
                 </ul>
@@ -161,7 +162,7 @@ export function CampaignAuditDialog({ open, onClose, campaignId, campaignName, s
             ) : null}
             {report.refuted.length > 0 ? (
               <details>
-                <summary className="small-copy"><strong>Refuted findings</strong> ({report.refuted.length}) — what the verifier killed, with reasons</summary>
+                <summary className="small-copy"><strong>Refuted findings</strong> ({report.refuted.length})</summary>
                 <ul className="audit-list">
                   {report.refuted.map((r, i) => <li key={i} className="small-copy">{r.finding} — <span className="muted">{r.reason}</span></li>)}
                 </ul>
@@ -194,4 +195,17 @@ function stageLabel(stage: string): string {
     case "apply": return "applying";
     default: return stage;
   }
+}
+
+/** What an audit that stopped part way may have written already, and where to find it. */
+export const AUDIT_STOPPED_CHANGES_NOTE = "Changes made before it stopped are in each entry's History.";
+
+/** The latest run in one line: failed, canceled, or finished with its mode and time; empty when none has ended. */
+export function auditStatusLine(status: Pick<CampaignAuditStatusResponse, "status" | "error" | "completedAt" | "mode" | "auto"> | null | undefined): string {
+  if (!status) return "";
+  const when = status.completedAt ? new Date(status.completedAt).toLocaleString() : null;
+  const reason = status.error ? status.error.replace(/\.+$/, "") : null;
+  if (status.status === "failed") return `Last audit failed: ${reason ?? "unknown"}. ${AUDIT_STOPPED_CHANGES_NOTE}`;
+  if (status.status === "canceled") return `Last audit canceled${when ? ` ${when}` : ""}${reason ? `: ${reason}` : ""}. ${AUDIT_STOPPED_CHANGES_NOTE}`;
+  return when ? `Last audit (${status.mode ?? "?"}${status.auto ? ", auto" : ""}) ${when}` : "";
 }

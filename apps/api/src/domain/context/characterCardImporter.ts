@@ -1,4 +1,5 @@
 import { createId } from "../../lib/ids";
+import { knowerNameKey } from "./knowers";
 import { estimateTokens } from "./lorebookTokenEstimator";
 import type { LorebookRepository } from "./lorebookRepository";
 import { capEntryName, duplicateKey, IMPORT_MAX_CONTENT_CHARS, mapStEntryToRow, parseSillyTavernLorebook, type RowMapContext } from "./lorebookImporter";
@@ -188,7 +189,11 @@ export function importCharacterCard(
   // the name ("Kesh" the ship) blocked the character's entry while the reply
   // said the existing one was kept.
   const existing = repo.listAllForCampaign(userId, campaignId);
-  const existingNames = new Set(existing.filter((e) => e.tag?.trim().toLowerCase() === "characters").map((e) => norm(e.name)));
+  // A person is matched by name key, as the knower code reads names: "Sofia Reyes (Mother)" and "Dr. Sofia Reyes" are
+  // the card "Sofia Reyes".
+  const personKey = (n: string) => knowerNameKey(n) || norm(n);
+  const existingNames = new Map<string, string>();
+  for (const e of existing) if (e.tag?.trim().toLowerCase() === "characters" && !existingNames.has(personKey(e.name))) existingNames.set(personKey(e.name), e.name);
   const existingDupes = new Set(existing.map((e) => duplicateKey(e.name, e.content)));
 
   const now = new Date().toISOString();
@@ -199,9 +204,12 @@ export function importCharacterCard(
   let createdCharacter = false;
   let skippedCharacter = false;
   let firmware = buildFirmware(data);
-  if (existingNames.has(norm(name))) {
+  const existingName = existingNames.get(personKey(name));
+  if (existingName !== undefined) {
     skippedCharacter = true;
-    warnings.push(`character "${name}" already has a characters entry — kept the existing one (not overwritten)`);
+    warnings.push(existingName === name
+      ? `character "${name}" already has a characters entry — kept the existing one (not overwritten)`
+      : `character "${name}" already has a characters entry "${existingName}" — kept it (not overwritten)`);
   } else if (firmware.trim()) {
     if (firmware.length > IMPORT_MAX_CONTENT_CHARS) {
       warnings.push(`character "${name}" firmware truncated from ${firmware.length} to ${IMPORT_MAX_CONTENT_CHARS} chars`);

@@ -87,7 +87,9 @@ export function createWorkspaceController(workspace: WorkspaceService) {
 
   const startSessionFromCampaign: RequestHandler = (req, res, next) => {
     try {
-      res.status(201).json(workspace.startSessionFromCampaign(req.session.userId!, String(req.params.campaignId)));
+      // 201 when the campaign's session was created, 200 when its existing session was opened.
+      const { created, state } = workspace.startSessionFromCampaign(req.session.userId!, String(req.params.campaignId));
+      res.status(created ? 201 : 200).json(state);
     } catch (error) {
       next(error);
     }

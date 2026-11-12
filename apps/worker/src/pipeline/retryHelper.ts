@@ -9,10 +9,9 @@ function isAbort(error: unknown, signal?: AbortSignal): boolean {
 }
 
 // A refused or reset connection, a temporary DNS failure and an undici socket
-// close: a sidecar or runner restart is
-// seconds long and the 30 s / 60 s backoff covers it. On 2026-09-09 a
-// sidecar restart failed five runs of one campaign at once with
-// "connect ECONNREFUSED …:7701" and "Codex App Server stopped", none retried.
+// close: a sidecar or runner restart is seconds long and the 30 s / 60 s
+// backoff covers it. Without this, one restart failed every run in flight
+// ("connect ECONNREFUSED …", "Codex App Server stopped") with none retried.
 const TRANSIENT_NETWORK_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EAI_AGAIN", "UND_ERR_SOCKET"]);
 const CAUSE_DEPTH = 3;
 
@@ -58,9 +57,11 @@ export function resumeCooldownMs(priorAttempts: number): number {
 export function isResumableError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return false;
   if (isTransientApiError(error, signal)) return true;
+  // An HTTP status, live or read back from a stored error's text, has already decided.
+  if (error instanceof Error && httpStatusOf(error) != null) return false;
   if (error instanceof Error && /exceeded its \d+-minute deadline/i.test(error.message)) return true;
-  if (error instanceof Error && /(quota|usage limit|too many requests|429)/i.test(error.message)) return true;
-  // The agent-service v1 stall watchdog (2026-07-10) interrupts zombie bridge
+  if (error instanceof Error && /\b(?:quota|usage limit|too many requests|429)\b/i.test(error.message) && !EXHAUSTED_QUOTA.test(error.message)) return true;
+  // The agent service's stall watchdog interrupts zombie bridge
   // queries and reports this string — same Max-window class as the deadline;
   // NOT in-place-retryable (each attempt would re-stall for minutes), but a
   // checkpointed requeue rides out the window.
@@ -68,8 +69,20 @@ export function isResumableError(error: unknown, signal?: AbortSignal): boolean 
   return false;
 }
 
-// Module-private since 2026-09-02: consumed only by isResumableError
-// and withRetry; `isResumableError` is the exported classifier.
+/** The status a provider's HTTP error stores in its text ("<provider> request failed with <status>: <body>"). */
+const STORED_STATUS = /\brequest failed with (\d{3})\b/;
+/** A quota or billing limit that waiting does not lift. */
+const EXHAUSTED_QUOTA = /insufficient_quota|\bbilling\b/i;
+
+/** The HTTP status of an error: the live status of a provider's HTTP error, else the one its stored text names. */
+function httpStatusOf(error: Error): number | null {
+  const live = getProviderHttpStatus(error);
+  if (live != null) return live;
+  const stored = STORED_STATUS.exec(error.message);
+  return stored ? Number(stored[1]) : null;
+}
+
+// Consumed only by isResumableError and withRetry; `isResumableError` is the exported classifier.
 function isTransientApiError(error: unknown, signal?: AbortSignal): boolean {
   // A canceled run must never be treated as transient — it should propagate
   // immediately, not retry through the 30s/60s backoff.
@@ -81,14 +94,14 @@ function isTransientApiError(error: unknown, signal?: AbortSignal): boolean {
   // NOT be retried on body wording (a 400 whose text happens to say "rate
   // limit"). The wording checks below remain for non-HTTP errors (bridge/SDK
   // strings, socket failures).
-  const status = getProviderHttpStatus(error);
-  if (status != null) return status === 429 || status === 408 || status >= 500;
+  const status = httpStatusOf(error);
+  if (status != null) return status === 408 || status >= 500 || (status === 429 && !EXHAUSTED_QUOTA.test(error.message));
   const msg = error.message.toLowerCase();
   // Status codes as whole tokens: a substring match classified
   // "prompt is too long: 1529102 tokens > 1000000 maximum" as an overload and
   // re-sent the same over-long prompt through the backoffs on every turn.
   if (msg.includes("overloaded") || /\b529\b/.test(msg)) return true;
-  if (msg.includes("rate") && msg.includes("limit")) return true;
+  if (/\brate[ _-]?limit(?:ed|s)?(?![a-z])|\btoo many requests\b|\b429\b/.test(msg)) return true;
   if (/\b503\b/.test(msg) || msg.includes("service unavailable")) return true;
   if (msg.includes("econnreset") || msg.includes("epipe") || msg.includes("broken pipe") || msg.includes("socket") || msg.includes("network")) return true;
   if (msg.includes("terminated") || msg.includes("premature close") || msg.includes("premature eof")) return true;
@@ -100,6 +113,9 @@ function isTransientApiError(error: unknown, signal?: AbortSignal): boolean {
   // failure) stays terminal.
   if (isTransientNetworkFailure(error)) return true;
   if (/\bapp server (?:stopped|exited)\b/.test(msg)) return true;
+  // The Codex bridge answered again after a dropped stream and the caller could not take back the first answer's
+  // text: the whole call is repeated.
+  if (msg.includes("reply restarted after a dropped stream")) return true;
   return false;
 }
 
@@ -124,8 +140,8 @@ export async function withRetry<T>(fn: () => Promise<T>, reset?: () => void, sig
 }
 
 // Hard per-call deadline for a worker LLM call. A hang is NOT an error — it never
-// resolves — so withRetry alone can't catch it; historically only the 60-min
-// stale-lock sweep did (the "47-minute hang" class). This races an inner
+// resolves — so withRetry alone can't catch it; without this only the 60-min
+// stale-lock sweep would. This races an inner
 // AbortController timer against the run's own cancel signal, passing a COMBINED
 // signal into the call. On deadline (the run itself NOT canceled) it throws a
 // plain Error — deliberately NOT an AbortError — so the worker's catch treats it
@@ -152,14 +168,14 @@ export async function withDeadline<T>(
   }
 }
 
-// 30 min: generous headroom for the heaviest worker calls (Mara-scale
-// campaign_review deep-refresh / world-tick on a big cast can legitimately run
-// long on the slow Max/CLI bridge). This MUST stay BELOW provider-runtime's
+// 30 min: generous headroom for the heaviest worker calls (a campaign audit or
+// a world tick on a big cast can legitimately run long on a subscription
+// model). This MUST stay BELOW provider-runtime's
 // CHAT_STREAM_TIMEOUT_MS (35 min) so THIS deadline governs and a hang surfaces as
 // a clean failure (markFailed + system_event), not a provider-timeout AbortError
 // that the worker catch would misclassify as a cancel. Healthy calls finish in
 // seconds-to-minutes and never approach it.
-// The WIZARD opted out entirely (2026-08-09): its calls run
+// The WIZARD opted out entirely: its calls run
 // undeadlined with streamTimeoutMs: 0, and its Cancel is the only stop — a
 // corpus generation on a big canon cast can legitimately exceed any fixed timer.
 export const WORKER_LLM_DEADLINE_MS = 30 * 60_000;

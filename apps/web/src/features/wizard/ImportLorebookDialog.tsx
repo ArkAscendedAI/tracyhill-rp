@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 
 import { importWizardRunRequestSchema } from "@tracyhill-rp/contracts";
@@ -8,7 +8,7 @@ import { stringMaxLength } from "../lorebook/contractBounds";
 import { AutoTextarea } from "../../shared/ui/AutoTextarea";
 import { Dialog } from "../../shared/ui/Dialog";
 import { importWizardRun } from "./wizardApi";
-import { campaignNameFromFile, estimateImportCalls, summarizeLorebookFile, type LorebookFileSummary } from "./lorebookFile";
+import { campaignNameFromFile, estimateImportCalls, latestFileReader, offeredModelId, summarizeLorebookFile, type LorebookFileSummary } from "./lorebookFile";
 
 // Import a SillyTavern lorebook as a new campaign. The wizard converts it in the
 // background and the owner reviews the result in the wizard review before anything is created.
@@ -41,8 +41,12 @@ export function ImportLorebookDialog({ open, wizardBusy, onClose, onImported }: 
   const models = buildAvailableChatModels(providerConfig.data);
   // The owner's pick, else the deployment's default model when this account can run it, else the first model with a key
   // (the wizard's rule).
-  const modelId = modelIdRaw ?? usableDefaultModelId(providerConfig.data, models) ?? models[0]?.id ?? "";
+  // A pick the list no longer offers (its key removed) falls back, so the request sends the model the picker shows.
+  const modelId = offeredModelId(modelIdRaw, models, usableDefaultModelId(providerConfig.data, models) ?? models[0]?.id ?? "");
+  // Only the newest chosen file is read in.
+  const readFile = useRef(latestFileReader()).current;
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: importWizardRun,
     onSuccess: (response) => onImported(response.runId),
   });
@@ -54,9 +58,7 @@ export function ImportLorebookDialog({ open, wizardBusy, onClose, onImported }: 
     setFile(null);
     mutation.reset();
     if (!chosen) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result ?? "");
+    readFile(chosen, (text) => {
       let json: unknown;
       try {
         json = JSON.parse(text);
@@ -70,9 +72,7 @@ export function ImportLorebookDialog({ open, wizardBusy, onClose, onImported }: 
         return;
       }
       setFile({ name: chosen.name, json, summary });
-    };
-    reader.onerror = () => setFileError("The file could not be read.");
-    reader.readAsText(chosen);
+    }, () => setFileError("The file could not be read."));
   };
 
   const suggestedName = file ? file.summary.bookName ?? campaignNameFromFile(file.name) : "";

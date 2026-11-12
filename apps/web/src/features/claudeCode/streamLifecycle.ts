@@ -85,3 +85,25 @@ export function nextTerminalFlag(current: boolean, event: { type: string; _idx?:
   if (event._idx !== undefined) return false;
   return current;
 }
+
+// What a connection does with a persisted event's index. A full replay (after = -1) applies every event in file
+// order. A resumed connection (after >= 0) expects each index above its cursor; one at or below it means the
+// numbering under the cursor is not the one it was taken from, so the transcript is reloaded from the start rather
+// than an event skipped or applied twice.
+export function classifyIndex(after: number, cursor: number, idx: number): "apply" | "reload" {
+  if (after < 0) return "apply";
+  return idx > cursor ? "apply" : "reload";
+}
+
+// One reload from the start per stream key per minute, so a log whose numbering is broken cannot loop.
+export const INDEX_RELOAD_INTERVAL_MS = 60_000;
+
+export function indexReloadAllowed(lastReloadAt: number | undefined, now: number): boolean {
+  return lastReloadAt === undefined || now - lastReloadAt >= INDEX_RELOAD_INTERVAL_MS;
+}
+
+// Whether a session switch may keep the live connection: only when the connection itself reported that session
+// (its own `system` event). A connection that has not named its session yet belongs to no session.
+export function shouldKeepLiveConnection(input: { live: boolean; connectionSessionId: string | null; sessionId: string }): boolean {
+  return input.live && input.connectionSessionId === input.sessionId;
+}

@@ -13,6 +13,14 @@ export class MessageAttachmentRepository {
       .all();
   }
 
+  /** Every attachment of a session, oldest first. */
+  listForSession(userId: string, sessionId: string) {
+    return this.db.select().from(messageAttachments)
+      .where(and(eq(messageAttachments.userId, userId), eq(messageAttachments.sessionId, sessionId)))
+      .orderBy(asc(messageAttachments.createdAt))
+      .all();
+  }
+
   createAttachment(input: typeof messageAttachments.$inferInsert) {
     this.db.insert(messageAttachments).values(input).run();
   }

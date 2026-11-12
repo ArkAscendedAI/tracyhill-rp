@@ -7,6 +7,7 @@ import type {
   PipelineRunsResponse,
   RecapStatusResponse,
 } from "@tracyhill-rp/contracts";
+import { CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS } from "@tracyhill-rp/contracts";
 
 import { createLogger } from "@tracyhill-rp/logging";
 import { getConfiguredDefaultModelId } from "@tracyhill-rp/model-catalog";
@@ -18,7 +19,6 @@ import { UserRepository } from "../users/userRepository";
 import { SessionRepository } from "../workspace/sessionRepository";
 import { PipelineRunRepository } from "./pipelineRunRepository";
 import { PIPELINE_KIND_PRIORITY } from "./pipelineQueueService";
-
 
 const pipelineLogger = createLogger("pipeline-service");
 
@@ -76,17 +76,20 @@ export class PipelineService {
     if (this.runs.hasQueuedOrRunningByKindAndCampaign("recap", campaignId)) {
       throw new HttpError(409, "a recap is already queued or running for this campaign");
     }
-    // The recap uses the SESSION's rolling model (same resolution + fallback as
-    // the auto-enqueued workers). This read was campaign-ONLY before 0077, so the
-    // session's rollingModel/workerEffort dials were ignored outright.
+    // The recap uses the SESSION's rolling model, effort and fast-mode switch, each
+    // falling back to the same default the Engine panel shows and the
+    // auto-enqueued workers resolve: a dial the session never set takes the
+    // contract default, never a second default of its own.
     const sessionDials = (() => {
       try { return JSON.parse(session.contextOverridesJson ?? "{}") as { rollingModel?: unknown; workerEffort?: unknown; openaiFastModeEnabled?: unknown }; }
       catch { return {}; }
     })();
-    const recapModel = (typeof sessionDials.rollingModel === "string" && sessionDials.rollingModel ? sessionDials.rollingModel : null)
-      ?? getConfiguredDefaultModelId() ?? "claude-haiku-4-5-bridge";
-    const workerEffort = typeof sessionDials.workerEffort === "string" && sessionDials.workerEffort ? sessionDials.workerEffort : "model-max";
-    const openaiFastMode = sessionDials.openaiFastModeEnabled === true;
+    const recapModel = (typeof sessionDials.rollingModel === "string" && sessionDials.rollingModel.trim() ? sessionDials.rollingModel : null)
+      ?? getConfiguredDefaultModelId() ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.rollingModel;
+    const workerEffort = typeof sessionDials.workerEffort === "string" && sessionDials.workerEffort ? sessionDials.workerEffort : CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.workerEffort;
+    const openaiFastMode = typeof sessionDials.openaiFastModeEnabled === "boolean"
+      ? sessionDials.openaiFastModeEnabled
+      : CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled;
     const now = new Date().toISOString();
     const id = createId();
     this.runs.createRun({
@@ -100,16 +103,24 @@ export class PipelineService {
     return { runId: id, campaignId, sessionId: session.id, status: "queued" };
   }
 
+  /** The newest recap run's status beside the newest completed recap's text, so a canceled or failed newer run does
+   *  not hide the recap already stored. */
   getLatestRecap(userId: string, campaignId: string, sessionId?: string | null): RecapStatusResponse {
     this.requireCampaign(userId, campaignId);
-    const latest = this.runs.listForCampaign(userId, campaignId)
-      .find((r) => r.kind === "recap" && (!sessionId || r.sessionId === sessionId));
-    if (!latest) return { runId: null, status: null, recap: null, error: null, requestedAt: null, completedAt: null };
+    const recaps = this.runs.listForCampaign(userId, campaignId)
+      .filter((r) => r.kind === "recap" && (!sessionId || r.sessionId === sessionId));
+    const latest = recaps[0];
+    if (!latest) return { runId: null, status: null, recap: null, error: null, requestedAt: null, completedAt: null, recapCompletedAt: null };
     let recap: string | null = null;
-    try {
-      const details = JSON.parse(latest.detailsJson ?? "{}");
-      if (typeof details?.summary === "string" && details.summary) recap = details.summary;
-    } catch { /* malformed details — surface status without content */ }
+    let recapCompletedAt: string | null = null;
+    for (const run of recaps) {
+      if (run.status !== "completed") continue;
+      const summary = recapSummaryOf(run.detailsJson);
+      if (!summary) continue;
+      recap = summary;
+      recapCompletedAt = run.completedAt ?? null;
+      break;
+    }
     return {
       runId: latest.id,
       status: latest.status as PipelineRunStatus,
@@ -117,6 +128,7 @@ export class PipelineService {
       error: latest.error ?? null,
       requestedAt: latest.requestedAt,
       completedAt: latest.completedAt ?? null,
+      recapCompletedAt,
     };
   }
 
@@ -166,3 +178,12 @@ export class PipelineService {
   }
 }
 
+/** A recap run's stored text; null when its details hold none or cannot be read. */
+function recapSummaryOf(detailsJson: string | null): string | null {
+  try {
+    const details = JSON.parse(detailsJson ?? "{}") as { summary?: unknown } | null;
+    return typeof details?.summary === "string" && details.summary ? details.summary : null;
+  } catch {
+    return null;
+  }
+}

@@ -149,16 +149,29 @@ export interface ProviderKeyLookup {
 }
 
 // Providers hard-cap embedding input (OpenAI: 8,192 tokens; a 400, not a
-// truncation). One over-cap entry used to fail its whole 32-entry batch, the
-// rethrow killed every batch after it, and each subsequent worker run re-failed
-// identically — the 2026-08-27 poisoned-batch outage, where a single bloated
-// character entry blocked a full day of new entries from indexing. Inputs are
+// truncation). One over-cap entry would fail its whole 32-entry batch, the
+// rethrow would kill every batch after it, and each later worker run would fail
+// identically, so a single bloated entry could keep every new entry from indexing. Inputs are
 // truncated to this cap FOR THE VECTOR ONLY (retrieval always injects the full
 // row content; the stored hash is of the full content so any edit re-embeds),
 // and the truncation is surfaced as a warn event. 28,000 chars ≈ 8,000
 // estimator tokens; real tokenization of prose lands well under every
 // provider's cap.
 export const MAX_EMBED_INPUT_CHARS = 28_000;
+
+/** Entries that may fail one by one in a run before it stops (a provider that answers 400 for a dead key would
+ *  otherwise be called once per entry of the whole lorebook). */
+export const EMBED_ITEM_FAILURES_MAX = 50;
+
+/** Whether an embedding error is about the one input (too long, invalid) rather than the provider (key, quota,
+ *  network, server). */
+export function isItemLevelEmbedError(err: unknown): boolean {
+  const status = typeof err === "object" && err !== null ? (err as { status?: unknown; statusCode?: unknown }).status ?? (err as { statusCode?: unknown }).statusCode : undefined;
+  if (typeof status === "number") return status === 400 || status === 413 || status === 422;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/\b(?:401|403|429|5\d\d)\b/u.test(message)) return false;
+  return /\b(?:400|413|422)\b|too long|too many tokens|maximum context|context length|token limit|input (?:is )?(?:too|length)|invalid input/iu.test(message);
+}
 
 export class EmbeddingService {
   constructor(
@@ -203,7 +216,12 @@ export class EmbeddingService {
     }
     try {
       const results = await provider.embed([text], model, "query", signal);
-      if (!results[0]) return null;
+      if (!results[0] || results[0].length === 0) {
+        if (userId) {
+          recordSystemEvent({ userId, source: "embed_query", severity: "warn", message: `the embedding provider returned no vector for the query (${model}) — semantic retrieval degraded to keyword-only`, details: { model } });
+        }
+        return null;
+      }
       return new Float32Array(results[0]);
     } catch (err) {
       // A user Stop mid-assembly (2026-09-04): the abort is the caller's doing,
@@ -226,7 +244,17 @@ export class EmbeddingService {
     }
   }
 
-  async indexEntries(entries: { id: string; userId: string; content: string }[], model: string, opts?: { staleOnly?: boolean }): Promise<number> {
+  /**
+   * Embeds the entries under the model in batches of 32 and stores their vectors: the number stored. `signal` stops it
+   * between and inside the provider's calls (a rebuild job's Cancel: no event, the vectors stored so far stay), and
+   * `onProgress` hears how many of the entries it embeds are done after each batch.
+   */
+  async indexEntries(
+    entries: { id: string; userId: string; content: string }[],
+    model: string,
+    opts?: { staleOnly?: boolean; signal?: AbortSignal; onProgress?(done: number, total: number): void },
+  ): Promise<number> {
+    const signal = opts?.signal;
     // Hidden schemes must not leave vectors behind. Filter BEFORE the provider
     // call (not merely at retrieval time) and purge any historical vector if an
     // existing entry was newly sealed.
@@ -236,9 +264,7 @@ export class EmbeddingService {
       return false;
     }).filter((entry) => {
       // staleOnly: skip entries whose stored vector under this model
-      // was computed from IDENTICAL content. The /embeddings/rebuild route
-      // accepted (and Android sent) the flag for months while always doing the
-      // full paid rebuild.
+      // was computed from IDENTICAL content, so a rebuild pays only for what changed.
       if (!opts?.staleOnly) return true;
       const existing = this.embeddings.findByEntryAndModel(entry.id, model);
       return !existing || existing.contentHash !== hashContent(entry.content);
@@ -307,13 +333,19 @@ export class EmbeddingService {
       }
     };
 
+    opts?.onProgress?.(0, eligibleEntries.length);
+    let itemFailuresThisRun = 0;
     for (let i = 0; i < eligibleEntries.length; i += 32) {
+      if (i > 0) opts?.onProgress?.(i, eligibleEntries.length);
+      stopIfAborted(signal);
       const batch = eligibleEntries.slice(i, i + 32);
       let vectors: number[][] | null = null;
       let batchErr: unknown = null;
       try {
-        vectors = await provider.embed(batch.map(embedText), model, "document");
+        vectors = await provider.embed(batch.map(embedText), model, "document", signal);
       } catch (err) {
+        // A stop is the caller's own: no fallback, no event.
+        if (signal?.aborted) throw err;
         batchErr = err;
       }
 
@@ -342,21 +374,27 @@ export class EmbeddingService {
       // is a provider-level outage — record and rethrow (existing loud-failure
       // semantics); item-specific failures are recorded, skipped, and the run
       // continues.
+      // An outage is told by the kind of error, never by position: an input the provider rejects on its own (too long,
+      // invalid) is skipped and counted, so entries that keep failing cannot stop every later run that meets them first.
       let anySuccess = false;
       let consecutiveFailures = 0;
+      let outageFailures = 0;
       const failedItems: { id: string; chars: number; error: string }[] = [];
       for (const entry of batch) {
         if (!anySuccess && consecutiveFailures >= 3) break;
+        if (itemFailuresThisRun >= EMBED_ITEM_FAILURES_MAX) break;
         try {
-          const single = await provider.embed([embedText(entry)], model, "document");
+          const single = await provider.embed([embedText(entry)], model, "document", signal);
           if (single[0]) { upsertOne(entry, single[0]); anySuccess = true; }
           consecutiveFailures = 0;
         } catch (err) {
-          consecutiveFailures++;
+          if (signal?.aborted) throw err;
+          if (isItemLevelEmbedError(err)) itemFailuresThisRun++;
+          else { consecutiveFailures++; outageFailures++; }
           failedItems.push({ id: entry.id, chars: entry.content.length, error: err instanceof Error ? err.message.slice(0, 200) : String(err) });
         }
       }
-      if (!anySuccess) {
+      if (!anySuccess && outageFailures > 0) {
         // Provider-level outage (key dead, network down): unchanged behavior.
         if (userId) {
           recordSystemEvent({
@@ -381,6 +419,18 @@ export class EmbeddingService {
           details: { model, failed: failedItems },
         });
       }
+      if (itemFailuresThisRun >= EMBED_ITEM_FAILURES_MAX) {
+        if (userId) {
+          recordSystemEvent({
+            userId,
+            source: "embed_index",
+            severity: "error",
+            message: `${itemFailuresThisRun} entries failed to embed one by one under ${model}; the run stopped there, with ${eligibleEntries.length - Math.min(eligibleEntries.length, i + 32)} entries after them not tried`,
+            details: { model, indexed, totalRequested: eligibleEntries.length },
+          });
+        }
+        break;
+      }
     }
     if (storeFailures.length > 0 && userId) {
       recordSystemEvent({
@@ -391,6 +441,7 @@ export class EmbeddingService {
         details: { model, failed: storeFailures },
       });
     }
+    opts?.onProgress?.(eligibleEntries.length, eligibleEntries.length);
     return indexed;
   }
 
@@ -408,7 +459,7 @@ export function hashContent(content: string): string {
  * An error's message plus its network cause (2026-09-27). Node's fetch reports
  * every transport failure as just "fetch failed" and hides the reason in
  * `cause` (ENOTFOUND, ECONNRESET, UND_ERR_CONNECT_TIMEOUT, a TLS error …), so
- * two production events could not tell a DNS failure from a dropped
+ * an event without the cause cannot tell a DNS failure from a dropped
  * connection. Walks at most three cause levels.
  */
 export function describeErrorWithCause(err: unknown): string {
@@ -425,3 +476,7 @@ export function describeErrorWithCause(err: unknown): string {
   return parts.join(" — ").slice(0, 400);
 }
 
+/** Throws the stop's own error once the caller has stopped the work. */
+function stopIfAborted(signal: AbortSignal | undefined) {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("The embedding was stopped.", "AbortError");
+}

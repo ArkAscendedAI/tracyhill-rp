@@ -94,7 +94,7 @@ export const FRESH_ACCOUNTS: AccountsSettings = { registration: "off", termsRequ
 export const FRESH_TWO_FACTOR: TwoFactorSettings = { policy: "optional", totp: true, email: false };
 
 /**
- * A server that had accounts before first-run setup existed keeps today's behavior: sign-up open while email works,
+ * A server that had accounts before first-run setup existed keeps the behavior it had: sign-up open while email works,
  * email codes at sign-in for verified addresses (TOTP becomes available to whoever wants it), and the original
  * 3 AM America/New_York sign-out.
  */
@@ -139,11 +139,28 @@ export type SettingsEnvironment = {
 const ENV_EMAIL_PROVIDER_FIELDS = ["email.provider", "email.sendgridApiKey", "email.smtpHost", "email.smtpPort", "email.smtpSecurity", "email.smtpUsername", "email.smtpPassword"];
 
 export class SettingsService {
-  private cache: { accounts: AccountsSettings | null; twoFactor: TwoFactorSettings | null; sessions: SessionsSettings | null; sessionDefaults: SessionDefaults | null; email: StoredEmail | null; sharedKeys: Record<string, string> | null } = {
-    accounts: null, twoFactor: null, sessions: null, sessionDefaults: null, email: null, sharedKeys: null,
+  private cache: {
+    accounts: AccountsSettings | null;
+    twoFactor: TwoFactorSettings | null;
+    sessions: SessionsSettings | null;
+    sessionDefaults: SessionDefaults | null;
+    email: StoredEmail | null;
+    sharedKeys: Record<string, string> | null;
+  } = {
+    accounts: null,
+    twoFactor: null,
+    sessions: null,
+    sessionDefaults: null,
+    email: null,
+    sharedKeys: null,
   };
 
   constructor(private readonly db: DatabaseClient["db"], private readonly environment: SettingsEnvironment) {}
+
+  /** The environment's zone when it is an IANA name the runtime can load, else UTC. */
+  private defaultTimeZone() {
+    return isValidTimeZone(this.environment.defaultTimeZone) ? this.environment.defaultTimeZone : "UTC";
+  }
 
   /** API boot: pins the first values on a server that has accounts, then loads everything. */
   initialize() {
@@ -152,7 +169,7 @@ export class SettingsService {
       const viaSetup = Boolean(this.db.select({ id: auditEvents.id }).from(auditEvents).where(eq(auditEvents.action, "setup.first_admin.created")).limit(1).get());
       this.insertIfMissing("accounts", viaSetup ? FRESH_ACCOUNTS : LEGACY_ACCOUNTS, "boot");
       this.insertIfMissing("twoFactor", viaSetup ? FRESH_TWO_FACTOR : LEGACY_TWO_FACTOR, "boot");
-      this.insertIfMissing("sessions", viaSetup ? { signOutHour: 3, timeZone: this.environment.defaultTimeZone } : LEGACY_SESSIONS, "boot");
+      this.insertIfMissing("sessions", viaSetup ? { signOutHour: 3, timeZone: this.defaultTimeZone() } : LEGACY_SESSIONS, "boot");
       if (!viaSetup) this.insertIfMissing("sessionDefaults", LEGACY_SESSION_DEFAULTS, "boot");
     }
     this.reload();
@@ -160,7 +177,7 @@ export class SettingsService {
 
   /** First-run setup: the new server's values, with the setup browser's zone when it is a real one. */
   writeFreshDefaults(timeZone: string | undefined) {
-    const zone = timeZone && isValidTimeZone(timeZone) ? timeZone : this.environment.defaultTimeZone;
+    const zone = timeZone && isValidTimeZone(timeZone) ? timeZone : this.defaultTimeZone();
     this.insertIfMissing("accounts", FRESH_ACCOUNTS, "setup");
     this.insertIfMissing("twoFactor", FRESH_TWO_FACTOR, "setup");
     this.insertIfMissing("sessions", { signOutHour: 3, timeZone: zone }, "setup");
@@ -169,7 +186,14 @@ export class SettingsService {
 
   reload() {
     const rows = this.db.select().from(serverSettings).all();
-    const next: SettingsService["cache"] = { accounts: null, twoFactor: null, sessions: null, sessionDefaults: null, email: null, sharedKeys: null };
+    const next: SettingsService["cache"] = {
+      accounts: null,
+      twoFactor: null,
+      sessions: null,
+      sessionDefaults: null,
+      email: null,
+      sharedKeys: null,
+    };
     for (const row of rows) {
       if (!(row.key in SECTIONS)) continue;
       const key = row.key as SectionKey;
@@ -179,6 +203,11 @@ export class SettingsService {
       } catch (err) {
         // A damaged value falls back to the defaults and says so, rather than taking the server down.
         recordSystemEvent({ userId: "__system__", source: "auth", severity: "error", message: `server setting "${key}" could not be read (${err instanceof Error ? err.message : String(err)}); its defaults apply until it is saved again` });
+        continue;
+      }
+      if (key === "sessions" && !isValidTimeZone((parsed as SessionsSettings).timeZone)) {
+        // A stored zone the runtime cannot load would stop every sign-in's expiry; the default applies instead.
+        recordSystemEvent({ userId: "__system__", source: "auth", severity: "error", message: `server setting "sessions" could not be read (the time zone "${(parsed as SessionsSettings).timeZone}" is not one this server knows); its defaults apply until it is saved again` });
         continue;
       }
       (next as Record<SectionKey, unknown>)[key] = parsed;
@@ -196,11 +225,11 @@ export class SettingsService {
   }
 
   sessions(): SessionsSettings {
-    return this.cache.sessions ?? { signOutHour: 3, timeZone: this.environment.defaultTimeZone };
+    return this.cache.sessions ?? { signOutHour: 3, timeZone: this.defaultTimeZone() };
   }
 
   /**
-   * What a new session that inherits no campaign settings starts with: the server-wide stance and tier, or the built-in
+   * What a new session starts with: the server-wide stance and tier, or the built-in
    * ones. Always both, written into the session: its content level is then its own (a later change here or in the
    * built-in defaults leaves it alone), and a client that seeds its sheet from the session's own values, like the
    * Android app, never sends a stale fallback that the admin-only gate would refuse.
@@ -211,6 +240,11 @@ export class SettingsService {
       worldStance: stored.worldStance ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.worldStance,
       depictionTier: stored.depictionTier ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.depictionTier,
     };
+  }
+
+  /** The server's key for the campaign wizard's web lookups, or null when it has none. */
+  webSearchKey(): string | null {
+    return null;
   }
 
   /** The server-wide key for a provider (decrypted), or "": the environment's value is applied by withSharedKeys. */
@@ -277,14 +311,30 @@ export class SettingsService {
     return Boolean(test?.ok && test.fingerprint === this.emailFingerprint());
   }
 
-  /** Records the outcome of a test email against the current settings. */
-  recordEmailTest(result: { ok: boolean; to: string; error: string | null }, actorUserId: string) {
+  /** Identifies the email settings a test is about to send with; take it together with emailTransport(). */
+  emailSettingsFingerprint(): string {
+    return this.emailFingerprint();
+  }
+
+  /**
+   * Records the outcome of a test email. `testedFingerprint` is emailSettingsFingerprint() taken with the transport the
+   * test used; when the settings changed during the send, the test proves nothing about the new ones and is recorded
+   * as failed. Returns what was recorded.
+   */
+  recordEmailTest(result: { ok: boolean; to: string; error: string | null }, actorUserId: string, testedFingerprint: string) {
+    // Merge onto the stored row, which another process may have written since this one last read it.
+    this.reload();
     const stored = this.storedEmail();
+    const fingerprint = this.emailFingerprint();
+    const recorded = testedFingerprint === fingerprint
+      ? { ok: result.ok, error: result.error }
+      : { ok: false, error: "The email settings changed while the test was being sent. Send another test." };
     this.write("email", {
       ...stored,
-      lastTest: { at: new Date().toISOString(), ok: result.ok, to: result.to, error: result.error, fingerprint: this.emailFingerprint() },
+      lastTest: { at: new Date().toISOString(), ok: recorded.ok, to: result.to, error: recorded.error, fingerprint },
     }, actorUserId);
     this.reload();
+    return recorded;
   }
 
   /** The admin page's view: values, secret summaries, the email status, locked fields and the read-only environment. */
@@ -334,6 +384,8 @@ export class SettingsService {
 
   /** Applies an admin's edit. Returns the dotted names of the fields that changed (never their values). */
   update(patch: UpdateServerSettingsRequest, actorUserId: string): string[] {
+    // Other processes (the email adoption and recovery commands) write these rows too: merge onto what is stored now.
+    this.reload();
     const locked = new Set(this.lockedFields());
     const changed: string[] = [];
     const touch = (section: string, field: string) => {

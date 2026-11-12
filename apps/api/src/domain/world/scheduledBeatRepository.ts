@@ -64,13 +64,12 @@ export class ScheduledBeatRepository {
    * Create unless a beat with the same description fingerprint already exists for
    * the campaign — in ANY status. Every world-producer path (clock fires, dramatist
    * fire proposals, scheme-step armsBeat, applied tick events) must arm through
-   * this — there is deliberately no bare create() (removed 2026-09-02: a
-   * public unguarded insert beside this rule was a standing footgun). The
+   * this — there is deliberately no bare create(). The
    * producers re-derive their material from campaign state
    * each tick, so an identical description is a re-derivation of a development
    * that already fired (or was dismissed — an owner veto is not re-armable), never
-   * a legitimately new event. Before this was enforced, 20 duplicate
-   * escalations once reached the prose.
+   * a legitimately new event; unguarded, the same escalation would reach the
+   * prose again on every tick.
    */
   createIfNovel(input: typeof scheduledBeats.$inferInsert): boolean {
     // Never skip the novelty check on an empty print: a description

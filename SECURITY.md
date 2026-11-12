@@ -40,12 +40,12 @@ users send or what models return. It ships content controls, which are story set
 
 - **World stance** (how the story world's causality treats the player character, from 0 Indulgent to 4 Predatory) and
   **Depiction tier** (how explicitly consequences are written, from 0 None to 3 Unflinching) are set per session, and
-  only administrators can change them. A session created in a campaign takes the values of that campaign's newest
-  session. Any other new session starts with the values set in Admin: Server settings → New sessions, or, when none
-  are set there, with the built-in defaults: stance 4 and tier 3, the highest of each.
+  only administrators can change them. Every new session, a campaign's included, starts with the values set in Admin:
+  Server settings → New sessions, or, when none are set there, with the built-in defaults: stance 4 and tier 3, the
+  highest of each.
 - **Content honesty** adds instructions that keep a model from refusing material inside the scope those two settings
   allow. It is on by default, any user can switch it off for a session, and it applies only when the composer model is
-  a Google model or Kimi K3.
+  a Google model, Kimi K3 or Kimi K3 (Fireworks).
 - Requests to Google models set Google's adjustable safety filters to off.
 
 Each provider's own usage policies still apply. For milder content, set lower values under New sessions (accounts that
@@ -163,14 +163,17 @@ All three forget the account's trusted devices.
   that Required two-factor asks for, registration, an invite and first-run setup.
 - A session ends at a daily sign-out hour in the server's time zone, both set in Admin: Server settings → Sessions.
   The hour is 3 AM by default. A new server takes the time zone of the browser that ran first-run setup (or `TZ`, else
-  UTC, when the browser sends none). Each request moves the expiry to the next sign-out hour at least four hours away,
-  so a session ends at the first sign-out hour that comes four or more hours after its last request. The store
-  enforces the expiry on the server. There is no absolute lifetime: an open tab that keeps making requests stays
-  signed in.
+  UTC, when the browser sends none). A request made while someone is using the app moves the expiry to the next
+  sign-out hour at least four hours away. A request the web app sends while its page is hidden, or after 30 minutes
+  without keyboard, mouse or touch input, leaves the expiry where it is, so a tab left open does not keep its session
+  alive. A session therefore ends at the first sign-out hour that comes four or more hours after its last use, and at
+  the latest at the first sign-out hour after it is a week old. The store enforces the expiry on the server.
 - When a session ends while the web app is open, the page stays loaded under a sign-in overlay so unsent text survives,
   and signing in as a different account replaces the page. On a shared computer, sign out explicitly: an expired
   session leaves the last page in the tab, dimmed, beneath the overlay.
 - Signing out destroys the session on the server. The trusted-device cookie stays (see Two-Factor).
+- A session that was signed out or revoked is never saved again: its id is kept on a refused list for eight days, so
+  a request still in flight at that moment cannot put the session back.
 
 ### Two-Factor
 
@@ -208,19 +211,26 @@ starts at Optional, with the authenticator method on and the email method off.
 ### Rate Limits
 
 The counters live in the API's memory, so a restart clears them. The client address comes from the TCP connection, or
-from `X-Forwarded-For` when `TRUST_PROXY` is set; an IPv4-mapped IPv6 address counts as its IPv4 form.
+from `X-Forwarded-For` when `TRUST_PROXY` is set; an IPv4-mapped IPv6 address counts as its IPv4 form, and every
+IPv6 address in one /64 counts as one address.
 
 - **Sign-in:** five failures for one username (compared without case) or 30 failures from one address lock further
-  attempts for 30 minutes after the last failure. A successful sign-in clears both counters.
+  attempts for 30 minutes after the last failure. A successful sign-in clears that username's counter only; the
+  address's count is left to age out, so signing in to one account does not restore guesses spent on others.
 - **Code flows:** each flow has its own budget per address: registration (including opening and accepting invite
   links), password reset, two-factor (verifying and resending codes, and the setup that Required asks for), email
   change, and first-run setup. After ten requests in one flow from one address, that flow is refused for that address
   until 15 minutes after the last one. First-run setup counts only wrong codes.
+- **Account page re-prompts:** changing the password, setting up or removing an authenticator and replacing recovery
+  codes share one budget per signed-in account, from any address: after ten of them, right or wrong, they are
+  refused until 15 minutes after the last one. Wrong codes given to remove an authenticator also count toward the
+  account's second-factor budget below.
 - **Inside a flow:** a code allows five attempts and expires after 10 minutes, and each account (for registration,
   each email address) is sent at most six codes per 10 minutes.
 - **Second-factor codes per account:** ten wrong codes (authenticator, recovery or emailed) within 15 minutes, across
   all of an account's sign-in challenges and from any address, stop that account's codes from being accepted until 15
-  minutes after the first of them, and record an event for administrators. A correct code resets the count. The check
+  minutes after the first of them, and record a warning among that account's own system events (administrators do not
+  see it). A correct code resets the count. The check
   sits at the code step, which only a correct password reaches, so it reveals nothing about the password.
 
 ### Password Reset
@@ -236,13 +246,13 @@ so this is not a constant-time guarantee. A verified code allows setting the new
   working email and an address on the account. An administrator can delete any account except their own.
 - The database part runs in one transaction and goes through the same code that deletes a campaign, once for each of
   the account's campaigns. It removes the account's campaigns, sessions, messages and attachments, lorebooks and their
-  revisions, generated-image records, provider keys and custom endpoints, templates, background runs, system events,
-  two-factor data and subscription connection records. Audit rows stay, and their actor no longer resolves to a name.
+  revisions, provider keys and custom endpoints, templates, background runs, system events, two-factor data and
+  subscription connection records. Audit rows stay, and their actor no longer resolves to a name.
 - Three steps run outside that transaction. Before it, the API asks the runner to sign the account out of Claude and
   ChatGPT, which deletes the account's credential directories; the request runs in the background, and each sign-out is
   tried three times. When the runner still cannot be reached, the API records an error event for administrators, and
   shortly after each start (and every six hours) it removes the credential directories of every account that no longer
-  exists. After the transaction, the API deletes the account's generated image files and destroys its HTTP sessions.
+  exists. After the transaction, the API destroys the account's HTTP sessions.
 
 ### Administrators
 
@@ -255,7 +265,7 @@ their own role, and nobody can delete or demote the last administrator. An admin
 - create and delete accounts, change roles, reset passwords and two-factor, and create and withdraw invites;
 - list any account's chat sessions and read their messages, with every listing and every session opened recorded in
   the audit log;
-- read the audit log, see storage use and delete every generated image;
+- read the audit log and see storage use;
 - change the administrator-only story settings (World stance, Depiction tier and five related world settings) and the
   values new sessions start with;
 - use the coding panels.
@@ -302,14 +312,19 @@ Each account can add OpenAI-compatible endpoints of its own. The protections aga
 
 ### Coding Panels
 
-The Claude Code, Kimi and Codex panels are administrator-only and greyed out until configured; nothing sets them up
-automatically. Each panel talks to an agent service that runs outside this app. The API connects to it over HTTPS,
-checks its certificate against the CA file in the panel's `*_CA_PATH` variable (or the system trust store when that is
-unset) and the configured server name, and sends the panel's `*_SECRET` as a bearer token. An agent works on the
-machine where its service runs: it can read files there, and in a full-access mode it can change them and run
-commands. An administrator account therefore carries whatever access the agent service has there. The Codex service
-in `tools/codex-agent-service` accepts only addresses in its own `ALLOWED_IPS` (loopback by default) that present its
-secret; its default mode is read-only with network access off. Panel uploads are capped at 20 MB per file.
+The Claude Code, Kimi and Codex panels are administrator-only, and nothing sets them up automatically. They talk to
+the coding-agent service in `tools/coding-agent-service`, which runs outside this app on the machine the agents work
+on. The API connects to it over HTTPS, checks its certificate against the CA file in `CODING_AGENT_CA_PATH` (or the
+system trust store when that is unset) and the configured server name, and sends `CODING_AGENT_SECRET` as a bearer
+token. A panel given settings of its own uses all of them, so one service's secret is never sent to another. A refused
+secret or address is reported to the administrator as the service's refusal, never as a lost sign-in. The service
+accepts only the addresses and IPv4 ranges in its own `ALLOWED_IPS` (loopback always) that present its secret.
+
+An agent works on that machine as the account that runs the service: it can read every file that account can, and in
+Claude Code's or Kimi's Full Execution mode and Codex's YOLO mode it can change them and run commands. An
+administrator account therefore carries whatever access that account has. Claude Code and Kimi start in Research &
+Planning, which reads and searches without changing files (with its shell access turned on it also runs commands);
+Codex starts in Read Only with network access off. Panel uploads are capped at 20 MB per file.
 
 ### Request Limits
 
@@ -328,18 +343,18 @@ A chat message carries at most eight attachments, each holding up to 6,500,000 c
 
 - The audit log is a database table that administrators read in the app (the newest 200 entries at most). Among
   other things it records account security changes (password, email and two-factor changes, trusted-device
-  revocations, invite acceptance, self-service deletion), administrator actions on accounts, invites, storage and
-  images, Server settings changes (field names only), subscription sign-ins, provider key changes (which providers
-  changed, never the keys), coding-panel actions, first-run setup and each run of the recovery command. An entry keeps
-  the actor's id and role and the request id. It records no IP address and survives the deletion of the actor's
-  account. Sign-in attempts are not audited.
-- The API, the worker and the runner log to standard output, the API and the worker as JSON lines. Their logger
-  removes fields named `password`, `passwordHash`, `apiKey`, `api_key`, `token`, `accessToken`, `refreshToken`,
-  `secret` and `authorization` (at the top level and up to two levels below it) and the cookie and authorization
-  headers of logged requests, and request bodies are stripped from logged errors. Each request gets a line with its
-  method and path and a line with its status and duration; neither carries the query string or the body. A request id
-  sent by the client (`X-Request-Id`) is kept only when it is a plain token of up to 128 letters, digits, dots,
-  underscores, colons and hyphens; otherwise the server assigns one, so logs and audit entries never carry text a
+  revocations, invite acceptance, self-service deletion), administrator actions on accounts, invites and storage,
+  Server settings changes (field names only), subscription sign-ins, provider key changes (which providers changed,
+  never the keys), coding-panel actions, first-run setup and each run of the recovery command. An entry keeps the
+  actor's id and role and the request id. It records no IP address and survives the deletion of the actor's account.
+  Sign-in attempts are not audited.
+- The API, the worker and the runner log to standard output, the API and the worker as JSON lines. Their logger replaces
+  with `[Redacted]` the values of fields named `password`, `passwordHash`, `apiKey`, `api_key`, `token`, `accessToken`,
+  `refreshToken`, `secret` and `authorization` (at the top level and up to two levels below it) and the cookie and
+  authorization headers of logged requests, and request bodies are stripped from logged errors. Each request gets a line
+  with its method and path and a line with its status and duration; neither carries the query string or the body. A
+  request id sent by the client (`X-Request-Id`) is kept only when it is a plain token of up to 128 letters, digits,
+  dots, underscores, colons and hyphens; otherwise the server assigns one, so logs and audit entries never carry text a
   client made up.
 - Treat the API log as sensitive: while setup is open it holds the setup code. The token of an invite link is replaced
   by `[token]` in every logged path.
@@ -361,5 +376,5 @@ Keep these off on any server that other people can reach:
   later leaves that account in place.
 - `EXPOSE_AUTH_CODES=1` returns verification codes in API responses. The API refuses to start with it when
   `NODE_ENV=production`.
-- `MOCK_PROVIDER=1` replaces chat and image generation with mock output; embeddings, email and the coding panels still
-  make real network calls.
+- `MOCK_PROVIDER=1` replaces model replies with mock output; embeddings, email and the coding panels still make real
+  network calls.

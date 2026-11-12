@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
-import type { ClaudeCodeEffort, ClaudeCodeFsTreeEntry, ClaudeCodeMode, KimiServingMode, KimiServingModeInfo } from "@tracyhill-rp/contracts";
-import { PANEL_UPLOAD_MAX_BYTES } from "@tracyhill-rp/contracts";
+import type { ClaudeCodeEffort, ClaudeCodeFile, ClaudeCodeFsTreeEntry, ClaudeCodeMode, KimiServingMode, KimiServingModeInfo } from "@tracyhill-rp/contracts";
+import { PANEL_UPLOAD_MAX_BYTES, claudeCodeAttachmentExpiredResponseSchema } from "@tracyhill-rp/contracts";
 
 import {
   getClaudeCodeFsTree,
@@ -22,6 +22,9 @@ type ComposerProps = {
   drafts: ClaudeDraftStore;
   draftKey: string;
   streaming: boolean;
+  // The session the live stream reported (its `system` event); null while a
+  // start has not named its session yet.
+  streamSessionId?: string | null;
   // `draftKey` identifies the slot the send came from so the page can attach
   // a New draft to the session id the stream resolves.
   onSent: (queryKey: string, previousSessionId: string | null, prompt: string, draftKey: string) => void;
@@ -55,9 +58,34 @@ function binaryOf(mode: string | undefined): "research" | "execute" {
   return mode === "research" || mode === "plan" ? "research" : "execute";
 }
 
+/**
+ * Whether a send's answer was taken into the live stream on screen. The
+ * server's `queued` flag decides when present; without it (an older service), a
+ * send counts as queued only while the stream on screen is the target
+ * session's own, so a fresh query in another session is always connected.
+ */
+export function sendWasQueued(input: { serverQueued: boolean | undefined; streaming: boolean; streamSessionId: string | null; owner: string | null }): boolean {
+  if (!input.streaming) return false;
+  return input.serverQueued ?? (input.owner != null && input.streamSessionId === input.owner);
+}
+
+/**
+ * The attachments a refused send named as gone (`attachment_expired`): from the
+ * answer's `paths` when the error carries the body, else the chips whose quoted
+ * name the message gives.
+ */
+export function expiredAttachmentPaths(error: unknown, files: ClaudeCodeFile[]): Set<string> {
+  const body = (error as { body?: unknown } | null)?.body;
+  const parsed = claudeCodeAttachmentExpiredResponseSchema.safeParse(body);
+  if (parsed.success) return new Set(parsed.data.paths);
+  const message = error instanceof Error ? error.message : "";
+  if (!/no longer available/i.test(message)) return new Set();
+  return new Set(files.filter((file) => message.includes(`"${file.name}"`)).map((file) => file.path));
+}
+
 export function Composer(props: ComposerProps) {
   const {
-    activeSessionId, drafts, draftKey, streaming, onSent, onQueued, onInterrupt, onSlashCommand,
+    activeSessionId, drafts, draftKey, streaming, streamSessionId = null, onSent, onQueued, onInterrupt, onSlashCommand,
     model, effort, mode, researchBash, currentMode, serverCommands, serverSkills, suggestions,
     onModelChange, onEffortChange, onModeToggle, onCycleMode, onResearchBashToggle,
     servingMode, servingModes, onServingChange,
@@ -201,13 +229,15 @@ export function Composer(props: ComposerProps) {
       // Trust the server's `queued` flag when present; only treat as
       // queued when streaming AND the server actually queued it.
       const serverQueued = (response as { queued?: boolean }).queued;
-      const wasQueued = serverQueued ?? streaming;
-      if (streaming && wasQueued) onQueued(finalPrompt);
+      if (sendWasQueued({ serverQueued, streaming, streamSessionId, owner })) onQueued(finalPrompt);
       else onSent(response.queryKey, owner, finalPrompt, key);
       void queryClient.invalidateQueries({ queryKey: [sessionsKey] });
     } catch (err) {
       // Put the submitted text and chips back beside anything typed meanwhile.
-      drafts.restore(key, raw, submittedFiles, err instanceof Error ? err.message : "Send failed");
+      // An attachment whose upload is gone comes back without its chip, so the
+      // next Send goes through; the message names it.
+      const expired = expiredAttachmentPaths(err, submittedFiles);
+      drafts.restore(key, raw, submittedFiles.filter((file) => !expired.has(file.path)), err instanceof Error ? err.message : "Send failed");
     } finally { drafts.update(key, (c) => ({ ...c, pending: Math.max(0, c.pending - 1) })); }
   };
 

@@ -1,13 +1,13 @@
 import { CONTEXT_DEFAULT_MODEL_DIALS, contextSettingsSchema } from "@tracyhill-rp/contracts";
 import { CHAT_MODELS, DEFAULT_CHAT_MODEL_ID, getChatModel, getConfiguredDefaultModelId, getEmbeddingModel } from "@tracyhill-rp/model-catalog";
 
-// The models a session starts with when it has no earlier session of its campaign to inherit from (2026-10-02): Claude
-// Opus 4.6 when the account can use it, otherwise a model it can use. The choice is written into that first session, and
-// later sessions of the campaign inherit it. `usable` holds the provider ids the account can reach right now: its own
-// key or sign-in, a server-wide one, or the environment's (ProviderKeyService.listKeys, `configured`). DEFAULT_MODEL_ID,
-// when set, wins for an account that can use its model. An account that cannot starts as if it were unset, and every
-// background dial is written into its session, because the engine puts DEFAULT_MODEL_ID on any dial a session leaves
-// unset. With nothing usable yet there is nothing better to choose, so DEFAULT_MODEL_ID stands.
+// The models a new session starts with (2026-10-02): the account's own model for new sessions when an administrator set
+// one and the account can use it (Admin: Users, 2026-10-15), else Claude Opus 4.6 when the account can use it,
+// otherwise a model it can use. The choice is written into the session. `usable` holds the provider ids the account can
+// reach right now: its own key or sign-in, a server-wide one, or the environment's (ProviderKeyService.listKeys,
+// `configured`). DEFAULT_MODEL_ID, when set, wins for an account that can use its model. An account that cannot starts as
+// if it were unset, and every background dial is written into its session, because the engine puts DEFAULT_MODEL_ID on
+// any dial a session leaves unset. With nothing usable yet there is nothing better to choose, so DEFAULT_MODEL_ID stands.
 
 /** The background dials ship with Claude subscription models; these are the same models through an Anthropic API key. */
 export const CLAUDE_DIRECT_EQUIVALENT: Readonly<Record<string, string>> = {
@@ -44,15 +44,30 @@ function fallbackCatalogModel(usable: UsableProviders): string | null {
   return null;
 }
 
+/** The campaign wizard's Claude Opus 5.5, through a Claude sign-in and through an Anthropic key. */
+export const WIZARD_PREFERRED_MODELS = ["claude-opus-5-5-bridge", "claude-opus-5-5"] as const;
+
+/**
+ * The model the campaign wizard starts on: Claude Opus 5.5 whenever the account can reach it. The account's own model
+ * stands when it is one of the two; otherwise the account's Claude sign-in comes first, then its Anthropic key. Null
+ * when the account can reach neither: the wizard then starts on the account's usual starting model.
+ */
+export function wizardChatModelFor(usable: UsableProviders, accountModelId: string | null = null): string | null {
+  if (accountModelId && (WIZARD_PREFERRED_MODELS as readonly string[]).includes(accountModelId) && usableCatalogModel(accountModelId, usable)) return accountModelId;
+  return WIZARD_PREFERRED_MODELS.find((id) => usableCatalogModel(id, usable)) ?? null;
+}
+
 /** DEFAULT_MODEL_ID when the account can use its model, else null. */
 function usableConfiguredDefault(usable: UsableProviders): string | null {
   const configured = getConfiguredDefaultModelId();
   return configured && usableCatalogModel(configured, usable) ? configured : null;
 }
 
-/** The chat model a new session starts on when nobody chose one. */
-export function defaultChatModelFor(usable: UsableProviders, customModelIds: readonly string[] = []): string {
-  return usableConfiguredDefault(usable)
+/** The chat model a new session starts on when nobody chose one: the account's own model first, when it can use it. */
+export function defaultChatModelFor(usable: UsableProviders, customModelIds: readonly string[] = [], accountModelId: string | null = null): string {
+  const account = accountModelId && usableCatalogModel(accountModelId, usable) ? accountModelId : null;
+  return account
+    ?? usableConfiguredDefault(usable)
     ?? fallbackCatalogModel(usable)
     ?? customModelIds[0]
     ?? getConfiguredDefaultModelId()
@@ -98,5 +113,7 @@ export function startingModelOverrides(
   return overrides;
 }
 
-/** What a session that inherits nothing starts with: its model and the overrides to write. */
-export type StartingModels = (userId: string, requestedModelId?: string) => { modelId: string; overrides: Record<string, string> };
+/** What a session that inherits nothing starts with: its model and the overrides to write. `purpose: "wizard"` is
+ *  the campaign wizard's session, which starts on wizardChatModelFor's model when no model is requested and the
+ *  account can reach it. */
+export type StartingModels = (userId: string, requestedModelId?: string, purpose?: "wizard") => { modelId: string; overrides: Record<string, string> };

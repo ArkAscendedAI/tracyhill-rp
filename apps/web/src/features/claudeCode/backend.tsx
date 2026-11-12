@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 import type { ReactNode } from "react";
 
-import type { ClaudeCodeEffort, KimiServingMode } from "@tracyhill-rp/contracts";
+import { claudeCodeEffortSchema, type ClaudeCodeEffort, type CodingPanelReadiness, type KimiServingMode } from "@tracyhill-rp/contracts";
 
 // A "coding backend" is one agent-service behind the shared panel UI. The
 // panel is identical for every backend; only the wire target, the session
@@ -14,7 +14,12 @@ export type CodingBackend = {
   apiBase: string;              // e.g. "/api/claude-code" | "/api/kimi-code"
   sessionsKey: string;          // React Query key root — must be distinct per backend
   storagePrefix: string;        // localStorage namespace so prefs don't collide
+  // The picker's models and effort ladder below are the built-in lists; withServiceModels replaces them with the ones
+  // the coding-agent service reports.
   models: { id: string; label: string }[] | null; // null → model is fixed by the backend
+  // true once `models` is the list the service reported (not the built-in one), so a stored pick can be checked
+  // against it.
+  modelsFromService?: boolean;
   defaultModel: string;
   defaultEffort: ClaudeCodeEffort;
   // The effort ladder this backend honours; the picker offers exactly these
@@ -35,12 +40,14 @@ export const CLAUDE_BACKEND: CodingBackend = {
   sessionsKey: "claude-code-sessions",
   storagePrefix: "cc",
   models: [
+    { id: "claude-fable-5-2", label: "Fable 5.2" },
     { id: "claude-fable-5-1", label: "Fable 5.1" },
     { id: "claude-fable-5", label: "Fable 5" },
     { id: "claude-opus-5-5", label: "Opus 5.5" },
     { id: "claude-opus-5", label: "Opus 5" },
     { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
     { id: "claude-sonnet-5", label: "Sonnet 5" },
+    { id: "claude-haiku-5-5", label: "Haiku 5.5" },
     { id: "claude-opus-4-8", label: "Opus 4.8" },
     { id: "claude-opus-4-7", label: "Opus 4.7" },
     { id: "claude-opus-4-6", label: "Opus 4.6" },
@@ -74,6 +81,39 @@ export const KIMI_BACKEND: CodingBackend = {
   supportsCompact: false,
   hotkeyLabel: "⌘⇧K",
 };
+
+/**
+ * The backend with the models and effort levels its service reports. A service that reports none (an older one, or
+ * one that cannot be reached) leaves the built-in lists; a backend whose model is fixed keeps having no picker.
+ */
+export function withServiceModels(backend: CodingBackend, readiness: CodingPanelReadiness | undefined): CodingBackend {
+  if (!readiness || readiness.state !== "ready") return backend;
+  const efforts = (readiness.efforts ?? []).flatMap((value) => {
+    const parsed = claudeCodeEffortSchema.safeParse(value);
+    return parsed.success ? [parsed.data] : [];
+  });
+  const models = backend.models && readiness.models?.length ? readiness.models : backend.models;
+  const ladder = efforts.length ? efforts : backend.efforts;
+  const defaultEffort = ladder.find((value) => value === readiness.defaultEffort) ?? (ladder.includes(backend.defaultEffort) ? backend.defaultEffort : ladder[ladder.length - 1]);
+  return {
+    ...backend,
+    models,
+    modelsFromService: Boolean(backend.models && readiness.models?.length),
+    defaultModel: models?.find((model) => model.id === readiness.defaultModel)?.id ?? backend.defaultModel,
+    efforts: ladder,
+    defaultEffort,
+  };
+}
+
+/**
+ * A stored model checked against the list the service reported: kept when offered, else the default with a notice
+ * that says so. Against no service list (still loading, unreachable, a fixed-model backend) the stored pick is kept.
+ */
+export function normalizeStoredModel(stored: string, backend: Pick<CodingBackend, "models" | "modelsFromService" | "defaultModel" | "title">): { model: string; notice: string | null } {
+  if (!backend.modelsFromService || !backend.models?.length) return { model: stored, notice: null };
+  if (backend.models.some((model) => model.id === stored)) return { model: stored, notice: null };
+  return { model: backend.defaultModel, notice: `Model "${stored}" is no longer offered on ${backend.title}. Using ${backend.defaultModel}.` };
+}
 
 // Default = Claude, so every existing consumer that renders without a provider
 // keeps its exact current behavior. The Kimi page wraps its subtree in a

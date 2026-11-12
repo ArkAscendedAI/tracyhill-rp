@@ -1,7 +1,7 @@
 // One character, several spellings: the lorebook titles a core "Sheriff Doran Vale" while every scene
-// names him "Doran Vale", and the drive worker used to open a second sheet for the variant (2026-09-27:
-// the duplicate took the world tick's offscreen updates while the live sheet went stale, and the
-// settled-facts canon check never matched his "Sheriff …" records). A leading title is dropped only when at
+// names him "Doran Vale". Matched as written, the variant gets a second drive sheet, which takes the world
+// tick's offscreen updates while the live sheet goes stale, and the settled-facts canon check never matches
+// his "Sheriff …" records. A leading title is dropped only when at
 // least two name tokens remain, so "Judge Kesh" stays itself and can never collide with a bare "Kesh".
 const HONORIFICS = new Set([
   "sheriff", "deputy", "detective", "officer", "sergeant", "sgt", "lieutenant", "lt", "captain", "capt", "chief", "agent",

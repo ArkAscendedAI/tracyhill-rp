@@ -1,4 +1,6 @@
 import { pipelineInputsForRun } from "./settledSourceGuard";
+import { KNOWER_NAMES_RULE } from "./knowerRule";
+import { OPENING_SCENE_ROLE } from "../../../api/src/domain/chat/openingScene";
 import type { PipelineTranscriptManifest } from "../../../api/src/domain/chat/pipelineTranscriptInput";
 import { randomUUID } from "node:crypto";
 import { schemeStepKey } from "../../../api/src/domain/world/schemeStepIdentity";
@@ -20,6 +22,7 @@ import { MessageRepository } from "../../../api/src/domain/chat/messageRepositor
 import { SessionRepository } from "../../../api/src/domain/workspace/sessionRepository";
 import { ScheduledBeatRepository } from "../../../api/src/domain/world/scheduledBeatRepository";
 import { applyWorldEvents } from "../../../api/src/domain/world/worldApply";
+import { SceneWideKeyNotes, SceneWideKeys, type SceneWideKeySummary } from "../../../api/src/domain/context/sceneWideKeys";
 import { isProvisionalMarker, listActiveOffscreen, parseOffscreenMarker, renderOffscreenLedger } from "../../../api/src/domain/world/offscreen";
 import { parseInWorldDate } from "../../../api/src/domain/world/worldClock";
 import { stripOocBlocks } from "../../../api/src/domain/context/stripOoc";
@@ -35,6 +38,7 @@ import { EmbeddingService, buildEmbeddingProviders } from "../../../api/src/doma
 import { withRetry, withDeadline, WORKER_LLM_DEADLINE_MS } from "../pipeline/retryHelper";
 import { runDramatistPass, writeSealedSchemeAdvanceNote, type DramatistPassDetails } from "./dramatistPass";
 import { resolveWorkerModel } from "./workerModel";
+import { threadIndexForPrompt } from "./driveUpdateWorker";
 
 const MAX_EVENTS = 5;
 // The contract default of both dials (packages/contracts/src/context.ts), used
@@ -69,7 +73,8 @@ HARD RULES:
 5. Do NOT write anything the player's character does — the player owns them.
 6. If <gm_guidance> is present it is the GM's authoritative framing for this window — what the player's character is occupied with, or why time passes. Every event MUST be consistent with it (an unconscious or absent PC cannot be met, contacted, or fought), and events should build on the situation it describes — but you still never author the player's own actions beyond what the guidance itself states.
 7. Events listed in <scheduled_beats_play_on_screen> are scheduled to happen on screen when the story reaches their time. Do not narrate them, their outcome, or anything that assumes they already happened.
-8. Output ONLY JSON: {"events":[ ... ]}. No prose, no fences.`;
+8. Output ONLY JSON: {"events":[ ... ]}. No prose, no fences.
+9. ${KNOWER_NAMES_RULE}`;
 
 const CANON_CHECK_SYSTEM = `You are the CANON CHECKER for a roleplay campaign. You receive PROPOSED offscreen events plus canon extracts (character sheets, active threads, recent established events). For each proposed event, verify:
 1. It does not contradict the canon extracts.
@@ -107,6 +112,10 @@ interface TickDetails {
   appliedAt?: string | null;
   appliedCount?: number | null;
   appliedEntryIds?: string[];
+  /** The scene-wide keys the applied events left out. */
+  sceneWideKeys?: SceneWideKeySummary | null;
+  /** Drive effects the apply left out because their want text matched no want, or more than one. */
+  skippedDriveEffects?: Array<{ character: string; wantText: string; reason: string }>;
   dramatist?: DramatistPassDetails | null;
   clocks?: { created: number; filled: Array<{ id: string; name: string; ownerCharacter: string | null }>; active: number };
 }
@@ -267,8 +276,9 @@ export class WorldTickWorker {
       // story time; day-scale events for those windows were the volume bug.
       // Year anchors: a year-less window label ("Oct 5") anchors to
       // the campaign's clock position, and the window end to its start —
-      // without them V8 parsed "Oct 5" as 2001 and a 1998 campaign's window
-      // computed as years wide (LARGE scale for a minutes-long catchup).
+      // without them V8 parses "Oct 5" as 2001, and the window of a campaign
+      // set in another year computes as years wide (LARGE scale for a
+      // minutes-long catchup).
       const clockAnchor = parseWorldClock(campaign.worldClockJson)?.simulatedThroughEpoch ?? null;
       const fromEpoch = parseInWorldDate(details.fromInWorld ?? "", clockAnchor);
       const toEpoch = parseInWorldDate(details.toInWorld, fromEpoch ?? clockAnchor);
@@ -280,9 +290,9 @@ export class WorldTickWorker {
         : `LARGE (~${Math.round(windowHours / 168)} weeks) — arc-level developments fit`;
 
       // Pending beats the story will play on screen by the window's end:
-      // a time skip across a dated beat let the neutral pass
-      // narrate it offscreen in its own words (2026-09-09, two messages
-      // apart), and the beat then fired on top of its own retelling. They are
+      // a time skip across a dated beat would let the neutral pass
+      // narrate it offscreen in its own words, and the beat would then fire on
+      // top of its own retelling. They are
       // named to the proposer and the checker as off limits. Sealed beats stay
       // out (hidden until they fire; the neutral pass never sees sealed
       // material), and so do beats dated after the window.
@@ -293,7 +303,7 @@ export class WorldTickWorker {
         ? `\n\n<scheduled_beats_play_on_screen>\n${onScreenBeats.map((beat) => `- ${beat.afterInworld ? `(${beat.afterInworld}) ` : ""}${truncate(beat.description, 300)}`).join("\n")}\n</scheduled_beats_play_on_screen>`
         : "";
       // A scheme step's not-before date that does not read as a calendar date
-      // holds the step, and any beat a clock arms for it, until it is fixed
+      // holds the step, and any beat a clock arms for it, until it is fixed:
       // say so each tick rather than let the scheme stall silently.
       // The message names no character; the details carry who, for Behind the
       // Curtain.
@@ -327,7 +337,7 @@ export class WorldTickWorker {
       const speed = openaiFastModeFor(modelId, details.openaiFastMode);
 
       const guidanceBlock = details.guidance?.trim() ? `\n\n<gm_guidance>\n${details.guidance.trim()}\n</gm_guidance>` : "";
-      const proposeUser = `<window>${windowLabel}</window>\n<window_scale>${windowScale}</window_scale>${guidanceBlock}\n\n<campaign_tone>\n${promptHead}\n</campaign_tone>\n\n<drive_sheets>\n${sheetsBlock}\n</drive_sheets>\n\n<active_threads_do_not_resolve>\n${truncate(threadIndex, 1600)}\n</active_threads_do_not_resolve>\n\n<offscreen_ledger_already_happened>\n${offscreenLedger}\n</offscreen_ledger_already_happened>\n\n<recent_established_events>\n${recentEvents}\n</recent_established_events>${onScreenBlock}`;
+      const proposeUser = `<window>${windowLabel}</window>\n<window_scale>${windowScale}</window_scale>${guidanceBlock}\n\n<campaign_tone>\n${promptHead}\n</campaign_tone>\n\n<drive_sheets>\n${sheetsBlock}\n</drive_sheets>\n\n<active_threads_do_not_resolve>\n${threadIndexForPrompt(threadIndex)}\n</active_threads_do_not_resolve>\n\n<offscreen_ledger_already_happened>\n${offscreenLedger}\n</offscreen_ledger_already_happened>\n\n<recent_established_events>\n${recentEvents}\n</recent_established_events>${onScreenBlock}`;
 
       const proposed: ProposedWorldEvent[] = [];
       let kept: ProposedWorldEvent[] = details.proposed ?? [];
@@ -343,7 +353,7 @@ export class WorldTickWorker {
           messages: [{ role: "user", content: proposeUser, attachments: [] }],
           temperature: 0, thinkingMode: workerThinkingModeFor(modelId, workerEffort), thinkingBudget: null, effort: workerEffort, cacheTtl: "off", speed,
           requestId: `world-tick-${run.id}-propose`, signal: dl,
-        }, { onStart: () => {}, onDelta: (d) => { proposeText += d; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { proposeText = ""; }, signal), signal);
+        }, { onStart: () => {}, onDelta: (d) => { proposeText += d; }, onReset: () => { proposeText = ""; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { proposeText = ""; }, signal), signal);
 
         const rawEvents = parseFirstJson<{ events?: unknown[] }>(proposeText, "{")?.events;
         let proposalValid = Array.isArray(rawEvents);
@@ -365,7 +375,7 @@ export class WorldTickWorker {
         }
         if (proposed.length > 0) {
           // Pass 2: adversarial canon check — drop contradictions with reasons.
-          const checkUser = `<proposed_events>\n${proposed.map((e, i) => `${i}: ${JSON.stringify(e)}`).join("\n")}\n</proposed_events>${guidanceBlock}\n<window_scale>${windowScale}</window_scale>\n\n<canon_drive_sheets>\n${sheetsBlock}\n</canon_drive_sheets>\n\n<canon_threads>\n${truncate(threadIndex, 1600)}\n</canon_threads>\n\n<offscreen_ledger_already_happened>\n${offscreenLedger}\n</offscreen_ledger_already_happened>\n\n<canon_recent_events>\n${recentEvents}\n</canon_recent_events>${onScreenBlock}`;
+          const checkUser = `<proposed_events>\n${proposed.map((e, i) => `${i}: ${JSON.stringify(e)}`).join("\n")}\n</proposed_events>${guidanceBlock}\n<window_scale>${windowScale}</window_scale>\n\n<canon_drive_sheets>\n${sheetsBlock}\n</canon_drive_sheets>\n\n<canon_threads>\n${threadIndexForPrompt(threadIndex)}\n</canon_threads>\n\n<offscreen_ledger_already_happened>\n${offscreenLedger}\n</offscreen_ledger_already_happened>\n\n<canon_recent_events>\n${recentEvents}\n</canon_recent_events>${onScreenBlock}`;
           let checkText = "";
           this.runs.heartbeat(run.id);
           await withDeadline(WORKER_LLM_DEADLINE_MS, "world_tick canon-check call", (dl) => withRetry(() => runtime.streamChat({
@@ -373,7 +383,7 @@ export class WorldTickWorker {
             messages: [{ role: "user", content: checkUser, attachments: [] }],
             temperature: 0, thinkingMode: workerThinkingModeFor(modelId, workerEffort), thinkingBudget: null, effort: workerEffort, cacheTtl: "off", speed,
             requestId: `world-tick-${run.id}-check`, signal: dl,
-          }, { onStart: () => {}, onDelta: (d) => { checkText += d; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { checkText = ""; }, signal), signal);
+          }, { onStart: () => {}, onDelta: (d) => { checkText += d; }, onReset: () => { checkText = ""; }, onThinkingDelta: () => {}, onComplete: () => {} }), () => { checkText = ""; }, signal), signal);
 
           const verdicts = parseFirstJson<{ verdicts?: Array<{ index?: number; ok?: boolean; reason?: string }> }>(checkText, "{")?.verdicts ?? [];
           const verdictSeen = new Set<number>();
@@ -421,12 +431,19 @@ export class WorldTickWorker {
       if (details.autoApply && fullyChecked && !doneDetails.appliedAt) {
         // Canon and the stage marker commit together. A recovered run resumes
         // past this stage even if a later model call fails or the process dies.
+        // Each applied event is a record: never keyed on a word every current scene contains.
+        const sceneWide = new SceneWideKeyNotes(SceneWideKeys.forCampaign({ messages: this.messages, sessions: this.sessions }, run.userId, run.campaignId, run.sessionId));
         await applyWorldEvents(
-          { lorebook: this.lorebook, beats: this.beats, campaigns: this.campaigns, embedding: this.embedding, drives: this.drives, adversarialWorld: this.adversarialWorld },
+          { lorebook: this.lorebook, beats: this.beats, campaigns: this.campaigns, embedding: this.embedding, drives: this.drives, adversarialWorld: this.adversarialWorld, sceneWide },
           {
             userId: run.userId, campaignId: run.campaignId, tickRunId: run.id, events: kept, windowFrom: details.fromInWorld, windowTo: details.toInWorld, embedModelId: details.embeddingModel,
             expectedWorldClockJson: details.expectedWorldClockJson,
-            onApplied: (r) => { doneDetails.appliedAt = new Date().toISOString(); doneDetails.appliedCount = r.created; doneDetails.appliedEntryIds = r.entryIds; persistStage(); },
+            onApplied: (r) => {
+              doneDetails.appliedAt = new Date().toISOString(); doneDetails.appliedCount = r.created; doneDetails.appliedEntryIds = r.entryIds;
+              if (r.sceneWideKeys) doneDetails.sceneWideKeys = r.sceneWideKeys;
+              if (r.skippedDriveEffects?.length) doneDetails.skippedDriveEffects = r.skippedDriveEffects;
+              persistStage();
+            },
           },
         );
       }
@@ -447,7 +464,7 @@ export class WorldTickWorker {
             storyNowEpoch: toEpoch,
             sceneSnapshot: latestSceneSnapshot(storyMessages),
             recentWindow: dramatistRecentWindow(storyMessages),
-            canonContext: `<campaign_tone>${promptHead}</campaign_tone>\n<drive_sheets>${sheetsBlock}</drive_sheets>\n<threads>${truncate(threadIndex, 2400)}</threads>\n<offscreen_ledger_already_happened>${truncate(offscreenLedger, 4000)}</offscreen_ledger_already_happened>\n<recent_events>${recentEvents}</recent_events>`,
+            canonContext: `<campaign_tone>${promptHead}</campaign_tone>\n<drive_sheets>${sheetsBlock}</drive_sheets>\n<threads>${threadIndexForPrompt(threadIndex)}</threads>\n<offscreen_ledger_already_happened>${truncate(offscreenLedger, 4000)}</offscreen_ledger_already_happened>\n<recent_events>${recentEvents}</recent_events>`,
             signal, roll: this.dramatistRoll,
             onSettled: (result) => { doneDetails.dramatist = result; persistStage(); },
           },
@@ -460,10 +477,8 @@ export class WorldTickWorker {
       // escalate" sitting in a prompt. Standings decay on the same beat so a
       // grudge fades slowly rather than resetting on an apology. Both no-op below
       // stance 2.
-      const stanceForClocks = resolvedSettings.worldStance ?? 1;
-      // PRODUCER (phase 7). Until this existed, advanceClocks advanced an
-      // always-empty table — nothing in the system ever called createClock, so
-      // clocks were schema plus prose with no state behind them. A sealed
+      const stanceForClocks = resolvedSettings.worldStance;
+      // The clocks' producer. A sealed
       // antagonist scheme IS a front with a countdown, so that is where clocks come
       // from; keyed on the owner so a tick never stacks duplicates.
       // Clock-retirement events are collected inside the transaction and
@@ -537,8 +552,8 @@ export class WorldTickWorker {
    * A COMPLETED scheme (currentStep past the last index) spawns nothing. Without
    * that guard the step clamp below resurrects the final step of a finished
    * scheme forever: clock created → fills → fires its beat → resolved →
-   * recreated next tick at [0/N] — the 07-29..31 loop that re-fired the same
-   * escalations up to six times each inside 27 in-world minutes. The dramatist's
+   * recreated next tick at [0/N], re-firing the same escalations over and
+   * over. The dramatist's
    * inventory already treats currentStep past the end as "no step" (its unclamped
    * read returns undefined); this path must agree with it.
    *
@@ -598,10 +613,8 @@ export class WorldTickWorker {
    * producers dedupe against each other. Only a step without `armsBeat` falls
    * back to the step text, as a severity-2 `when_due` complication (a front that
    * has run its course is a real development, but it should not hijack the scene
-   * on screen). Arming the step text itself put the antagonist's own move ("Ryn:
-   * … strangle her") into the composer as the event to play: on 2026-09-09 one
-   * tick armed two antagonists' raw steps at once and the composer invented a
-   * character's capture.
+   * on screen). Arming the step text itself would put the antagonist's own move
+   * into the composer as the event to play.
    *
    * A step's `notBefore` date carries onto the beat as its `after_inworld` /
    * `after_epoch` (read against the tick's story-now, nearest year), so the beat
@@ -728,13 +741,15 @@ function safeJsonObject(raw: string | null): Record<string, unknown> {
  *  messages with in-character text, each cut at 500 characters. [OOC: …]
  *  blocks are stripped first (a beat sheet is direction
  *  for the composer, never an event the Dramatist may build a beat on), and a
- *  message that was nothing but OOC does not take a slot. Exported for tests. */
+ *  message that was nothing but OOC does not take a slot. The opening scene is
+ *  narration, so it is labelled like the narrator's other turns. Exported for tests. */
 export function dramatistRecentWindow(messages: Array<{ role: string; content: string }>): string {
   const lines: string[] = [];
   for (let index = messages.length - 1; index >= 0 && lines.length < 12; index -= 1) {
     const message = messages[index]!;
     const text = stripOocBlocks(message.content).trim();
-    if (text) lines.unshift(`${message.role}: ${truncate(text, 500)}`);
+    const label = message.role === OPENING_SCENE_ROLE ? "assistant" : message.role;
+    if (text) lines.unshift(`${label}: ${truncate(text, 500)}`);
   }
   return lines.join("\n") || "(no recent transcript window)";
 }

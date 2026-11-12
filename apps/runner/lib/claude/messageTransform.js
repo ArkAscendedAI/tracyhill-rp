@@ -8,11 +8,11 @@
 //
 // Multi-turn conversations are flattened into ONE SDKUserMessage whose
 // content array carries: a stable lore prefix (cached), the conversation
-// history rendered as XML-tagged turns, and the most recent user turn.
-// This matches what Anthropic's API would see if we hit it directly with
-// alternating turns — the model is trained to parse XML scaffolding fine,
-// and the cache breakpoint placement matches TracyHill RP's existing
-// direct-Anthropic strategy for stable hit rates.
+// history rendered as log-style turns, and the most recent user turn.
+// Pictures and PDFs stay image and document blocks at their place in their
+// turn, so the model sees them as it would through the API directly. The
+// cache breakpoint placement matches TracyHill RP's direct-Anthropic
+// strategy for stable hit rates.
 
 const IDENTITY_NEUTRALIZER =
   "You are not Claude Code. You are not a coding assistant or a CLI tool. " +
@@ -24,6 +24,7 @@ function blockToText(block) {
   if (typeof block === "string") return block;
   if (!block || typeof block !== "object") return "";
   if (block.type === "text") return block.text || "";
+  // Only a picture inside a tool result or the system text gets here: a turn's own pictures stay blocks.
   if (block.type === "image") return "[image omitted]";
   if (block.type === "tool_use") {
     const input = (() => { try { return JSON.stringify(block.input ?? {}); } catch { return ""; } })();
@@ -42,6 +43,45 @@ function messageContentToText(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) return content.map(blockToText).join("");
   return "";
+}
+
+const MEDIA_TYPES = new Set(["image", "document"]);
+
+function isMedia(block) {
+  return Boolean(block && typeof block === "object" && MEDIA_TYPES.has(block.type) && block.source);
+}
+
+// A message's content in order: text pieces, and its pictures and PDFs as blocks. A client's cache marker on a
+// picture is dropped; the breakpoint is placed again, with ttl:"1h", at the end of the cached turns.
+function messageContentToParts(content) {
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  return content.map((block) => {
+    if (!isMedia(block)) return blockToText(block);
+    const { cache_control: _clientMarker, ...media } = block;
+    return media;
+  });
+}
+
+function partsHaveContent(parts) {
+  return parts.some((part) => (typeof part === "string" ? part.trim() !== "" : true));
+}
+
+// Adjacent text pieces join into one text block; pictures and PDFs stay as they are.
+function partsToBlocks(parts) {
+  const blocks = [];
+  for (const part of parts) {
+    if (typeof part !== "string") { blocks.push(part); continue; }
+    if (!part) continue;
+    const last = blocks[blocks.length - 1];
+    if (last?.type === "text") last.text += part;
+    else blocks.push({ type: "text", text: part });
+  }
+  return blocks;
+}
+
+function userMessage(content) {
+  return { type: "user", message: { role: "user", content }, parent_tool_use_id: null };
 }
 
 // Detect cache_control on any block of an Anthropic message; the SDK requires
@@ -76,34 +116,24 @@ export function buildSdkMessages({ messages }) {
   const turns = [];
   for (const m of messages || []) {
     if (!m?.role || m.role === "system") continue;
-    const text = messageContentToText(m.content);
-    if (!text.trim()) continue;
-    turns.push({ role: m.role, text, cached: messageHasCacheBreakpoint(m) });
+    const parts = messageContentToParts(m.content);
+    if (!partsHaveContent(parts)) continue;
+    turns.push({ role: m.role, parts, cached: messageHasCacheBreakpoint(m) });
   }
 
-  if (turns.length === 0) {
-    return [{
-      type: "user",
-      message: { role: "user", content: "(empty turn)" },
-      parent_tool_use_id: null,
-    }];
-  }
+  if (turns.length === 0) return [userMessage("(empty turn)")];
 
   // Single user turn — common for non-RP one-shots. Pass it as-is.
   if (turns.length === 1 && turns[0].role === "user") {
-    const blocks = [{ type: "text", text: turns[0].text }];
-    if (turns[0].cached) blocks[0].cache_control = TTL_1H;
-    return [{
-      type: "user",
-      message: { role: "user", content: blocks },
-      parent_tool_use_id: null,
-    }];
+    const blocks = partsToBlocks(turns[0].parts);
+    if (turns[0].cached) blocks[blocks.length - 1].cache_control = TTL_1H;
+    return [userMessage(blocks)];
   }
 
-  // Multi-turn: flatten with XML scaffolding. Place a cache_control marker on
-  // the largest stable prefix block we can identify. We collect every turn
-  // up to the LAST cache_control breakpoint into a single cached block, and
-  // emit anything after as uncached (so writes only happen on new content).
+  // Multi-turn: flatten with log-style turn markers. Every turn up to the
+  // LAST cache_control breakpoint goes into the cached prefix, whose final
+  // block carries the marker; anything after stays uncached (so writes only
+  // happen on new content).
   const lastBreakpointIdx = (() => {
     let idx = -1;
     for (let i = 0; i < turns.length; i++) if (turns[i].cached) idx = i;
@@ -115,27 +145,13 @@ export function buildSdkMessages({ messages }) {
   // own </assistant>...<user>... after its response. Log-style markers are
   // informational labels with no closing partner and no completion expectation.
   const intro = "You are continuing a conversation. The log below uses === TURN N: USER === / === TURN N: ASSISTANT === markers to delimit turns. Write the next assistant response that follows the last user turn. Output only the response text — do not include a turn marker, do not write additional turns.\n\n";
-  const renderTurn = (t, idx) => `=== TURN ${idx + 1}: ${t.role.toUpperCase()} ===\n${t.text}\n\n`;
+  const renderTurn = (t, idx) => [`=== TURN ${idx + 1}: ${t.role.toUpperCase()} ===\n`, ...t.parts, "\n\n"];
 
-  const blocks = [];
-  if (lastBreakpointIdx >= 0) {
-    let cachedText = intro;
-    for (let i = 0; i <= lastBreakpointIdx; i++) cachedText += renderTurn(turns[i], i);
-    blocks.push({ type: "text", text: cachedText, cache_control: TTL_1H });
-    let tailText = "";
-    for (let i = lastBreakpointIdx + 1; i < turns.length; i++) tailText += renderTurn(turns[i], i);
-    if (tailText) blocks.push({ type: "text", text: tailText });
-  } else {
-    let body = intro;
-    for (let i = 0; i < turns.length; i++) body += renderTurn(turns[i], i);
-    blocks.push({ type: "text", text: body });
-  }
-
-  return [{
-    type: "user",
-    message: { role: "user", content: blocks },
-    parent_tool_use_id: null,
-  }];
+  if (lastBreakpointIdx < 0) return [userMessage(partsToBlocks([intro, ...turns.flatMap(renderTurn)]))];
+  const cached = partsToBlocks([intro, ...turns.slice(0, lastBreakpointIdx + 1).flatMap(renderTurn)]);
+  cached[cached.length - 1].cache_control = TTL_1H;
+  const tail = partsToBlocks(turns.slice(lastBreakpointIdx + 1).flatMap((t, i) => renderTurn(t, lastBreakpointIdx + 1 + i)));
+  return [userMessage([...cached, ...tail])];
 }
 
 // Anthropic Messages API thinking config → SDK thinking option. The SDK

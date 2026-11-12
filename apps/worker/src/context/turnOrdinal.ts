@@ -20,8 +20,11 @@ export function sessionTurnNumber(messageCount: number): number {
  * The formula is shared; the POPULATION was not. The engine counts every active
  * non-cold-start row of the session (`chatService.ts` builds `history` from
  * `listForSession` plus the new user message, cold-start filtered), while a
- * worker's settled read (`listForPipeline`) keeps only receipted user/assistant
- * pairs. Image rows, stopped or errored replies, user turns with no kept reply,
+ * worker's settled read (`listForPipeline`) keeps only receipted exchanges: a
+ * kept reply, the user row its receipt names and the user rows before that one
+ * with no reply between them but transport placeholders (and the opening scene
+ * once an accepted exchange follows it, which the count here still leaves
+ * out). Stopped or errored replies, user turns with no kept reply,
  * and settled pairs later edited or swiped never carry a valid receipt, so the
  * worker's count fell behind the engine's by half of those rows, for good. The
  * tracker stamped that lower number as `asOfTurn`, the engine subtracted it from

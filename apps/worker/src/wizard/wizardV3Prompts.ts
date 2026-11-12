@@ -7,6 +7,10 @@ The server owns player/world authorship mechanics. You MUST NOT write Section A,
 Output the player's character name on the first line in exactly this format:
 PLAYER_CHARACTER: <name>
 
+On the second line, write whether the player will change characters, in exactly this format:
+PERSPECTIVE_SWITCHING: on
+Write on when the conversation has the player play more than one character over the campaign, changing which one they play between scenes. Write off when the player plays one character throughout. PLAYER_CHARACTER names the character the player plays first.
+
 Then create EXACTLY these sections, in order:
 
 ## Section B: Content Rating & Tone Declaration
@@ -50,6 +54,7 @@ Close with one punchy sentence that captures this campaign's tone and dramatic p
 IMPORTANT:
 - Use the example system prompt ONLY as structural guidance for quality and depth, NOT as content to copy.
 - Extract all tone, rules, and style preferences from the wizard conversation.
+- When a <campaign_document> is given, it is the campaign as the user agreed it: take the content rating, tone, stakes and rules from its Tone & Style, Special Rules, Premise and Character Control sections, and the player character from its Main Character section. The conversation is the background it came from; where the two differ, the document stands.
 - Be specific. Generic rules like "write well" are worthless. Campaign-specific rules like "Trollocs eat children — do not sanitize this" are valuable.
 - EXCLUDE floor-yielding absolutes ("wait for the player", "until the user acts").
 - EXCLUDE world-passivity rules ("the world pauses", "NPCs never act unless...").
@@ -57,18 +62,19 @@ IMPORTANT:
 - EXCLUDE any duplicate player-character protection language; Section A is server-owned.
 - The system prompt is NOT world-building. It is campaign-specific tone, stakes, information boundaries, and style firmware.`;
 
-export const WIZARD_V3_CORPUS_PROMPT = `You are generating the initial lorebook corpus for a new collaborative fiction campaign. The lorebook is a structured database of entries that get dynamically retrieved per turn based on keyword matching and semantic relevance. Read the wizard conversation and create entries following the strict guidelines below.
+export const WIZARD_V3_CORPUS_PROMPT = `You are generating the initial lorebook corpus for a new collaborative fiction campaign. The lorebook is a structured database of entries that get dynamically retrieved per turn based on keyword matching and semantic relevance. Read the wizard conversation and create entries following the strict guidelines below. When a <campaign_document> is given, it is the campaign as the user agreed it: build the corpus from its Main Character, Narrator-Only Truths, NPCs, Setting, Universe, Premise and Opening Scene sections, and write canon facts as it states them, a fact listed under Facts to Verify as the document assumes it. The conversation is the background it came from; where the two differ, the document stands.
 
 Output a JSON array of entry objects. Each entry has these fields:
 - "name": short identifier (e.g., "Rand al'Thor", "Diamond City", "Magic System — Saidin")
 - "tag": one of "characters", "locations", "factions", "events", "lore", "rules"
 - "content": detailed, structured content following the tag-specific format below
 - "keys": array of trigger keywords that should activate this entry. Keys must be DISTINCTIVE — proper nouns or multi-word phrases. NEVER bare function or calendar words ("when", "today", "time", "day", "now", "here", "what", "schedule"): those fire on every turn and turn the entry into an accidental constant.
-- "keysSecondary": array of weaker association keywords (optional, default [])
+- "keysSecondary": [] for almost every entry, the default. A secondary key is NOT an extra or weaker keyword: when the list holds any, the entry loads only when one of its "keys" AND one of these occur together. Use it only for a deliberate facet that should load when two subjects meet (an entry on how one character treats another, keyed on the one with the other here). Every alias, title, related name and place belongs in "keys". Every entry must load on its own name: one of its "keys" occurs in its name as written.
 - "isConstant": true ONLY for entries that must be injected EVERY turn (max 3-5 total)
 - "position": "before_main" (default for most) or "after_main"
 - "insertionOrder": integer for ordering within position (lower = earlier)
 - "scanDepth": number of recent messages to scan for keyword activation (default 4)
+- "knownBy": the full names of the characters who know the entry, when only some characters do as a whole: a secret operation, a hidden place, a private arrangement, an event few witnessed, and the player character's narrator baseline (below). Never on a character's own entries, which every character who meets them reads: mark their private sentences instead. Omit it on an entry the characters at large know or could. See WHO KNOWS WHAT below.
 - "startingAttire": (REQUIRED for tag="characters") one-line prose description of what the character is wearing at campaign start. Include visible layers, footwear, weapons/items held or worn, accessories. Omit for non-character entries.
 - "startingDrives": (REQUIRED for tag="characters" on every named character with a speaking role) the agenda seed that makes the NPC autonomous from turn one: { "wants": [up to 3 specific near-term desires], "goals": [up to 2 arc-level aims], "redLines": [1-3 entries], "leverage": [1-3 entries], "concealment": [1-2 entries], "offpageProject": "what they pursue when off-page (or omit)", "dispositions": { "OtherCharacterName": "one-line feeling toward them" } }.
   - "wants": name what they are pursuing this week. Specific and actionable ("get Corin alone before the Council meets"), never a disposition ("wants to help").
@@ -84,9 +90,13 @@ DURABILITY RULE for "rules" entries and every isConstant entry: they must still 
 
 ---
 
-## TAG: "characters" — One Entry Per Major Character
+## TAG: "characters" — A Core and a Now Entry Per Living Character
 
-Each character entry MUST contain these sections in this format:
+Each living character is two "characters" entries: the core, named for the character, which holds what rarely changes, and the Now entry, named "<the core's name> — Now", which holds the character's present. The player character has a core only: the player writes their present.
+
+A character who is dead when the campaign opens is not a "characters" entry. Write them as one short "lore" entry named for them: who they were, how and when they died, who knows what about it, and what of them remains in the story (footage, a name on a building, the people who grieve them). Key it on their names. It has no voice, attire, drives or "On" section.
+
+The core MUST contain these sections in this format (it may also hold the character's background, powers and lasting ties, each under a heading of its own):
 
 **Physical:** [3-5 sentences] Age, height, build, distinctive features, typical clothing, how they move/carry themselves.
 
@@ -95,7 +105,7 @@ Each character entry MUST contain these sections in this format:
 (2) [Register Name]: [Description of different mode]
 (Optionally a 3rd register for complex characters)
 
-**On [Player Character Name]:** [How this character perceives, trusts/distrusts, and interacts with the player character specifically]
+**On [Player Character Name]:** [How this character would perceive, trust or distrust, and treat the player character: the lasting shape. How things stand between them at the opening goes in the Now entry]
 
 **Voice Anchors:**
 - *"[Signature quote]"* — ([Register name]; [context])
@@ -105,6 +115,12 @@ KEYS: Character name + nicknames + titles + relationships.
 Example: ["Rand", "al'Thor", "the shepherd", "Dragon Reborn", "Rand al'Thor"]
 isConstant: false | scanDepth: 4
 startingAttire: one-line prose covering all visible clothing layers, footwear, weapons/items held or worn, accessories. Example: "weathered grey wool cloak over patched linen tunic and brown wool trousers, scuffed leather boots, heron-marked sword at hip"
+
+The Now entry holds one section, headed exactly **CURRENT STATE — <the campaign's opening in-world date>:** (for example **CURRENT STATE — October 1, 1612:**), with what is true of the character as the story opens: where they are and what they are doing, their condition, how things stand with the others right now, and what they know and do not know that the first scenes depend on, each private fact marked as WHO KNOWS WHAT says. Its "keys" are the core's keys exactly, and it has no secondary keys. startingAttire, startingDrives and startingSchemes stay on the core: the Now entry carries none of them.
+
+## THE PLAYER CHARACTER'S NARRATOR BASELINE
+
+When the conversation says what the narrator must know about the player character that no one in the world knows (how other people's powers or magic act on them, what they can really do beyond what they show, a hidden nature), write it as one "lore" entry named "<Player Character Name> — Authorial Baseline (Narrator Only)", with isConstant true and "knownBy": ["<Player Character Name>"]. Give the facts in the user's own terms and nothing about who has found out: the knower list carries that. Write none when the conversation gives none.
 
 ---
 
@@ -193,12 +209,24 @@ KEYS: ["reputation", "respect", "social", "authority", "judgment"]
 
 Each event entry contains:
 1. What happened / is happening
-2. Who knows about it
+2. Who knows about it: an event only some characters know takes "knownBy"; a private part of a public event is a marked sentence or paragraph (WHO KNOWS WHAT)
 3. What consequences are still unfolding
 4. Timeline markers (when it happened, in-world date if available)
 
 KEYS: Event name + people involved + locations involved.
 isConstant: false | scanDepth: 4
+
+---
+
+## WHO KNOWS WHAT
+
+Every entry without "knownBy" reaches the story as known to every character present in a scene, so the corpus says who knows each private fact:
+- An entry that only some characters know as a whole carries "knownBy" naming every character who knows it, and nobody else.
+- In an entry the characters at large know, a sentence that only some characters know ends with "(KNOWN ONLY TO <full names>)" placed before its full stop ("She hid the key under the bar (KNOWN ONLY TO Mara Venn)."), and a paragraph that only some know opens with "**KNOWN ONLY TO <full names>:**". A marker covers only the sentence it ends, so a private fact told in two sentences takes two markers or a paragraph marker.
+- Name every character who knows the fact, and nobody else: naming a character who does not know is a leak, and a character left off acts as if they never learned it.
+- Write what a character does not know by its subject, so the sentence holds no secret: "She does not know where the captive is held", never the hiding place itself. A sentence states one private fact, so its marker names exactly the characters who know it; facts known to different characters go in separate sentences.
+- A character knows their own core and Now entry: a fact about them that they do not know is a "does not know" line or a marker that leaves them out.
+- Names are the full names the characters' own entries use, and the player character is "<Player Character Name>". Put a marker after a **CURRENT STATE** heading, never before it.
 
 ---
 
@@ -226,6 +254,47 @@ TOKEN BUDGET: The context engine reserves ${CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.
 
 ---
 
-Before output, verify that no entry uses the reserved "threads" tag, no non-antagonist has startingSchemes, every scheme targetCitation exactly names another generated entry, and no content asserts player/world interaction mechanics.
+Before output, verify that no entry uses the reserved "threads" tag, no non-antagonist has startingSchemes, every scheme targetCitation exactly names another generated entry, no content asserts player/world interaction mechanics, every entry that is not constant loads on its own name (one of its keys occurs in the name), no entry has secondary keys unless it is a deliberate two-subject facet, no Now entry carries attire, drives or a scheme, and no character who is dead at the opening has a "characters" entry.
 
 Output ONLY the JSON array, no other text. No markdown fences. No explanation. Just the array.`;
+
+/** The corpus plan: every entry the corpus will hold, named and tagged, before any is written. */
+export const WIZARD_V3_CORPUS_PLAN_PROMPT = `You are planning the initial lorebook corpus for a new collaborative fiction campaign. The corpus instructions below describe the entries and the rules they follow. In this step you list the entries; they are written next, a few at a time, from your list.
+
+<corpus_instructions>
+${WIZARD_V3_CORPUS_PROMPT}
+</corpus_instructions>
+
+Read the wizard conversation and plan the whole corpus by those instructions: their tags, their required rule entries, their limit on constant entries and their entry count targets. Plan one "characters" entry for each living character who can appear in the story, the player character included. Plan the cores only: each character's Now entry is added to the plan after you. A character who is dead when the campaign opens gets one short "lore" entry named for them instead. When the conversation gives facts about the player character that the narrator must know and no one in the world does, plan the narrator baseline entry the instructions describe.
+
+Output a JSON array with one object per planned entry:
+- "name": the entry's exact name, different from every other entry's
+- "tag": one of "characters", "locations", "factions", "events", "lore", "rules"
+- "isConstant": true for the entries the instructions make constant, false for the rest
+- "antagonist": true for a "characters" entry the conversation establishes as an antagonist, false for every other entry
+- "playerCharacter": true for the player character's "characters" entry, false for every other entry
+- "about": one sentence on what the entry covers, so whoever writes it keeps to its subject and leaves the others' to them
+
+Output only the JSON array, with no other text.`;
+
+/** What a batch of the corpus is asked for, after the corpus prompt, the conversation and the plan. */
+export const WIZARD_V3_CORPUS_BATCH_INSTRUCTIONS = `The corpus has been planned, and its entries are written a few at a time. Write the entries listed under <write_these_entries>, each in full, by the format above, and only those. Give each one the exact name it has in the plan. The rest of the plan is written in other batches: refer to those entries by their plan names, and leave their subjects to them. A scheme's targetCitation names an entry of the plan exactly. Output only the JSON array of the entries you wrote.`;
+
+/** Writes a campaign's opening scene, the session's first message, from the generated campaign and the brief. */
+export const WIZARD_V3_OPENING_SCENE_PROMPT = `You are writing the opening scene of a collaborative fiction campaign. It is the story's first scene: the first message of the campaign's session, which the player reads before their first turn, and the story continues from it.
+
+Write it in the campaign's own voice. The system prompt below sets the tone, the style, the information boundaries and the response economy. The lorebook entries hold the people, the places and the world, and the scene keeps to what they establish.
+
+Who knows what: a lorebook entry headed "known only to <names>" is known only to those characters, and so is a sentence marked "(KNOWN ONLY TO <names>)" or a paragraph opened with "**KNOWN ONLY TO <names>:**". Nobody else in the scene says it, shows it or acts on it. The Narrator-Only Truths in the campaign brief are known to no one in the scene: nobody in it says or acts on them.
+
+The scene:
+- Opens where and when the requested opening says, with the people it names. When the request is thin or asks you to make it up, build the opening from the premise, the setting and the cast in the campaign brief.
+- Establishes the place, the in-world date and time, and who is present.
+- Places the player character in the scene, where others can see and address them. It never writes the player character's words, thoughts or choices: the player writes all of those, starting with their first turn.
+- Ends on a moment that asks for the player character's action: something happens or someone speaks, and the next move belongs to the player character.
+- Runs at the length the system prompt's response economy sets for a standard scene.
+
+Begin with exactly one [SCENE] block in the format given under <scene_format>, describing the scene as it opens, then write the scene. Write only the block and the scene, with no title, no notes and no options for the player.`;
+
+/** Asked once more when the first answer had no [SCENE] block the scene parser could read. */
+export const WIZARD_V3_OPENING_SCENE_FORMAT_CORRECTION = `Your last answer had no [SCENE] block the app could read. Write the opening scene again, beginning with exactly one [SCENE] block in the format under <scene_format>, with a location line and a present line.`;

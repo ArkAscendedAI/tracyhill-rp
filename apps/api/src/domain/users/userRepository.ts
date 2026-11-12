@@ -12,7 +12,6 @@ import {
   characterDrivesHistory,
   customEndpoints,
   folders,
-  generatedImages,
   lorebookEntries,
   lorebookEntryEmbeddings,
   lorebookEntryRevisions,
@@ -120,6 +119,13 @@ export class UserRepository {
     }).where(eq(users.id, userId)).run();
   }
 
+  updateDefaultModel(userId: string, defaultModelId: string | null, updatedAt: string) {
+    this.db.update(users).set({
+      defaultModelId,
+      updatedAt,
+    }).where(eq(users.id, userId)).run();
+  }
+
   deleteAccount(userId: string, cascadeCampaigns?: UserCampaignCascade) {
     this.db.transaction((tx) => {
       // Campaign-scoped tables first, by subquery, while the campaigns rows
@@ -142,7 +148,6 @@ export class UserRepository {
       // findings, revisions and artifacts tables) lands in the account path
       // automatically.
       cascadeCampaigns?.(userId);
-      tx.delete(generatedImages).where(eq(generatedImages.userId, userId)).run();
       tx.delete(systemEvents).where(eq(systemEvents.userId, userId)).run();
       tx.delete(messageAttachments).where(eq(messageAttachments.userId, userId)).run();
       tx.delete(messages).where(eq(messages.userId, userId)).run();

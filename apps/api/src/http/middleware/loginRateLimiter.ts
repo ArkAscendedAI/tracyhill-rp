@@ -1,3 +1,5 @@
+import { isIPv6 } from "node:net";
+
 const PRUNE_INTERVAL_MS = 60 * 1000;
 // Memory ceiling per map. A username-spray (or a botnet of source IPs) grows
 // each map by one entry per distinct key until the lockout window prunes it;
@@ -21,6 +23,24 @@ export function canonicalIp(ip: string): string {
   return mapped ? mapped[1]! : lower;
 }
 
+// The budget key for an address. One IPv6 subscriber is normally handed a whole /64, so every address in it shares
+// one budget; an IPv4 address (mapped or not) is its own key. Anything that does not parse as IPv6 keeps its exact
+// canonical form.
+function addressKey(ip: string): string {
+  const canonical = canonicalIp(ip);
+  if (!isIPv6(canonical)) return canonical;
+  const zoneless = canonical.split("%")[0]!;
+  const [head = "", tail] = zoneless.split("::");
+  const headGroups = head ? head.split(":") : [];
+  const tailGroups = tail === undefined ? [] : tail ? tail.split(":") : [];
+  const groups = tail === undefined
+    ? headGroups
+    : [...headGroups, ...Array<string>(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill("0"), ...tailGroups];
+  const prefix = groups.slice(0, 4).map((group) => (group.includes(".") ? "0" : group.replace(/^0+(?=.)/, "")));
+  while (prefix.length < 4) prefix.push("0");
+  return `${prefix.join(":")}::/64`;
+}
+
 // --- Login rate limiter ---
 // Lock primarily on username (strict); keep a much looser IP ceiling so a
 // shared home NAT (TRUST_PROXY collapses a whole home network to one public IP) isn't
@@ -39,19 +59,19 @@ function prune(map: Map<string, FailureRecord>, lockoutMs: number) {
   }
 }
 
-function bump(map: Map<string, FailureRecord>, key: string, lockoutMs: number) {
+function bump(map: Map<string, FailureRecord>, key: string, lockoutMs: number, maxFailures: number) {
   const record = map.get(key) ?? { count: 0, lastFailure: 0 };
   record.count++;
   record.lastFailure = Date.now();
   map.set(key, record);
   if (map.size > MAX_TRACKED_KEYS) {
     prune(map, lockoutMs);
-    // Still over after pruning stale entries: evict the oldest-inserted keys.
-    // Map iteration is insertion-ordered, so the front of the map is the
-    // longest-tracked (and therefore least useful) set of records.
-    for (const oldest of map.keys()) {
+    // Still over after pruning stale entries: evict the oldest-inserted records that are not locked. A locked record
+    // leaves only by age, so flooding the map with new keys can never lift a lock. Locked records are few, since
+    // each one costs maxFailures password checks within the lockout window.
+    for (const [oldest, candidate] of map) {
       if (map.size <= MAX_TRACKED_KEYS) break;
-      map.delete(oldest);
+      if (candidate.count < maxFailures) map.delete(oldest);
     }
   }
 }
@@ -69,17 +89,18 @@ function isLockedOut(record: FailureRecord | undefined, maxFailures: number, loc
 
 export function checkLoginRateLimit(ip: string, username: string): string | null {
   if (isLockedOut(loginByUsername.get(usernameKey(username)), LOGIN_MAX_FAILURES_USERNAME, LOGIN_LOCKOUT_MS)) return "too many login attempts — try again later";
-  if (isLockedOut(loginByIp.get(canonicalIp(ip)), LOGIN_MAX_FAILURES_IP, LOGIN_LOCKOUT_MS)) return "too many login attempts — try again later";
+  if (isLockedOut(loginByIp.get(addressKey(ip)), LOGIN_MAX_FAILURES_IP, LOGIN_LOCKOUT_MS)) return "too many login attempts — try again later";
   return null;
 }
 
 export function recordLoginFailure(ip: string, username: string) {
-  bump(loginByIp, canonicalIp(ip), LOGIN_LOCKOUT_MS);
-  bump(loginByUsername, usernameKey(username), LOGIN_LOCKOUT_MS);
+  bump(loginByIp, addressKey(ip), LOGIN_LOCKOUT_MS, LOGIN_MAX_FAILURES_IP);
+  bump(loginByUsername, usernameKey(username), LOGIN_LOCKOUT_MS, LOGIN_MAX_FAILURES_USERNAME);
 }
 
-export function clearLoginFailures(ip: string, username: string) {
-  loginByIp.delete(canonicalIp(ip));
+// A correct password forgives only the failures recorded against that username. The address's count is left to age
+// out, so signing in to one account never restores the budget spent guessing at others.
+export function clearLoginFailures(_ip: string, username: string) {
   loginByUsername.delete(usernameKey(username));
 }
 
@@ -89,15 +110,15 @@ const ENDPOINT_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
 
 // One budget per FLOW per IP: every step of the
 // registration, password-reset, MFA and email-change flows is now counted, so
-// a single shared bucket would let one family member's fumbled registration
-// (register + two resends + three verifies) lock a shared home NAT out of a
+// a single shared bucket would let one person's fumbled registration
+// (register + two resends + three verifies) lock everyone behind the same NAT out of a
 // password reset. Flows are independent budgets instead. "setup" counts wrong first-run setup codes (2026-10-01).
 export type EndpointRateLimitBucket = "registration" | "password-reset" | "mfa" | "email-change" | "setup";
 
 const endpointByKey = new Map<string, FailureRecord>();
 
 function endpointKey(ip: string, bucket: EndpointRateLimitBucket) {
-  return `${bucket}:${canonicalIp(ip)}`;
+  return `${bucket}:${addressKey(ip)}`;
 }
 
 /**
@@ -113,7 +134,25 @@ export function checkEndpointRateLimit(ip: string, bucket: EndpointRateLimitBuck
 }
 
 export function recordEndpointAttempt(ip: string, bucket: EndpointRateLimitBucket) {
-  bump(endpointByKey, endpointKey(ip, bucket), ENDPOINT_LOCKOUT_MS);
+  bump(endpointByKey, endpointKey(ip, bucket), ENDPOINT_LOCKOUT_MS, ENDPOINT_MAX_ATTEMPTS);
+}
+
+// Signed-in re-prompts (the password or a code asked for again on the account page) are counted per account, not per
+// address, so a stolen session cannot use them as an unlimited guess at the password or the authenticator, wherever
+// it is used from. Every attempt counts, right or wrong.
+function accountReauthKey(userId: string) {
+  return `reauth:user:${userId}`;
+}
+
+export function checkAccountReauthLimit(userId: string): string | null {
+  if (isLockedOut(endpointByKey.get(accountReauthKey(userId)), ENDPOINT_MAX_ATTEMPTS, ENDPOINT_LOCKOUT_MS)) {
+    return "too many attempts — try again later";
+  }
+  return null;
+}
+
+export function recordAccountReauthAttempt(userId: string) {
+  bump(endpointByKey, accountReauthKey(userId), ENDPOINT_LOCKOUT_MS, ENDPOINT_MAX_ATTEMPTS);
 }
 
 /**

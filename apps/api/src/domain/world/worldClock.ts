@@ -1,20 +1,20 @@
-// Living World Phase 2 — in-world clock helpers. In-world dates are freeform
+// Living World — in-world clock helpers. In-world dates are freeform
 // user/LLM strings ("Sept 30, 1998", "Oct 2, 1998 3:00 AM"); we parse
 // defensively and NEVER guess: unparseable ⇒ null epoch, and callers fall back
-// to manual handling (spec: "unparseable ⇒ skip, never guess").
+// to manual handling.
 //
 // What counts as a date: a label parses only when it
 // carries a calendar date — a month name with a day or year ("Oct 5", "June
 // 2008", "Thursday, August 28, 2008") or a numeric date ("2008-08-28",
 // "06/13/2008"). Everything else is null. V8's Date.parse is lenient enough to
 // read "Thursday, 2000", "Saturday night, 2000" and "two days later, 2000" as
-// January 1, 2000, so the ", 2000" fallback below turned a relative or
+// January 1, 2000, so without that rule the ", 2000" fallback below would turn a relative or
 // weekday-only scene label into January 1 — which the nearest-year re-anchor
-// then moved to January 1 of the campaign year: a 125-day "gap" on an August
+// would then move to January 1 of the campaign year: a months-long "gap" on an August
 // watermark, a weeks-scale catch-up window for what the story called two days,
 // a watermark the backward-clock guard could never correct, and every
 // date-gated beat before January due at once. Relative time belongs in the
-// narrative; the scene firmware no longer offers it as a `date` value.
+// narrative; the scene firmware does not offer it as a `date` value.
 
 export interface WorldClock {
   simulatedThrough: string;
@@ -22,21 +22,6 @@ export interface WorldClock {
   updatedAt: string;
 }
 
-/**
- * Parse a freeform in-world date to an epoch, or null (never guess).
- *
- * `anchorEpoch` (2026-09-02): the campaign's current position in story time —
- * the world-clock watermark, the tick window, or story-now. A YEAR-LESS label
- * ("Oct 5", the form models routinely emit for a beat's `afterInWorld`) is
- * re-anchored to the year nearest that epoch. Without this, V8 parses "Oct 5" as
- * Oct 5 2001, so in a 1998 campaign the beat sat pending forever (2001 > 1998 —
- * never due) and in a 2024 campaign it was due immediately (2001 < 2024). The
- * nearest of {Y-1, Y, Y+1} is chosen rather than always rolling forward, so
- * "Jan 3" against a Dec 28 watermark lands in the NEXT year while "Sept 30"
- * against Oct 2 stays a just-past date (due now, like a dateless beat) instead
- * of jumping a year ahead. Without an anchor the pre-existing behavior is kept
- * (labels that never carry a year still order consistently among themselves).
- */
 /** How a YEAR-LESS label picks its year against `anchorEpoch`. */
 export interface ParseInWorldDateOptions {
   /**
@@ -85,6 +70,13 @@ export const DAY_PART_HOURS: ReadonlyArray<{ parts: string; time: string }> = [
   { parts: "late night|late at night", time: "11:30 PM" },
   { parts: "night|nighttime|night-time", time: "10:00 PM" },
 ];
+/** An era year, the year of a fictional calendar ("40 ADP", "12 K.C.", "3019 TA", "4E 201"). It is no year V8 can
+ *  read, and while a label carried one, no scene date of an era-dated campaign parsed and its world clock stopped. The
+ *  month and day are the date: the era year is dropped and the label is read as year-less, anchored to the campaign's
+ *  clock year like any other. Named eras only, so a meridiem or an abbreviated month is never taken for one. */
+const ERA_YEAR = /,?\s*(?:\b\d{1,4}\s*(?:A\.?D\.?P\.?|B\.?D\.?P\.?|K\.?C\.?|L\.?C\.?|A\.?C\.?|B\.?C\.?|D\.?R\.?|A\.?R\.?|T\.?A\.?|S\.?A\.?|F\.?A\.?)|\b(?:[1-9]E|T\.?A\.?|S\.?A\.?|F\.?A\.?)\s*\d{1,4}\b)(?![\p{L}\p{N}])/gu;
+/** A Gregorian year marked AD or CE keeps its year ("1066 AD" reads as 1066). */
+const GREGORIAN_ERA = /\b(\d{4})\s*(?:A\.?D\.?|C\.?E\.?)(?![\p{L}])/gu;
 // A clock time already in the label ("11:45 PM", "3 PM", "11:45 p.m.").
 const CLOCK_TIME = /\b\d{1,2}(?::\d{2})?\s*[ap]\.?\s*m\b\.?|\b\d{1,2}:\d{2}\b/i;
 
@@ -104,17 +96,33 @@ function resolveDayPart(label: string): string {
   return label;
 }
 
+/**
+ * Parse a freeform in-world date to an epoch, or null (never guess).
+ *
+ * `anchorEpoch`: the campaign's current position in story time —
+ * the world-clock watermark, the tick window, or story-now. A YEAR-LESS label
+ * ("Oct 5", the form models routinely emit for a beat's `afterInWorld`) is
+ * re-anchored to the year nearest that epoch. Without it V8 parses "Oct 5" as
+ * Oct 5 2001, so in a 1998 campaign the beat would sit pending forever (2001 > 1998 —
+ * never due) and in a 2024 campaign it would be due immediately (2001 < 2024). The
+ * nearest of {Y-1, Y, Y+1} is chosen rather than always rolling forward, so
+ * "Jan 3" against a Dec 28 watermark lands in the NEXT year while "Sept 30"
+ * against Oct 2 stays a just-past date (due now, like a dateless beat) instead
+ * of jumping a year ahead. Without an anchor the label keeps the year V8 gives it
+ * (labels that never carry a year still order consistently among themselves).
+ */
 export function parseInWorldDate(raw: string | null | undefined, anchorEpoch?: number | null, options?: ParseInWorldDateOptions): number | null {
   if (!raw || !raw.trim()) return null;
   const cleaned = resolveDayPart(raw.trim()
+    .replace(GREGORIAN_ERA, "$1")
+    .replace(ERA_YEAR, "")
     .replace(/[~≈]/g, "") // scene times are often approximate ("~5:22 PM")
     // Approximation words appear ANYWHERE in a label, not only at its head — the
     // composer's scene blocks routinely read "Thursday, August 28, 2008 about
-    // 11:45 PM", "… approximately 2:38 PM", "… just after 3 PM". Until
-    // 2026-09-07 only a LEADING "about" was stripped, so every such label failed
-    // to parse: latestSceneDate fell back to the DATE alone (midnight), date-gated
-    // beats came due up to a day late, and the world clock's watermark epoch was
-    // null on a live campaign.
+    // 11:45 PM", "… approximately 2:38 PM", "… just after 3 PM". Left in, they
+    // make the label unparseable: latestSceneDate falls back to the DATE alone
+    // (midnight), date-gated beats come due up to a day late, and the world
+    // clock's watermark epoch is null.
     .replace(/\b(?:around|about|approximately|approx\.?|circa|roughly|nearly|almost|just (?:after|before|past)|shortly (?:after|before)|a little (?:after|before)|sometime (?:after|before|around))\s+/gi, ""))
     // A leading qualifier left once any day part is resolved ("late September 2008").
     .replace(/^(late|early|mid)\s+/i, "")
@@ -236,7 +244,9 @@ export function serializeWorldClock(label: string, anchorEpoch?: number | null):
 export function latestSceneDate(messages: Array<{ role: string; sceneData?: string | null }>, anchorEpoch?: number | null): { label: string; epoch: number | null } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m?.role !== "assistant" || !m.sceneData) continue;
+    // A narrated row: a reply or the opening scene (role "cold-start", openingScene.ts isNarrationRole; this module
+    // imports nothing, so the two roles are named here).
+    if (!m || (m.role !== "assistant" && m.role !== "cold-start") || !m.sceneData) continue;
     try {
       const scene = JSON.parse(m.sceneData) as { date?: string; time?: string };
       if (scene?.date) {

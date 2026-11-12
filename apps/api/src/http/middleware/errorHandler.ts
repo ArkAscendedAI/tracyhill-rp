@@ -14,9 +14,14 @@ const fallbackLogger = createLogger("error-handler");
 // with their own status, not collapsed into a 500.
 type ClientFaultError = { status: number; type?: string; expose?: boolean };
 
+// Express's router answers a route parameter it cannot percent-decode with a URIError carrying status 400 and no
+// `type`; its message quotes the raw value, so only the type below is logged.
+const MALFORMED_PARAMETER = "request.parameter.malformed";
+
 function asClientFault(error: unknown): ClientFaultError | null {
   if (!error || typeof error !== "object") return null;
   const candidate = error as Partial<ClientFaultError>;
+  if (error instanceof URIError && candidate.status === 400) return { status: 400, type: MALFORMED_PARAMETER };
   if (typeof candidate.status !== "number" || candidate.status < 400 || candidate.status >= 500) return null;
   if (candidate.expose !== true && typeof candidate.type !== "string") return null;
   return candidate as ClientFaultError;
@@ -63,7 +68,8 @@ export const errorHandler: ErrorRequestHandler = (error, req, res, _next) => {
   const clientFault = asClientFault(error);
   if (clientFault) {
     logger.warn({ statusCode: clientFault.status, path: loggedPath(req.path), type: clientFault.type ?? null }, "request rejected");
-    res.status(clientFault.status).json({ error: CLIENT_FAULT_MESSAGES[clientFault.status] ?? "invalid request" });
+    const message = clientFault.type === MALFORMED_PARAMETER ? "invalid request" : CLIENT_FAULT_MESSAGES[clientFault.status] ?? "invalid request";
+    res.status(clientFault.status).json({ error: message });
     return;
   }
   logger.error({ err: redactErrorBody(error), path: loggedPath(req.path) }, "unhandled request error");

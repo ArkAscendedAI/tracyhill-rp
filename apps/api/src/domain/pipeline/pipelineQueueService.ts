@@ -1,3 +1,4 @@
+import { CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS } from "@tracyhill-rp/contracts";
 import { characterDrives, lorebookEntries, lorebookEntryRevisions, sessions, type DatabaseClient } from "@tracyhill-rp/db";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { createLogger } from "@tracyhill-rp/logging";
@@ -17,6 +18,13 @@ import type { PipelineRunRepository } from "./pipelineRunRepository";
 export const PIPELINE_KIND_PRIORITY = { rolling_diff: 10, repetition_detection: 20, sysprompt_audit: 30, thread_tracker: 40, drive_update: 45, world_tick: 50, lorebook_consolidation: 60, lorebook_archival: 70, recap: 80, campaign_audit: 90, audit_ruling: 15 } as const;
 const PRIORITY = PIPELINE_KIND_PRIORITY;
 const STALE_LOCK_MS = 60 * 60 * 1000;
+
+// Write sources that repair the lorebook. An entry whose newest write is one of these holds nothing new for a campaign
+// audit, so the automatic audit's change count leaves it out.
+const REPAIR_SOURCES: readonly string[] = [
+  "campaign_audit",
+  "campaign_audit_ruling",
+];
 
 type AutoKind = "rolling_diff" | "repetition_detection" | "sysprompt_audit";
 
@@ -38,14 +46,16 @@ interface Thresholds {
   pipelineAutoEnabled: boolean;
   auditModel: string;
   auditAutoEnabled: boolean;
+  // Optional so an older caller or fixture without the switch means OFF, the contract default.
+  auditAutoFullEnabled?: boolean;
   auditQuickEveryNChanges: number;
   auditFullEveryNChanges: number;
   // Engine dial: explicit reasoning effort for every worker call.
   workerEffort: string;
-  // Engine dial (2026-09-09): OpenAI fast mode for every worker call whose
-  // resolved model supports it — threaded through detailsJson beside workerEffort
-  // as `openaiFastMode`. Optional so an older caller/fixture without the dial
-  // means OFF (the contract default), never a type-level break.
+  // Engine dial: OpenAI fast mode for every worker call whose resolved model
+  // supports it, threaded through detailsJson beside workerEffort as
+  // `openaiFastMode`. Optional so a caller without the dial takes the contract
+  // default, never a type-level break.
   openaiFastModeEnabled?: boolean;
   // Anti-repetition caps (0077): Engine dials the repetition worker used to read
   // from CAMPAIGN contextDefaults — a scope the Engine panel never writes — so both
@@ -87,7 +97,7 @@ export class PipelineQueueService {
     if (!thresholds.pipelineAutoEnabled) return;
     if (newContentLength <= 0) return;
 
-    // F (counters): increment FIRST, unconditionally — enqueue decisions below
+    // Counters: increment FIRST, unconditionally — enqueue decisions below
     // must never cost a turn its char accounting.
     this.db.update(sessions).set({
       pipelineCharsSinceRollingDiff: sql`${sessions.pipelineCharsSinceRollingDiff} + ${newContentLength}`,
@@ -117,11 +127,13 @@ export class PipelineQueueService {
         rollingDiffRunId = createId();
         // `counterThreshold`: the session dial this run was enqueued
         // at, so the runner settles the counter by the SAME amount instead of
-        // the repository's hard-coded default.
+        // the repository's hard-coded default. `dramatistEnabled`: whether the
+        // Dramatist was on when this diff was enqueued, which the liveness
+        // check counts.
         this.runs.createRun({
           id: rollingDiffRunId, userId, campaignId, sessionId, kind: "rolling_diff",
           priority: PRIORITY.rolling_diff, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, rollingModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, staleSweep: completedCount > 0 && completedCount % 2 === 0, rollingDiffOrdinal, counterThreshold: thresholds.rollingDiffCharThreshold }),
+          detailsJson: JSON.stringify({ settledSource, rollingModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, staleSweep: completedCount > 0 && completedCount % 2 === 0, rollingDiffOrdinal, counterThreshold: thresholds.rollingDiffCharThreshold, dramatistEnabled: thresholds.dramatistEnabled === true }),
           requestedAt: now, updatedAt: now,
         });
         enqueued.push("rolling_diff");
@@ -141,7 +153,7 @@ export class PipelineQueueService {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "repetition_detection",
           priority: PRIORITY.repetition_detection, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, repetitionModel: thresholds.repetitionModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, maxAntiRepetitionRules: thresholds.maxAntiRepetitionRules, antiRepArchiveAfter: thresholds.antiRepArchiveAfter, counterThreshold: thresholds.repetitionCharThreshold }), requestedAt: now, updatedAt: now,
+          detailsJson: JSON.stringify({ settledSource, repetitionModel: thresholds.repetitionModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, maxAntiRepetitionRules: thresholds.maxAntiRepetitionRules, antiRepArchiveAfter: thresholds.antiRepArchiveAfter, counterThreshold: thresholds.repetitionCharThreshold }), requestedAt: now, updatedAt: now,
         });
         enqueued.push("repetition_detection");
       }
@@ -152,7 +164,7 @@ export class PipelineQueueService {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "sysprompt_audit",
           priority: PRIORITY.sysprompt_audit, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, syspromptAuditModel: thresholds.syspromptAuditModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, counterThreshold: thresholds.syspromptAuditCharThreshold }), requestedAt: now, updatedAt: now,
+          detailsJson: JSON.stringify({ settledSource, syspromptAuditModel: thresholds.syspromptAuditModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, counterThreshold: thresholds.syspromptAuditCharThreshold }), requestedAt: now, updatedAt: now,
         });
         enqueued.push("sysprompt_audit");
       }
@@ -165,7 +177,7 @@ export class PipelineQueueService {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "thread_tracker",
           priority: PRIORITY.thread_tracker, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, trackerModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false }),
+          detailsJson: JSON.stringify({ settledSource, trackerModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled }),
           requestedAt: now, updatedAt: now,
         });
         this.logger.info({ campaignId }, "auto-enqueued thread tracker");
@@ -180,7 +192,7 @@ export class PipelineQueueService {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "drive_update",
           priority: PRIORITY.drive_update, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, driveModel: thresholds.driveModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, playerCharacterKeys: thresholds.playerCharacterKeys }),
+          detailsJson: JSON.stringify({ settledSource, driveModel: thresholds.driveModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, playerCharacterKeys: thresholds.playerCharacterKeys }),
           requestedAt: now, updatedAt: now,
         });
         this.logger.info({ campaignId }, "auto-enqueued drive update");
@@ -213,7 +225,7 @@ export class PipelineQueueService {
             dramatistIntensity: thresholds.dramatistIntensity,
             embeddingModel: thresholds.embeddingModel,
             workerEffort: thresholds.workerEffort,
-            openaiFastMode: thresholds.openaiFastModeEnabled ?? false,
+            openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled,
             rollingDiffOrdinal,
             cadence,
           }),
@@ -234,7 +246,7 @@ export class PipelineQueueService {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "lorebook_consolidation",
           priority: PRIORITY.lorebook_consolidation, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, consolidationModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, rollingDiffOrdinal: ordinal }),
+          detailsJson: JSON.stringify({ settledSource, consolidationModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, rollingDiffOrdinal: ordinal }),
           requestedAt: now, updatedAt: now,
         });
         this.logger.info({ campaignId, rollingDiffOrdinal: ordinal }, "auto-enqueued lorebook consolidation");
@@ -244,57 +256,62 @@ export class PipelineQueueService {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "lorebook_archival",
           priority: PRIORITY.lorebook_archival, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, archivalModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, rollingDiffOrdinal: ordinal }),
+          detailsJson: JSON.stringify({ settledSource, archivalModel: thresholds.rollingModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, rollingDiffOrdinal: ordinal }),
           requestedAt: now, updatedAt: now,
         });
         this.logger.info({ campaignId, rollingDiffOrdinal: ordinal }, "auto-enqueued lorebook archival");
       }
     }
 
-    // Campaign audit — cadenced on ENTRY CHANGES since the last completed audit
-    // (not chars): the audit reconciles lorebook state, so lorebook churn is the
-    // signal. QUICK on the frequent threshold; FULL on the rare threshold with a
-    // 30-day floor (a full run re-reads the whole transcript — heavyweight).
+    // Campaign audit — cadenced on ENTRY CHANGES since the last audit that settled
+    // the trigger (not chars): the audit reconciles lorebook state, so lorebook churn is the
+    // signal. QUICK and FULL each have their own switch: quick audits on by default, full
+    // audits off, since a first full audit of a mature campaign sweeps its whole transcript
+    // one window at a time, hours at max effort. A full audit counts
+    // its threshold from the last full audit and keeps a 30-day floor; with quick audits
+    // on it starts at a quick audit's turn instead of right after one.
     //
     // REPAIR WRITES DO NOT COUNT. Fixing an audit's findings edits entries, and
-    // those edits used to ratchet the next audit closer — an audit partly
-    // triggered by the cleanup after the previous one. (Measured on one campaign
-    // 2026-07-29: all 8 entries in the bucket were ruling writes — 16% of the
-    // threshold already spent on repairs.) A run's own auto-applied ops land
-    // before its completedAt so those were already excluded, but rulings
-    // executed AFTER it completes — the ⚖ review queue, or an out-of-band fix —
-    // were not. Classify by the entry's most recent revision source, which is
-    // the write that superseded it: audit + ruling writes are excluded; story
+    // counting those edits would ratchet the next audit closer: an audit partly
+    // triggered by the cleanup after the previous one. A run's own auto-applied ops land
+    // before its completedAt, so the time alone excludes them, but not rulings
+    // executed AFTER it completes — the ⚖ review queue, or an out-of-band fix.
+    // So classify by the entry's most recent revision source, which is
+    // the write that superseded it: the repair sources (REPAIR_SOURCES) are excluded; story
     // churn (rolling_diff, consolidation, thread_tracker) and human edits
-    // (manual, user) still count. Entries with no revision at all count, as
-    // before — constants are never revision-captured.
+    // (manual, user) still count. Entries with no revision at all count:
+    // constants are never revision-captured.
+    //
+    // The count starts at the newest audit that SETTLED the trigger: completed, or failed with an error that would
+    // repeat. Were a failed audit to leave the count where it was, the next turn would start the same doomed run.
     let auditEnqueued = false;
-    if (thresholds.auditAutoEnabled && !this.runs.hasQueuedOrRunningByKindAndCampaign("campaign_audit", campaignId)) {
-      const lastAudit = this.runs.findLatestCompletedByKindAndCampaign("campaign_audit", campaignId);
-      const since = lastAudit?.completedAt ?? "";
-      const changed = this.db.select({ n: sql<number>`count(*)` }).from(lorebookEntries)
+    if ((thresholds.auditAutoEnabled || thresholds.auditAutoFullEnabled) && !this.runs.hasQueuedOrRunningByKindAndCampaign("campaign_audit", campaignId)) {
+      const changedSince = (since: string) => this.db.select({ n: sql<number>`count(*)` }).from(lorebookEntries)
         .where(and(
           eq(lorebookEntries.campaignId, campaignId),
           gt(lorebookEntries.updatedAt, since),
           sql`coalesce((select r.source from ${lorebookEntryRevisions} r
                         where r.entry_id = ${lorebookEntries.id}
                         order by r.revision_no desc limit 1), '')
-              not in ('campaign_audit', 'campaign_audit_ruling')`,
+              not in (${sql.join(REPAIR_SOURCES.map((source) => sql`${source}`), sql`, `)})`,
         ))
         .get()?.n ?? 0;
-      let mode: "quick" | "full" | null = null;
-      if (changed >= thresholds.auditFullEveryNChanges) {
-        const lastFull = this.runs.findLatestCompletedByKindAndCampaign("campaign_audit", campaignId, { path: "$.mode", value: "full" });
+      const lastAudit = this.runs.findLatestSettledByKindAndCampaign("campaign_audit", campaignId);
+      const changed = changedSince(lastAudit?.completedAt ?? "");
+      const quickDue = thresholds.auditAutoEnabled && changed >= thresholds.auditQuickEveryNChanges;
+      let fullDue = false;
+      if (thresholds.auditAutoFullEnabled && (!thresholds.auditAutoEnabled || quickDue)) {
+        const lastFull = this.runs.findLatestSettledByKindAndCampaign("campaign_audit", campaignId, { path: "$.mode", value: "full" });
         const floorOk = !lastFull?.completedAt || Date.now() - new Date(lastFull.completedAt).getTime() > AUDIT_FULL_FLOOR_MS;
-        mode = floorOk ? "full" : "quick";
-      } else if (changed >= thresholds.auditQuickEveryNChanges) {
-        mode = "quick";
+        const fullChanged = lastFull?.completedAt === lastAudit?.completedAt ? changed : changedSince(lastFull?.completedAt ?? "");
+        fullDue = floorOk && fullChanged >= thresholds.auditFullEveryNChanges;
       }
+      const mode: "quick" | "full" | null = fullDue ? "full" : quickDue ? "quick" : null;
       if (mode) {
         this.runs.createRun({
           id: createId(), userId, campaignId, sessionId, kind: "campaign_audit",
           priority: PRIORITY.campaign_audit, status: "queued",
-          detailsJson: JSON.stringify({ settledSource, mode, auditModel: thresholds.auditModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? false, auto: true }),
+          detailsJson: JSON.stringify({ settledSource, mode, auditModel: thresholds.auditModel, embeddingModel: thresholds.embeddingModel, workerEffort: thresholds.workerEffort, openaiFastMode: thresholds.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled, auto: true }),
           requestedAt: now, updatedAt: now,
         });
         auditEnqueued = true;

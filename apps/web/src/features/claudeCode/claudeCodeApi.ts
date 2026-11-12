@@ -36,17 +36,19 @@ import { apiFetch, apiFetchResponse } from "../../shared/api/client";
 // existing call sites keep working unchanged. Panel components pass their
 // backend's apiBase (from useCodingBackend()).
 const CC = "/api/claude-code";
+// A session id is one path segment: encoded so a "/", "?" or "#" in it cannot change the route.
+const part = encodeURIComponent;
 
 export function getClaudeCodeSessions(base = CC) {
   return apiFetch<ClaudeCodeSessionsResponse>(`${base}/sessions`, { method: "GET" });
 }
 
 export function getClaudeCodeMessages(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeMessagesResponse>(`${base}/sessions/${sessionId}/messages`, { method: "GET" });
+  return apiFetch<ClaudeCodeMessagesResponse>(`${base}/sessions/${part(sessionId)}/messages`, { method: "GET" });
 }
 
 export function getClaudeCodeStatus(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeStatusResponse>(`${base}/sessions/${sessionId}/status`, { method: "GET" });
+  return apiFetch<ClaudeCodeStatusResponse>(`${base}/sessions/${part(sessionId)}/status`, { method: "GET" });
 }
 
 export function uploadClaudeCodeFile(base = CC, payload: ClaudeCodeUploadRequest) {
@@ -64,15 +66,15 @@ export function sendClaudeCodePrompt(base = CC, payload: ClaudeCodeSendRequest) 
 }
 
 export function interruptClaudeCodeSession(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}/interrupt`, { method: "POST" });
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}/interrupt`, { method: "POST" });
 }
 
 export function deleteClaudeCodeSession(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}`, { method: "DELETE" });
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}`, { method: "DELETE" });
 }
 
 export function patchClaudeCodeSession(base = CC, sessionId: string, patch: ClaudeCodePatchRequest) {
-  return apiFetch<ClaudeCodePatchResponse>(`${base}/sessions/${sessionId}`, {
+  return apiFetch<ClaudeCodePatchResponse>(`${base}/sessions/${part(sessionId)}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
   });
@@ -93,7 +95,7 @@ export function getClaudeCodeFsTree(base = CC, path?: string) {
  * caller can surface it in place.
  */
 export async function downloadClaudeCodeExport(base = CC, sessionId: string) {
-  const response = await apiFetchResponse(`${base}/sessions/${encodeURIComponent(sessionId)}/export`, { method: "GET" });
+  const response = await apiFetchResponse(`${base}/sessions/${part(sessionId)}/export`, { method: "GET" });
   const url = URL.createObjectURL(await response.blob());
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -111,14 +113,14 @@ export function exportFilename(contentDisposition: string | null, fallback: stri
 }
 
 export function answerClaudeCodeQuestion(base = CC, sessionId: string, payload: ClaudeCodeAnswerRequest) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}/answer`, {
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}/answer`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
 export function getClaudeCodeDoctor(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeDoctorResponse>(`${base}/sessions/${sessionId}/doctor`, { method: "GET" });
+  return apiFetch<ClaudeCodeDoctorResponse>(`${base}/sessions/${part(sessionId)}/doctor`, { method: "GET" });
 }
 
 export function listClaudeCodeMemory(base = CC) {
@@ -137,7 +139,7 @@ export function writeClaudeCodeMemory(base = CC, payload: ClaudeCodeMemoryWriteR
 }
 
 export function rewindClaudeCodeSession(base = CC, sessionId: string, payload: ClaudeCodeRewindRequest) {
-  return apiFetch<ClaudeCodeRewindResponse>(`${base}/sessions/${sessionId}/rewind`, {
+  return apiFetch<ClaudeCodeRewindResponse>(`${base}/sessions/${part(sessionId)}/rewind`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -146,36 +148,36 @@ export function rewindClaudeCodeSession(base = CC, sessionId: string, payload: C
 // ── v2 control surface ──
 
 export function setClaudeCodeMode(base = CC, sessionId: string, payload: ClaudeCodeModeRequest) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}/mode`, {
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}/mode`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
 export function approveClaudeCodePlan(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}/approve-plan`, { method: "POST" });
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}/approve-plan`, { method: "POST" });
 }
 
 export function rejectClaudeCodePlan(base = CC, sessionId: string, feedback?: string) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}/reject-plan`, {
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}/reject-plan`, {
     method: "POST",
     body: JSON.stringify(feedback ? { feedback } : {}),
   });
 }
 
 export function compactClaudeCodeSession(base = CC, sessionId: string) {
-  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${sessionId}/compact`, { method: "POST" });
+  return apiFetch<ClaudeCodeOkResponse>(`${base}/sessions/${part(sessionId)}/compact`, { method: "POST" });
 }
 
 export function forkClaudeCodeSession(base = CC, sessionId: string, payload: ClaudeCodeForkRequest = {}) {
-  return apiFetch<ClaudeCodeForkResponse>(`${base}/sessions/${sessionId}/fork`, {
+  return apiFetch<ClaudeCodeForkResponse>(`${base}/sessions/${part(sessionId)}/fork`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
 export function getClaudeCodeCommands(base = CC, sessionId?: string) {
-  const path = sessionId ? `${base}/sessions/${sessionId}/commands` : `${base}/commands`;
+  const path = sessionId ? `${base}/sessions/${part(sessionId)}/commands` : `${base}/commands`;
   return apiFetch<ClaudeCodeCommandsResponse>(path, { method: "GET" });
 }
 
@@ -188,7 +190,7 @@ export function getKimiServingInfo(base: string) {
 }
 
 export function setKimiServing(base: string, sessionId: string, mode: KimiServingMode) {
-  return apiFetch<KimiServingSetResponse>(`${base}/sessions/${sessionId}/serving`, {
+  return apiFetch<KimiServingSetResponse>(`${base}/sessions/${part(sessionId)}/serving`, {
     method: "POST",
     body: JSON.stringify({ mode }),
   });
@@ -200,7 +202,7 @@ export async function streamClaudeCodeSession(base = CC, sessionId: string, afte
   // every non-2xx rejects with an ApiError carrying the status, so the hook
   // can stop for an access failure instead of retrying it six times as a
   // transport drop.
-  const res = await apiFetchResponse(`${base}/sessions/${sessionId}/stream?after=${after}`, { method: "GET", signal });
+  const res = await apiFetchResponse(`${base}/sessions/${part(sessionId)}/stream?after=${after}`, { method: "GET", signal });
   if (!res.body) throw new Error("Claude Code stream failed");
   const reader = res.body.getReader();
   const decoder = new TextDecoder();

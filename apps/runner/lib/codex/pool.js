@@ -1,11 +1,11 @@
-import { AppServerClient } from "../../../../tools/codex-agent-service/lib/appServerClient.js";
-import { ComposerService } from "../../../../tools/codex-agent-service/lib/composerService.js";
+import { AppServerClient } from "../../../../tools/coding-agent-service/lib/engines/codex/appServerClient.js";
+import { ComposerService } from "../../../../tools/coding-agent-service/lib/engines/codex/composerService.js";
 import { CODEX_BIN, CODEX_IDLE_MS, CODEX_LOGIN_TTL_MS, DATA_DIR } from "../config.js";
 import { childEnv, ensureProviderDirs, hasProviderDirs, removeProviderDirs } from "../homes.js";
 import { httpError } from "../http.js";
 
 // One Codex app-server per connected user, in that user's own CODEX_HOME, sharing
-// the sidecar's composer implementation (tools/codex-agent-service/lib) so the
+// the sidecar's composer implementation (tools/coding-agent-service/lib/engines/codex) so the
 // panel sidecar and the runner never drift. Account methods
 // are the app-server's own: device-code login, login/completed, logout, read.
 export const COMPOSER_ARGS = [
@@ -113,7 +113,7 @@ export class CodexPool {
    * {done, success, error} for a started login. A finished result stays readable
    * for a grace period instead of vanishing on the first read: two concurrent
    * status reads from the app (its card poll and its list refresh) must both
-   * see the same outcome (production, 2026-09-25).
+   * see the same outcome.
    */
   loginResult(userId, loginId, { now = Date.now() } = {}) {
     const entry = this.entry(userId, { create: false });
@@ -137,13 +137,16 @@ export class CodexPool {
     return true;
   }
 
-  /** account/logout (revokes) then the whole Codex home goes. */
+  /**
+   * account/logout (revokes) then the whole Codex home goes. With no Codex running for the account (reaped when idle,
+   * or a restarted runner) but a home on disk, one is started in that home for the log out.
+   */
   async logout(userId) {
-    const entry = this.entry(userId, { create: false });
+    const entry = this.entry(userId, { create: false }) ?? (hasProviderDirs(userId, "chatgpt", this.dataDir) ? this.entry(userId) : null);
     if (entry) {
       try { await entry.client.request("account/logout", {}, 30_000); }
       catch (error) { this.log(`[codex:${userId}] account/logout: ${error.message} — removing the home anyway`); }
-      await entry.client.stop();
+      try { await entry.client.stop(); } catch (error) { this.log(`[codex:${userId}] stop: ${error.message}`); }
       this.entries.delete(userId);
     }
     removeProviderDirs(userId, "chatgpt", this.dataDir);

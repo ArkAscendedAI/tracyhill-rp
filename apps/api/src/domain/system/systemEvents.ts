@@ -13,7 +13,7 @@ type Db = DatabaseClient["db"];
 // failure recording must be reachable from EVERY passive subsystem — embedding
 // providers, HyDE, researcher, scene validator, and all seven background
 // workers — without threading a service through a dozen constructors. The
-// hard rule (2026-06-10): passive systems never fail silently.
+// rule: passive systems never fail silently.
 
 const logger = createLogger("system-events");
 
@@ -42,10 +42,12 @@ export type SystemEventSource =
   | "lorebook_archival"
   | "drive_update"
   | "world_tick"
-  // Phase-7 producers (threats, consequences, standings). A degradation here is
+  // The world-state producers (threats, consequences, standings). A degradation here is
   // invisible in play — the world just quietly stops having consequences — so it
   // has to surface on its own source rather than hiding under "pipeline".
   | "world_state"
+  // The contested-action classifier, which decides whether a turn's action is resolved in code.
+  | "contest"
   // Entry-size watchdog at the lorebook write chokepoint: an entry crossing the
   // delivery-size guidance (or the provider embed cap) must surface when it
   // happens, not when the embed layer starts failing on it.
@@ -54,7 +56,6 @@ export type SystemEventSource =
   | "campaign_audit"
   | "pipeline"
   | "wizard"
-  | "image_generation"
   // A stored per-user provider/endpoint key that no longer decrypts (server
   // secret rotated) — the user must re-enter it; chat sends fall back to the
   // server default or fail with "not configured" until then.
@@ -195,6 +196,25 @@ export function hasRecentSystemEvent(input: { userId: string; source: SystemEven
       input.campaignId === null ? isNull(systemEvents.campaignId) : eq(systemEvents.campaignId, input.campaignId),
       eq(systemEvents.message, input.message.slice(0, 500)),
       sql`${systemEvents.createdAt} >= ${input.sinceIso}`,
+    )).limit(1).get();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+/** True when an unacknowledged event for this user, source and campaign carries `details.check === check`: a periodic
+ *  check whose message embeds changing numbers can still tell that it already reported a condition, across process
+ *  restarts. */
+export function hasUnacknowledgedSystemEvent(input: { userId: string; source: SystemEventSource; campaignId: string | null; check: string }): boolean {
+  if (!db) return false;
+  try {
+    const row = db.select({ id: systemEvents.id }).from(systemEvents).where(and(
+      eq(systemEvents.userId, input.userId),
+      eq(systemEvents.source, input.source),
+      input.campaignId === null ? isNull(systemEvents.campaignId) : eq(systemEvents.campaignId, input.campaignId),
+      isNull(systemEvents.acknowledgedAt),
+      sql`json_extract(${systemEvents.detailsJson}, '$.check') = ${input.check}`,
     )).limit(1).get();
     return Boolean(row);
   } catch {

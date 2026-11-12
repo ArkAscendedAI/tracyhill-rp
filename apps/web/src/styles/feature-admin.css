@@ -1,0 +1,89 @@
+/* Admin: Users (AdminUsersDialog, adminUsersViews, InviteLinks), imported by that lazily loaded dialog: the user and
+   session rows, a user's page and the transcript viewer. The rows are buttons, so each rule sets its own colour,
+   background and weight over the base button's accent fill. */
+/* Grid tracks are minmax(0, 1fr): an auto track grows to a row's unwrapped name and pushes the row past the dialog. */
+.admin-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.admin-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+}
+.admin-row:hover:not(:disabled) { background: var(--surface2); }
+.admin-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); }
+.admin-row-name strong { font-weight: 600; }
+.admin-row-meta { flex-shrink: 0; display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; }
+.admin-row-when { flex-shrink: 0; min-width: 3.2em; text-align: right; color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.admin-row-icon { flex-shrink: 0; display: inline-flex; color: var(--muted); }
+.admin-session-row.is-deleted .admin-row-name { color: var(--text2); }
+.admin-avatar {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.admin-avatar.is-large { width: 44px; height: 44px; font-size: var(--fs-xl); }
+.admin-chip {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border: 1px solid var(--surface-border);
+  border-radius: var(--r-pill);
+  color: var(--text2);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1.6;
+}
+.admin-chip.is-accent { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); color: var(--accent); }
+
+/* A user's page and the transcript. */
+.admin-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.admin-nav { display: flex; align-items: center; gap: 10px; min-width: 0; margin-bottom: -4px; }
+.admin-back { gap: 4px; padding-left: 6px; }
+.admin-nav-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-sm); }
+.admin-account { display: flex; align-items: flex-start; gap: 16px; }
+.admin-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 18px; margin: 0; font-size: var(--fs-md); }
+.admin-facts > div { display: contents; }
+.admin-facts dt { color: var(--muted); }
+.admin-facts dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.admin-facts select { max-width: 100%; }
+.admin-fact-note { display: block; margin-top: 4px; }
+.admin-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.admin-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.admin-section-title { margin: 0; padding: 0 10px; color: var(--muted); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.admin-section-count { margin-left: 4px; color: var(--text2); }
+.admin-earlier { justify-self: center; }
+.admin-transcript { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.admin-msg { padding: 12px 2px; border-top: 1px solid var(--surface-border); }
+.admin-msg:first-child { border-top: 0; padding-top: 0; }
+.admin-msg-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 4px; color: var(--muted); font-size: var(--fs-xs); }
+.admin-msg-role { color: var(--text2); font-weight: 600; }
+.admin-msg.is-user .admin-msg-role { color: var(--accent); }
+.admin-msg-body { max-width: 740px; color: var(--text-prose); font-size: var(--msg-font-size); line-height: var(--lh-prose); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Invite links: one row per link, its description and its action. */
+.admin-invite-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 6px 10px; border-radius: var(--r-md); }
+.admin-invite-row:hover { background: var(--surface2); }
+.admin-invite-row > span { min-width: 0; color: var(--text2); font-size: var(--fs-sm); }
+.admin-invite-row.is-open > span { color: var(--text); }
+
+/* A phone: the session row's model and count move under its name. */
+@media (max-width: 560px) {
+  .admin-session-row { flex-wrap: wrap; row-gap: 2px; }
+  .admin-session-row .admin-row-name { flex-basis: calc(100% - 80px); }
+  .admin-session-row .admin-row-meta { order: 5; flex-basis: 100%; padding-left: 20px; white-space: normal; flex-wrap: wrap; }
+  .admin-account { gap: 12px; }
+}

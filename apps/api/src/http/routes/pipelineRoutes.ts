@@ -45,10 +45,7 @@ export function createPipelineRoutes(pipeline: PipelineService, audit: AuditServ
       })),
     });
   });
-  // `/runs/:runId/stream` (the pipeline SSE bus) and `/runs/:runId/artifacts`
-  // were removed 2026-09-02 once their last clients went: the bus never had a
-  // publisher after the campaign_review sunset, and the artifacts table has had
-  // no writer since 2026-07-10. Run progress is polled via
-  // `/active` and `/queue-status`.
+  // Run progress is polled via `/active` and `/queue-status`; there is no
+  // per-run stream.
   return router;
 }

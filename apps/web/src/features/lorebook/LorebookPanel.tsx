@@ -2,11 +2,15 @@ import { QueryError } from "../../shared/ui/QueryError";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { createLorebookEntryRequestSchema, estimateLorebookTokens, lorebookBulkActionSchema, updateLorebookEntryRequestSchema } from "@tracyhill-rp/contracts";
+import { createLorebookEntryRequestSchema, estimateLorebookTokens, lorebookBulkActionSchema, lorebookEntryConflictSchema, updateLorebookEntryRequestSchema } from "@tracyhill-rp/contracts";
+import { ApiError } from "../../shared/api/client";
 import { EMBEDDING_MODELS } from "@tracyhill-rp/model-catalog";
 import type { CreateLorebookEntryRequest, LorebookBulkAction, LorebookEntry, LorebookEntrySummary, UpdateLorebookEntryRequest } from "@tracyhill-rp/contracts";
 
 import { NumericInput } from "../../shared/ui/NumericInput";
+import { takeInEndedJobs } from "../../shared/api/jobs";
+import { recordStartedJob, useApiJobs } from "../../shared/api/useApiJobs";
+import { createUserScopedCacheWriter } from "../auth/authCache";
 
 import { useCampaigns } from "../campaigns/useCampaigns";
 import { DramatistLogPanel } from "../world/DramatistLogPanel";
@@ -18,7 +22,7 @@ import { LorebookDeletedList } from "./LorebookDeletedList";
 import { LorebookHistory } from "./LorebookHistory";
 import { RebuildEmbeddingsDialog } from "./RebuildEmbeddingsDialog";
 import { TrackerOwnedNotice } from "./TrackerOwnedNotice";
-import { BULK_NONE_IN_LIST, buildEntryPayload, characterCardImportReport, describeRebuildResult, describeShortLoad, effectiveBulkSelection, keysSurviveTextEdit, knownBySurvivesTextEdit, listTextsOf, lorebookImportReport, lorebookFieldLabel, lorebookTagOptions, bulkKeysProblem, makeEditorSeed, planEditorResync, splitKeyList, trackerOwnership, visibleTags, worldMarkerOf, type EditorFieldValues, type EditorSeed, type ImportReport } from "./lorebookPanelUtils";
+import { BULK_NONE_IN_LIST, buildEntryPayload, characterCardImportReport, describeRebuildResult, describeShortLoad, effectiveBulkSelection, keysSurviveTextEdit, knownBySurvivesTextEdit, lorebookImportReport, lorebookFieldLabel, lorebookTagOptions, bulkKeysProblem, editorFieldsOf, makeEditorSeed, planEditorResync, rebaseEdits, splitKeyList, trackerOwnership, visibleTags, worldMarkerOf, type EditorFieldValues, type EditorSeed, type ImportReport } from "./lorebookPanelUtils";
 import { useDebouncedValue } from "./useDebouncedValue";
 import {
   getLorebookEntry,
@@ -32,7 +36,8 @@ import {
   importCharacterCard,
   exportLorebook,
   getEmbeddingStatus,
-  rebuildEmbeddings,
+  EMBEDDING_JOBS_QUERY,
+  startEmbeddingRebuild,
 } from "./lorebookApi";
 import { Icon } from "../../shared/ui/Icon";
 import { Dialog } from "../../shared/ui/Dialog";
@@ -82,6 +87,18 @@ const TEXT_MAX = {
   comment: stringMaxLength(ENTRY_FIELDS.comment),
 };
 
+/** The choice a rebuild started here rides with (the ledger's payload for its job), or null for one from elsewhere. */
+function rebuildChoice(payload: unknown): { staleOnly: boolean; campaignName: string } | null {
+  if (!payload || typeof payload !== "object") return null;
+  const { staleOnly, campaignName } = payload as { staleOnly?: unknown; campaignName?: unknown };
+  return typeof staleOnly === "boolean" && typeof campaignName === "string" ? { staleOnly, campaignName } : null;
+}
+
+/** The rebuild button while a rebuild runs: how far it is, once the server has counted the entries. */
+function rebuildingLabel(progress: { done: number; total: number } | null): string {
+  return progress && progress.total > 0 ? `Rebuilding... ${progress.done}/${progress.total}` : "Rebuilding...";
+}
+
 export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   const queryClient = useQueryClient();
   const campaigns = useCampaigns();
@@ -98,7 +115,7 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkMode, setBulkMode] = useState(false);
-  // Bulk quick-wins, which replace the SQL-on-prod curation pattern.
+  // The bulk bar's inputs: keys to add to the selected entries, and the sticky turns to set on them.
   const [bulkKeys, setBulkKeys] = useState("");
   const [bulkSticky, setBulkSticky] = useState(0);
   const [showImport, setShowImport] = useState(false);
@@ -125,6 +142,7 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   const [editPosition, setEditPosition] = useState("before_main");
   const [editInsertionOrder, setEditInsertionOrder] = useState(100);
   const [editScanDepth, setEditScanDepth] = useState(4);
+  const [editScanDepthOverride, setEditScanDepthOverride] = useState(false);
   const [editSelectiveLogic, setEditSelectiveLogic] = useState("and_any");
   const [editProbability, setEditProbability] = useState(100);
   const [editIsConstant, setEditIsConstant] = useState(false);
@@ -141,8 +159,7 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   const [info, setInfo] = useState<string | null>(null);
   // The last import's result with its full error/warning list.
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
-  // Two-step delete confirmations (project rule: in-app confirmation for
-  // destructive actions — these were single-click).
+  // Two-step delete confirmations: a destructive action asks in the app first.
   const [confirmDeleteEntry, setConfirmDeleteEntry] = useState(false);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -155,6 +172,8 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   // when that row changes underneath the open editor.
   const [editorSeed, setEditorSeed] = useState<EditorSeed | null>(null);
   const [serverChanged, setServerChanged] = useState(false);
+  // A save refused because the entry changed since it was opened: the entry as it is now, shown beside the edits.
+  const [conflict, setConflict] = useState<LorebookEntry | null>(null);
   // Trailing debounce so typing does not refetch the full paged lorebook
   // per keystroke.
   const searchKey = useDebouncedValue(searchQuery.trim(), 250);
@@ -182,8 +201,8 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
     // Summaries: every field but the text, so a filter change no longer downloads every
     // entry's content; the selected entry's full row is fetched on its own below.
     queryFn: () => campaignId ? getLorebookEntrySummaries(campaignId, { tag: tagFilter || undefined, search: searchKey || undefined, sort: sortField, order: sortOrder, offscreen: worldFacet === "offscreen" || undefined, provisional: worldFacet === "provisional" || undefined }) : Promise.resolve({ entries: [] as LorebookEntrySummary[], total: 0 }),
-    // Gated on `open` too: this panel is mounted with the app shell, so every
-    // page load used to fetch the full Mara lorebook for a closed dialog.
+    // Gated on `open` too: this panel is mounted with the app shell, so without
+    // the gate every page load would fetch the whole lorebook for a closed dialog.
     enabled: Boolean(campaignId) && open,
     // Keep the previous page while a new search/filter key loads — the list
     // used to flash empty and unmount the open editor mid-keystroke.
@@ -219,12 +238,14 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   };
 
   const createMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ campaignId: target, payload }: { campaignId: string; payload: CreateLorebookEntryRequest }) => createLorebookEntry(target, payload),
     onSuccess: (_created, vars) => { invalidateCampaign(vars.campaignId); setCreating(false); resetEditor(); },
     onError: (e) => setError(e instanceof Error ? e.message : "create failed"),
   });
 
   const updateMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ entryId, payload }: { campaignId: string; entryId: string; payload: UpdateLorebookEntryRequest }) => updateLorebookEntry(entryId, payload),
     onSuccess: (saved, vars) => {
       invalidateCampaign(vars.campaignId);
@@ -243,7 +264,25 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
         setServerChanged(false);
       }
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "update failed"),
+    onError: async (e, vars) => {
+      // The entry moved since it was opened: show it as it is now beside the edits, which stay in the editor. A 409
+      // without that reason is the thread tracker's refusal and keeps its sentence.
+      if (e instanceof ApiError && e.status === 409 && vars.payload.expectedUpdatedAt) {
+        const parsed = lorebookEntryConflictSchema.safeParse(e.body);
+        let current: LorebookEntry | null = parsed.success ? parsed.data.entry : null;
+        if (!current) {
+          try {
+            const fresh = await getLorebookEntry(vars.entryId);
+            if (fresh.updatedAt !== vars.payload.expectedUpdatedAt) current = fresh;
+          } catch { /* the refusal's own sentence below */ }
+        }
+        if (current) {
+          if (current.id === selectedEntryId) { setConflict(current); setError(""); }
+          return;
+        }
+      }
+      setError(e instanceof Error ? e.message : "update failed");
+    },
   });
 
   // "Confirm as canon" goes through the server-side marker writer
@@ -251,18 +290,21 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   // dirty flag while other unsaved edits remained. The editor's
   // comment field refreshes from the reloaded entry via the resync effect.
   const confirmMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ campaignId: target, entryId }: { campaignId: string; entryId: string }) => confirmOffscreen(target, entryId),
     onSuccess: (_result, vars) => { invalidateCampaign(vars.campaignId); setInfo("Confirmed as on-page canon."); },
     onError: (e) => setError(e instanceof Error ? e.message : "confirm failed"),
   });
 
   const deleteMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ entryId }: { campaignId: string; entryId: string }) => deleteLorebookEntry(entryId),
     onSuccess: (_result, vars) => { invalidateCampaign(vars.campaignId); setSelectedEntryId(null); resetEditor(); },
     onError: (e) => setError(e instanceof Error ? e.message : "delete failed"),
   });
 
   const bulkMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ campaignId: target, payload }: { campaignId: string; payload: LorebookBulkAction }) => bulkLorebookAction(target, payload),
     onSuccess: (result, vars) => {
       invalidateCampaign(vars.campaignId);
@@ -278,6 +320,7 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   });
 
   const importMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ campaignId: target, data }: { campaignId: string; data: unknown }) => importLorebook(target, data),
     onSuccess: (result, vars) => {
       invalidateCampaign(vars.campaignId);
@@ -287,20 +330,38 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
     onError: (e) => setError(e instanceof Error ? e.message : "import failed"),
   });
 
-  // The campaign, its model and the choice are pinned at click time: the
-  // dropdown may change while a full rebuild runs, and the result names its campaign.
+  // An embedding rebuild runs as a job on the server. The account's rebuilds are listed while the panel is open and a
+  // running one is followed: the campaign shown has its progress, and each that ended is taken in once, its result line
+  // with a fresh status, or its failure's sentence. The campaign, its model and the choice are pinned at click time
+  // (the dropdown may change while a full rebuild runs) and ride with the job, so the result line names its campaign.
+  const embeddingJobs = useApiJobs(EMBEDDING_JOBS_QUERY, open);
+  const runningRebuild = campaignId ? (embeddingJobs.data ?? []).find((job) => job.state === "running" && job.target.campaignId === campaignId) ?? null : null;
+  const writeJobs = createUserScopedCacheWriter(queryClient);
   const rebuildMutation = useMutation({
-    mutationFn: ({ campaignId: target, model, staleOnly }: { campaignId: string; campaignName: string; model: string | undefined; staleOnly: boolean }) => rebuildEmbeddings(target, model, { staleOnly }),
-    onSuccess: (result, vars) => {
-      queryClient.invalidateQueries({ queryKey: ["embedding-status", vars.campaignId] });
-      setRebuildOpen(false);
-      setInfo(describeRebuildResult(result, vars.staleOnly, vars.campaignName));
-    },
+    meta: { inlineError: true },
+    mutationFn: ({ campaignId: target, model, staleOnly }: { campaignId: string; campaignName: string; model: string | undefined; staleOnly: boolean }) => startEmbeddingRebuild(target, model, staleOnly),
+    onSuccess: (job, vars) => recordStartedJob(queryClient, writeJobs, EMBEDDING_JOBS_QUERY, job, { staleOnly: vars.staleOnly, campaignName: vars.campaignName }),
     onError: (e) => { setRebuildOpen(false); setError(e instanceof Error ? e.message : "rebuild failed"); },
   });
+  useEffect(() => {
+    if (!open) return;
+    takeInEndedJobs(embeddingJobs.data ?? [], (job, payload) => {
+      const pinned = rebuildChoice(payload);
+      const name = pinned?.campaignName ?? campaigns.data?.campaigns.find((c) => c.id === job.target.campaignId)?.name ?? "this campaign";
+      if (job.target.campaignId === campaignId) setRebuildOpen(false);
+      if (job.state === "done" && job.result) {
+        void queryClient.invalidateQueries({ queryKey: ["embedding-status", job.target.campaignId] });
+        setInfo(describeRebuildResult(job.result, pinned?.staleOnly ?? null, name));
+      } else if (job.state === "failed") {
+        setError(job.error ?? "The embeddings couldn't be rebuilt.");
+      }
+    });
+  }, [open, embeddingJobs.data]);
+  const rebuilding = rebuildMutation.isPending || Boolean(runningRebuild);
 
   // SillyTavern character-card import (.png V2/V3 or .json) — additive + collision-safe.
   const cardMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ campaignId: target, body }: { campaignId: string; body: { card?: unknown; pngBase64?: string } }) => importCharacterCard(target, body),
     onSuccess: (r, vars) => {
       invalidateCampaign(vars.campaignId);
@@ -379,32 +440,45 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   // Field seeding shared by the click handler and the resync effect below —
   // the effect must NOT bounce the user off the History tab or re-blur a
   // revealed spoiler, so tab/reveal state stays in selectEntry.
+  const applyEditorFields = (f: EditorFieldValues) => {
+    setEditName(f.name);
+    setEditContent(f.content);
+    setEditTag(f.tag);
+    setEditKeys(f.keys);
+    setEditKeysSecondary(f.keysSecondary);
+    setEditComment(f.comment);
+    setEditPosition(f.position);
+    setEditInsertionOrder(f.insertionOrder);
+    setEditScanDepth(f.scanDepth);
+    setEditScanDepthOverride(f.scanDepthOverride);
+    setEditSelectiveLogic(f.selectiveLogic);
+    setEditProbability(f.probability);
+    setEditIsConstant(f.isConstant);
+    setEditIsEnabled(f.isEnabled);
+    setEditSticky(f.sticky);
+    setEditCooldown(f.cooldown);
+    setEditDelay(f.delay);
+    setEditExcludeRecursion(f.excludeRecursion);
+    setEditPreventRecursion(f.preventRecursion);
+    setEditDelayUntilRecursion(f.delayUntilRecursion);
+    setEditKnownBy(f.knownBy);
+  };
   const seedEditorFields = (entry: LorebookEntry) => {
-    setEditName(entry.name);
-    setEditContent(entry.content);
-    setEditTag(entry.tag ?? "");
-    // The same text the seed records, so an untouched list is left out of the update.
-    const listTexts = listTextsOf(entry);
-    setEditKeys(listTexts.keys);
-    setEditKeysSecondary(listTexts.keysSecondary);
-    setEditComment(entry.comment ?? "");
-    setEditPosition(entry.position);
-    setEditInsertionOrder(entry.insertionOrder);
-    setEditScanDepth(entry.scanDepth);
-    setEditSelectiveLogic(entry.selectiveLogic);
-    setEditProbability(entry.probability);
-    setEditIsConstant(entry.isConstant);
-    setEditIsEnabled(entry.isEnabled);
-    setEditSticky(entry.sticky);
-    setEditCooldown(entry.cooldown);
-    setEditDelay(entry.delay);
-    setEditExcludeRecursion(entry.excludeRecursion);
-    setEditPreventRecursion(entry.preventRecursion);
-    setEditDelayUntilRecursion(entry.delayUntilRecursion);
-    setEditKnownBy(listTexts.knownBy);
+    // The same values the seed records, so an untouched field is left out of the update.
+    applyEditorFields(editorFieldsOf(entry));
     setDirty(false);
     setServerChanged(false);
+    setConflict(null);
     setEditorSeed(makeEditorSeed(entry));
+  };
+  // The person's edits carried onto the newer row: the next Save sends only their changes, against that row.
+  const keepMineOnTop = (row: LorebookEntry) => {
+    if (!editorSeed) return;
+    applyEditorFields(rebaseEdits(editorFields(), editorSeed, row));
+    setEditorSeed(makeEditorSeed(row));
+    setDirty(true);
+    setServerChanged(false);
+    setConflict(null);
   };
 
   const selectEntry = (entry: LorebookEntrySummary) => {
@@ -435,11 +509,11 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
 
   const resetEditor = () => {
     setEditName(""); setEditContent(""); setEditTag(""); setEditKeys(""); setEditKeysSecondary("");
-    setEditComment(""); setEditPosition("before_main"); setEditInsertionOrder(100); setEditScanDepth(4);
+    setEditComment(""); setEditPosition("before_main"); setEditInsertionOrder(100); setEditScanDepth(4); setEditScanDepthOverride(false);
     setEditSelectiveLogic("and_any"); setEditProbability(100); setEditIsConstant(false); setEditIsEnabled(true);
     setEditSticky(0); setEditCooldown(0); setEditDelay(0); setEditExcludeRecursion(false);
     setEditPreventRecursion(false); setEditDelayUntilRecursion(false); setEditKnownBy(""); setShowAdvanced(false); setDirty(false);
-    setEditorSeed(null); setServerChanged(false);
+    setEditorSeed(null); setServerChanged(false); setConflict(null);
   };
 
   const startCreate = () => {
@@ -453,7 +527,7 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   // `editPosition` has no control: it is seeded from the row and sent back as is.
   const editorFields = (): EditorFieldValues => ({
     name: editName, content: editContent, tag: editTag, comment: editComment, keys: editKeys, keysSecondary: editKeysSecondary,
-    position: editPosition, insertionOrder: editInsertionOrder, scanDepth: editScanDepth, selectiveLogic: editSelectiveLogic,
+    position: editPosition, insertionOrder: editInsertionOrder, scanDepth: editScanDepth, scanDepthOverride: editScanDepthOverride, selectiveLogic: editSelectiveLogic,
     probability: editProbability, isConstant: editIsConstant, isEnabled: editIsEnabled, sticky: editSticky, cooldown: editCooldown,
     delay: editDelay, excludeRecursion: editExcludeRecursion, preventRecursion: editPreventRecursion,
     delayUntilRecursion: editDelayUntilRecursion, knownBy: editKnownBy,
@@ -464,13 +538,14 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
   const buildUpdatePayload = () => buildEntryPayload(editorFields(), editorSeed?.id === selectedEntryId ? editorSeed : null);
 
   const advancedValues: AdvancedEntryValues = {
-    insertionOrder: editInsertionOrder, scanDepth: editScanDepth, selectiveLogic: editSelectiveLogic, probability: editProbability,
+    insertionOrder: editInsertionOrder, scanDepth: editScanDepth, scanDepthOverride: editScanDepthOverride, selectiveLogic: editSelectiveLogic, probability: editProbability,
     sticky: editSticky, cooldown: editCooldown, delay: editDelay, excludeRecursion: editExcludeRecursion,
     preventRecursion: editPreventRecursion, delayUntilRecursion: editDelayUntilRecursion,
   };
   const changeAdvanced = (patch: Partial<AdvancedEntryValues>) => {
     if (patch.insertionOrder !== undefined) setEditInsertionOrder(patch.insertionOrder);
     if (patch.scanDepth !== undefined) setEditScanDepth(patch.scanDepth);
+    if (patch.scanDepthOverride !== undefined) setEditScanDepthOverride(patch.scanDepthOverride);
     if (patch.selectiveLogic !== undefined) setEditSelectiveLogic(patch.selectiveLogic);
     if (patch.probability !== undefined) setEditProbability(patch.probability);
     if (patch.sticky !== undefined) setEditSticky(patch.sticky);
@@ -683,7 +758,7 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
             {bulkMode && selectedIds.size > 0 && (
               <div className="lorebook-bulk-bar">
                 <span className="muted" style={{ fontSize: 11 }} title={bulkSelection.hidden > 0 ? "Selected entries that the current search/filter hides are not included in a bulk action" : undefined}>
-                  {bulkSelection.ids.length} selected{bulkSelection.hidden > 0 ? ` (+${bulkSelection.hidden} not in this list)` : ""}
+                  {bulkSelection.ids.length} selected{bulkSelection.hidden > 0 ? ` (+${bulkSelection.hidden} not in this list)` : ""}{bulkSelection.trackerOwned > 0 ? ` (+${bulkSelection.trackerOwned} the thread tracker owns, left alone)` : ""}
                 </span>
                 <button type="button" className="ghost-button" onClick={() => runBulk({ action: "enable" })} disabled={busy || bulkSelection.ids.length === 0}>Enable</button>
                 <button type="button" className="ghost-button" onClick={() => runBulk({ action: "disable" })} disabled={busy || bulkSelection.ids.length === 0}>Disable</button>
@@ -1013,11 +1088,22 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
                   </>
                   )}
                   {dirty && <span className="muted" style={{ fontSize: 11 }}>unsaved changes</span>}
-                  {serverChanged && selectedEntry && (
+                  {serverChanged && selectedEntry && !conflict && (
                     <span className="muted" style={{ fontSize: 11 }}>
                       · this entry changed on the server while you were editing —{" "}
+                      <button type="button" className="ghost-button" style={{ fontSize: 11, padding: "0 4px" }} onClick={() => keepMineOnTop(selectedEntry)}>keep my changes on top</button>{" "}
                       <button type="button" className="ghost-button" style={{ fontSize: 11, padding: "0 4px" }} onClick={() => seedEditorFields(selectedEntry)}>reload it (discards your edits)</button>
                     </span>
+                  )}
+                  {conflict && selectedEntry && conflict.id === selectedEntry.id && (
+                    <div className="lorebook-conflict" role="alert" aria-label="Entry changed">
+                      <p className="lorebook-conflict-note">This entry changed since you opened it, so your changes were not saved. Its current text is below; your edits are still in the editor.</p>
+                      <textarea className="lorebook-conflict-text" aria-label="The entry's current text" value={conflict.content} readOnly />
+                      <div className="lorebook-conflict-actions">
+                        <button type="button" className="primary-button" onClick={() => keepMineOnTop(conflict)}>Keep my changes on top</button>
+                        <button type="button" className="secondary-button" onClick={() => seedEditorFields(conflict)}>Discard mine</button>
+                      </div>
+                    </div>
                   )}
                 </div>
                 </>
@@ -1046,10 +1132,10 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
                           type="button"
                           className="ghost-button"
                           onClick={() => setRebuildOpen(true)}
-                          disabled={rebuildMutation.isPending}
+                          disabled={rebuilding}
                           style={{ fontSize: 11, marginTop: 4 }}
                         >
-                          {rebuildMutation.isPending ? "Rebuilding..." : "Rebuild Embeddings…"}
+                          {rebuilding ? rebuildingLabel(runningRebuild?.progress ?? null) : "Rebuild Embeddings…"}
                         </button>
                       </>
                     ) : embeddingStatus.isLoading ? (
@@ -1091,7 +1177,8 @@ export function LorebookPanel({ open, isAdmin, onClose }: LorebookPanelProps) {
               return EMBEDDING_MODELS.find((m) => m.id === id)?.label ?? (id || "the default embedding model");
             })()}
             status={embeddingStatus.data}
-            pending={rebuildMutation.isPending}
+            pending={rebuilding}
+            progress={runningRebuild?.progress ?? null}
             onClose={() => setRebuildOpen(false)}
             onRebuild={(staleOnly) => rebuildMutation.mutate({ campaignId, campaignName, model: campaignEmbeddingModel, staleOnly })}
           />

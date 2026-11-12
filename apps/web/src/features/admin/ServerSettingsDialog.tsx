@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import type { EmailProvider, RegistrationMode, ServerSettings, SmtpSecurity, UpdateServerSettingsRequest } from "@tracyhill-rp/contracts";
+import type { CodingPanelReadiness, EmailProvider, RegistrationMode, ServerSettings, SmtpSecurity, UpdateServerSettingsRequest } from "@tracyhill-rp/contracts";
 
+import { CODING_PANELS_QUERY_KEY, getCodingPanels, type CodingPanelId } from "../../app/codingPanels";
 import { Dialog } from "../../shared/ui/Dialog";
 import { Icon } from "../../shared/ui/Icon";
 import type { IconName } from "../../shared/ui/iconSprite";
+import { Toggle } from "../../shared/ui/Toggle";
 import { API_KEY_PROVIDERS } from "../auth/providerList";
 import { SubscriptionCards } from "../auth/SubscriptionCards";
 import { browserTimeZone, changedFields, formatHour, getServerSettings, knownTimeZones, sendTestEmail, SERVER_SETTINGS_QUERY_KEY, SERVER_SUBSCRIPTION_CALLS, updateServerSettings } from "./serverSettingsApi";
@@ -14,7 +16,14 @@ import { browserTimeZone, changedFields, formatHour, getServerSettings, knownTim
 // one row per setting with its explanation visible, one fixed height. Each page saves its own changes; a value the
 // server's .env sets shows locked.
 
-type PageId = "accounts" | "twoFactor" | "email" | "sharedKeys" | "sessions" | "newSessions" | "server";
+type PageId =
+  | "accounts"
+  | "twoFactor"
+  | "email"
+  | "sharedKeys"
+  | "sessions"
+  | "newSessions"
+  | "server";
 const PAGES: Array<{ id: PageId; label: string; icon: IconName }> = [
   { id: "accounts", label: "Accounts", icon: "users" },
   { id: "twoFactor", label: "Two-factor", icon: "shield" },
@@ -43,6 +52,7 @@ export function ServerSettingsDialog({ open, onClose }: ServerSettingsDialogProp
   const [revision, setRevision] = useState(0);
   const query = useQuery({ queryKey: SERVER_SETTINGS_QUERY_KEY, queryFn: getServerSettings, enabled: open });
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: updateServerSettings,
     onSuccess: (settings) => {
       queryClient.setQueryData(SERVER_SETTINGS_QUERY_KEY, settings);
@@ -96,15 +106,6 @@ function Row({ label, hint, locked, children }: { label: string; hint?: ReactNod
       </div>
       <div className="eng-ctl">{children}</div>
     </div>
-  );
-}
-
-function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (next: boolean) => void; label: string; disabled?: boolean }) {
-  return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} className={`eng-switch${checked ? " is-on" : ""}`} onClick={() => onChange(!checked)} disabled={disabled}>
-      <span className="eng-switch-knob" aria-hidden="true" />
-      <span className="eng-switch-text" aria-hidden="true">{checked ? "On" : "Off"}</span>
-    </button>
   );
 }
 
@@ -202,7 +203,7 @@ export function TwoFactorPage({ settings, save, state }: PageProps) {
       </div>
       <div className="eng-group">
         <h3 className="eng-group-title">Lost phone</h3>
-        <p className="eng-hint">An administrator resets someone's two-step sign-in in Admin: Users (Reset 2FA). For your own account, or when nobody can sign in, run this on the server; --new-password and --two-factor-off are there too:</p>
+        <p className="eng-hint">An administrator resets someone's two-step sign-in in Admin: Users (a person → Reset two-step sign-in). For your own account, or when nobody can sign in, run this on the server; --new-password and --two-factor-off are there too:</p>
         <pre className="settings-command">{RECOVERY_COMMAND}</pre>
       </div>
       {problem ? <p className="eng-hint settings-error">{problem}</p> : null}
@@ -245,6 +246,7 @@ export function EmailPage({ settings, save, state }: PageProps) {
   const [smtpPassword, setSmtpPassword] = useState<SecretDraft>(KEEP);
   const [testTo, setTestTo] = useState("");
   const test = useMutation({
+    meta: { inlineError: true },
     mutationFn: sendTestEmail,
     onSuccess: (result) => {
       queryClient.setQueryData(SERVER_SETTINGS_QUERY_KEY, result.settings);
@@ -418,7 +420,7 @@ export function NewSessionsPage({ settings, save, state }: PageProps) {
   return (
     <div className="eng-page-inner">
       <p className="eng-blurb">
-        Where a new session starts, for everyone on this server. A session added to a campaign takes the campaign's newest session's settings instead.
+        Where a new session starts, for everyone on this server. A campaign's session starts from these values too.
         Each session can still be changed in its Engine panel by an administrator; other accounts cannot change these two.
       </p>
       <div className="eng-group">
@@ -445,9 +447,31 @@ export function allowedAddresses(value: string): string[] {
   return addresses.length ? [...new Set(addresses)] : ["*"];
 }
 
+// A coding panel's state, in words.
+const PANEL_STATE_LABELS: Record<CodingPanelReadiness["state"], string> = {
+  ready: "Ready",
+  "not-configured": "Not set up",
+  "not-offered": "Not offered by its service",
+  "not-ready": "Not ready",
+  unreachable: "Service not answering",
+};
+
+// The settings that connect each panel: the shared coding-agent connection, or the panel's own.
+const PANEL_SETTINGS_HINTS: Record<CodingPanelId, string> = {
+  claudeCode: "CODING_AGENT_HOST and CODING_AGENT_SECRET, or its own CLAUDE_CODE_* settings",
+  codex: "CODING_AGENT_HOST and CODING_AGENT_SECRET, or its own CODEX_* settings",
+  kimi: "CODING_AGENT_HOST and CODING_AGENT_SECRET, or its own KIMI_CODE_* settings",
+};
+
 export function ServerPage({ settings }: { settings: ServerSettings }) {
   const env = settings.environment;
-  const panel = (configured: boolean) => (configured ? "Set up" : "Not set up");
+  // Read fresh when the page opens, so a fixed sign-in or setting shows at once.
+  const panels = useQuery({ queryKey: CODING_PANELS_QUERY_KEY, queryFn: getCodingPanels, staleTime: 0, retry: false });
+  const panelRow = (id: CodingPanelId, label: string) => {
+    const entry = panels.data?.[id];
+    const value = entry ? PANEL_STATE_LABELS[entry.state] : env.codingPanels[id] ? "Set up" : "Not set up";
+    return <Row label={label} hint={entry?.detail ?? PANEL_SETTINGS_HINTS[id]}><span className="settings-value">{value}</span></Row>;
+  };
   return (
     <div className="eng-page-inner">
       <p className="eng-blurb">These come from the server's .env file and apply when it starts. They are read-only here: a wrong value could lock everyone out. ENVIRONMENT.md in the repository explains each one.</p>
@@ -463,9 +487,9 @@ export function ServerPage({ settings }: { settings: ServerSettings }) {
       </div>
       <div className="eng-group">
         <h3 className="eng-group-title">Coding panels</h3>
-        <Row label="Claude Code" hint="CLAUDE_CODE_HOST and CLAUDE_CODE_SECRET"><span className="settings-value">{panel(env.codingPanels.claudeCode)}</span></Row>
-        <Row label="Codex" hint="CODEX_HOST and CODEX_SECRET"><span className="settings-value">{panel(env.codingPanels.codex)}</span></Row>
-        <Row label="Kimi (K3)" hint="KIMI_CODE_HOST and KIMI_CODE_SECRET"><span className="settings-value">{panel(env.codingPanels.kimi)}</span></Row>
+        {panelRow("claudeCode", "Claude Code")}
+        {panelRow("codex", "Codex")}
+        {panelRow("kimi", "Kimi (K3)")}
       </div>
     </div>
   );

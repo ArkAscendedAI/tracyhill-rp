@@ -166,6 +166,13 @@ export class CodexEventReducer {
       for (const item of params.turn?.items || []) upsertItem(turn, item, "started");
     } else if (event.method === "item/started" || event.method === "item/completed") {
       if (params.item) upsertItem(this.getTurn(threadId, turnId), params.item, event.method === "item/completed" ? "completed" : "started");
+    } else if (event.method === "item/abandoned") {
+      // An attempt the server retried from the start as a new item: its partial
+      // text leaves the live view instead of showing beside the retry.
+      const turn = this.getTurn(threadId, turnId);
+      const id = String(params.itemId || "");
+      turn.items = turn.items.filter((item) => item.id !== id);
+      if (turn.itemStates) delete turn.itemStates[id];
     } else if (event.method === "item/agentMessage/delta") {
       const item = ensureItem(this.getTurn(threadId, turnId), params.itemId, "agentMessage");
       item.text = String(item.text || "") + String(params.delta || "");

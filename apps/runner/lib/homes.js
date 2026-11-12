@@ -67,7 +67,8 @@ export function listHomes(dataDir = DATA_DIR) {
 export function removeProviderDirs(userId, provider, dataDir = DATA_DIR) {
   const dirs = userDirs(assertUserId(userId), dataDir);
   for (const dir of providerDirs(dirs, assertProvider(provider))) rmSync(dir, { recursive: true, force: true });
-  if (existsSync(dirs.base) && !existsSync(dirs.claudeHome) && !existsSync(dirs.codexHome)) rmSync(dirs.base, { recursive: true, force: true });
+  // The user's folder goes once nothing is left in it: another sign-in's folders keep it.
+  if (existsSync(dirs.base) && readdirSync(dirs.base).length === 0) rmSync(dirs.base, { recursive: true, force: true });
 }
 
 /** The environment a spawned official binary sees: the user's home and nothing of the runner's own. */
@@ -85,6 +86,9 @@ export function childEnv(provider, dirs, extra = {}) {
       CLAUDE_CONFIG_DIR: dirs.claudeConfigDir,
       CLAUDE_CODE_MAX_OUTPUT_TOKENS: CLAUDE_MAX_OUTPUT_TOKENS,
       DISABLE_AUTOUPDATER: "1",
+      // The account's claude.ai connectors stay out of the session: an unauthorized one puts a notice into the
+      // model's context, and the model passes it on in the story.
+      ENABLE_CLAUDEAI_MCP_SERVERS: "false",
       ...extra,
     };
   }

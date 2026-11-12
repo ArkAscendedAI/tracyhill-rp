@@ -18,8 +18,8 @@ export async function getSystemEvents(options: { unackedOnly?: boolean; limit?: 
 // sends the events it listed (systemEventsAck.ts). Without ids the route
 // acknowledges every unacknowledged event of the class, or of every class when none
 // is given (Android 1.2.0's class acknowledgement).
-// The answer carries the contract's type; it is not parsed, because nothing reads it and the badge shows no
-// acknowledgement failure, so a refused parse would turn a done acknowledgement into a silent no-op.
+// The answer carries the contract's type; it is not parsed: nothing reads it, and a refused parse would make the
+// badge report a done acknowledgement as failed.
 export function ackSystemEvents(eventClass?: SystemEventClass, ids?: readonly string[]): Promise<AckSystemEventsResponse> {
   const body: AckSystemEventsRequest = { ...(ids ? { ids: [...ids] } : {}), ...(eventClass ? { class: eventClass } : {}) };
   return apiFetch<AckSystemEventsResponse>("/api/system-events/ack", {

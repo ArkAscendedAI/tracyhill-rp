@@ -6,6 +6,8 @@ import type {
   AdminDeleteUserResponse,
   AdminResetUserPasswordRequest,
   AdminResetUserPasswordResponse,
+  AdminUpdateUserDefaultModelRequest,
+  AdminUpdateUserDefaultModelResponse,
   AdminUpdateUserRoleRequest,
   AdminUpdateUserRoleResponse,
   AdminUser,
@@ -14,14 +16,14 @@ import type {
   AdminUsersResponse,
   CreateAdminUserRequest,
   CreateAdminUserResponse,
+  MessageRole,
 } from "@tracyhill-rp/contracts";
+import { getChatModel } from "@tracyhill-rp/model-catalog";
 
 import { HttpError } from "../../lib/httpError";
 import { createId } from "../../lib/ids";
 import { hashPassword, validateEmail, validatePassword, validateUsername } from "../../lib/password";
 import { MessageRepository } from "../chat/messageRepository";
-import { GeneratedImageRepository } from "../images/generatedImageRepository";
-import { ImageStore } from "../images/imageStore";
 import { ProviderKeyRepository } from "../providerKeys/providerKeyRepository";
 import { PROVIDER_IDS, SERVER_MANAGED_PROVIDERS } from "../providerKeys/providerKeyService";
 import { UserRepository, type UserCampaignCascade } from "../users/userRepository";
@@ -36,10 +38,7 @@ export class AdminService {
     private readonly sessions: SessionRepository,
     private readonly messages: MessageRepository,
     private readonly providerKeys: ProviderKeyRepository,
-    private readonly generatedImages: GeneratedImageRepository,
-    private readonly imageStore: ImageStore,
     private readonly dbFile: string,
-    private readonly imageDir: string,
     private readonly sessionStore?: SqliteSessionStore,
     // Same campaign-service cascade the self-delete path uses.
     private readonly deleteUserCampaigns?: UserCampaignCascade,
@@ -48,32 +47,18 @@ export class AdminService {
   ) {}
 
   getStorage() {
-    const disk = readDiskStats(fs.existsSync(this.imageDir) ? this.imageDir : path.dirname(this.dbFile));
-    const images = readDirSize(this.imageDir);
-    const imageCount = fs.existsSync(this.imageDir)
-      ? fs.readdirSync(this.imageDir).filter((entry) => entry.endsWith(".png") || entry.endsWith(".bin")).length
-      : 0;
+    // The disk read is the one that holds the data folder.
+    const disk = readDiskStats(path.dirname(this.dbFile));
     const users = [this.dbFile, `${this.dbFile}-wal`, `${this.dbFile}-shm`].reduce((sum, filePath) => sum + readFileSize(filePath), 0);
     return {
       diskTotal: disk.diskTotal,
       diskUsed: disk.diskUsed,
       diskFree: disk.diskFree,
+      diskRead: disk.diskRead,
       dataDir: {
-        images,
-        imageCount,
         users,
-        total: images + users,
+        total: users,
       },
-    };
-  }
-
-  purgeImages() {
-    const images = this.generatedImages.listAll();
-    for (const image of images) this.imageStore.delete(image.id, image.mimeType);
-    this.generatedImages.deleteAll();
-    return {
-      ok: true as const,
-      deleted: images.length,
     };
   }
 
@@ -126,17 +111,8 @@ export class AdminService {
     const user = this.users.findById(targetUserId);
     if (!user) throw new HttpError(404, "User not found");
     if (user.role === "admin" && this.users.countAdmins() <= 1) throw new HttpError(400, "Cannot delete the last admin account");
-    // Same order as the self-delete path: list the rows, run the DB
-    // cascade, THEN unlink each file best-effort. Unlinking first left every
-    // generated_images row pointing at a file already gone when the cascade
-    // threw (SQLITE_BUSY under worker write contention), and one EACCES
-    // aborted before the database was touched.
-    const images = this.generatedImages.listForUser(targetUserId);
     void this.disconnectSubscriptions?.(targetUserId).catch(() => undefined);
     this.users.deleteAccount(targetUserId, this.deleteUserCampaigns);
-    for (const image of images) {
-      try { this.imageStore.delete(image.id, image.mimeType); } catch { /* best effort — the row is gone; an orphaned file beats a stranded row */ }
-    }
     // Invalidate any active HTTP sessions for the deleted user. Stored as JSON
     // in http_sessions.sess, so we scan via the session store rather than the
     // userRepository transaction.
@@ -169,6 +145,18 @@ export class AdminService {
     };
   }
 
+  /** The model the account's new sessions start on: a catalog chat model, or null for the server's rule. */
+  updateUserDefaultModel(targetUserId: string, input: AdminUpdateUserDefaultModelRequest): AdminUpdateUserDefaultModelResponse {
+    const user = this.users.findById(targetUserId);
+    if (!user) throw new HttpError(404, "User not found");
+    if (input.modelId !== null && !getChatModel(input.modelId)) throw new HttpError(400, `Unknown chat model: ${input.modelId}`);
+    this.users.updateDefaultModel(targetUserId, input.modelId, new Date().toISOString());
+    return {
+      ok: true,
+      user: this.toAdminUser(targetUserId),
+    };
+  }
+
   listUserSessions(targetUserId: string): AdminUserSessionsResponse {
     const user = this.users.findById(targetUserId);
     if (!user) throw new HttpError(404, "User not found");
@@ -182,6 +170,8 @@ export class AdminService {
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
         deletedAt: session.deletedAt,
+        campaignId: session.campaignId,
+        lastMessageAt: session.lastMessageAt,
       })),
     };
   }
@@ -201,10 +191,12 @@ export class AdminService {
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
         deletedAt: session.deletedAt,
+        campaignId: session.campaignId,
+        lastMessageAt: session.lastMessageAt,
       },
       messages: this.messages.listForSession(targetUserId, sessionId).map((message) => ({
         id: message.id,
-        role: message.role as "user" | "assistant",
+        role: message.role as MessageRole,
         content: message.content,
         createdAt: message.createdAt,
       })),
@@ -221,6 +213,7 @@ export class AdminService {
       role: user.role as "admin" | "user",
       createdAt: user.createdAt,
       sessionCount: this.sessions.listForUser(userId).length,
+      defaultModelId: user.defaultModelId ?? null,
       // Per-USER key indicators. Single-sourced with providerKeyService's
       // SERVER_MANAGED_PROVIDERS: bridge providers never have per-user keys,
       // so they report false here without a second hand-maintained list.
@@ -239,32 +232,23 @@ function readFileSize(filePath: string) {
   }
 }
 
-function readDirSize(dirPath: string) {
-  if (!fs.existsSync(dirPath)) return 0;
-  let total = 0;
-  const walk = (current: string) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      const next = path.join(current, entry.name);
-      if (entry.isDirectory()) walk(next);
-      else total += readFileSize(next);
-    }
-  };
-  walk(dirPath);
-  return total;
-}
-
-function readDiskStats(targetPath: string) {
+/** The disk holding `targetPath`, in bytes; `diskRead` false (and zeros) when `df` cannot report it. */
+export function readDiskStats(targetPath: string) {
+  const unread = { diskTotal: 0, diskUsed: 0, diskFree: 0, diskRead: false };
   try {
-    const output = execFileSync("df", ["-B1", targetPath], { encoding: "utf8" });
+    const output = execFileSync("df", ["-B1", targetPath], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     const lines = output.trim().split("\n");
-    if (lines.length < 2) return { diskTotal: 0, diskUsed: 0, diskFree: 0 };
+    if (lines.length < 2) return unread;
     const parts = lines[1]?.trim().split(/\s+/) ?? [];
+    const diskTotal = Number(parts[1]) || 0;
+    if (diskTotal <= 0) return unread;
     return {
-      diskTotal: Number(parts[1]) || 0,
+      diskTotal,
       diskUsed: Number(parts[2]) || 0,
       diskFree: Number(parts[3]) || 0,
+      diskRead: true,
     };
   } catch {
-    return { diskTotal: 0, diskUsed: 0, diskFree: 0 };
+    return unread;
   }
 }

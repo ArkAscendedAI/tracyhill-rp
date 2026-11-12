@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { ClaudeAccounts } from "./lib/claude/account.js";
@@ -19,12 +19,15 @@ import { bearerMatches, httpError, readBody, sendJson } from "./lib/http.js";
 // served by the unmodified official binaries. Plain HTTP on the private Compose
 // network; every route but /healthz needs the shared secret and X-RP-User-Id.
 
-export function createRunnerServer({ secret = SECRET, claude, codex, versions = {}, log = (line) => console.error(line), dataDir = DATA_DIR, wrapperPath = CLAUDE_WRAPPER, maxBodyBytes = MAX_BODY_BYTES, queryImpl = undefined } = {}) {
+export function createRunnerServer({
+  secret = SECRET, claude, codex, versions = {}, log = (line) => console.error(line), dataDir = DATA_DIR, wrapperPath = CLAUDE_WRAPPER, maxBodyBytes = MAX_BODY_BYTES, queryImpl = undefined,
+} = {}) {
   return createServer(async (req, res) => {
     try {
       const url = new URL((req.url || "/").replace(/^\/+/, "/"), "http://runner.local");
       if (req.method === "GET" && url.pathname === "/healthz") {
-        return sendJson(res, 200, { ok: true, service: "tracyhill-rp-runner", ...versions, codexSessions: codex.entries.size, pendingClaudeLogins: claude.pending.size });
+        const health = { ok: true, service: "tracyhill-rp-runner", ...versions, codexSessions: codex.entries.size, pendingClaudeLogins: claude.pending.size };
+        return sendJson(res, 200, health);
       }
       if (!bearerMatches(req.headers.authorization, secret)) return sendJson(res, 401, { error: "Unauthorized" });
       // Not tied to one user: the API lists the homes to remove those of accounts it deleted while the runner was away.
@@ -33,7 +36,7 @@ export function createRunnerServer({ secret = SECRET, claude, codex, versions = 
       if (req.method === "POST" && (url.pathname === "/v1/messages" || url.pathname === "/messages")) {
         return await handleAnthropicMessages(req, res, { userId, log, dataDir, wrapperPath, maxBodyBytes, queryImpl });
       }
-      if (req.method === "POST" && url.pathname === "/v2/composer/messages") return await streamComposer(req, res, { userId, codex, maxBodyBytes });
+      if (req.method === "POST" && url.pathname === "/v2/composer/messages") return await streamComposer(req, res, { userId, engine: codex, maxBodyBytes });
       const match = url.pathname.match(/^\/accounts\/(claude|chatgpt)\/(login\/start|login\/complete|login\/cancel|logout|status)$/);
       if (match) return await handleAccount(req, res, { userId, provider: match[1], action: match[2], claude, codex, maxBodyBytes });
       sendJson(res, 404, { error: "not found" });
@@ -68,7 +71,7 @@ async function handleAccount(req, res, { userId, provider, action, claude, codex
   if (action === "login/complete") {
     if (!loginId) throw httpError(400, "loginId required");
     if (provider === "claude") {
-      const status = await claude.completeLogin(loginId, body.code);
+      const status = await claude.completeLogin(userId, loginId, body.code);
       return sendJson(res, 200, { provider, done: true, success: true, error: null, ...status });
     }
     const result = codex.loginResult(userId, loginId);
@@ -79,7 +82,7 @@ async function handleAccount(req, res, { userId, provider, action, claude, codex
   }
   if (action === "login/cancel") {
     if (!loginId) throw httpError(400, "loginId required");
-    const cancelled = provider === "claude" ? claude.cancelLogin(loginId) : await codex.cancelLogin(userId, loginId);
+    const cancelled = provider === "claude" ? claude.cancelLogin(userId, loginId) : await codex.cancelLogin(userId, loginId);
     return sendJson(res, 200, { provider, cancelled });
   }
   if (action === "logout") {
@@ -98,13 +101,18 @@ async function handleAnthropicMessages(req, res, { userId, log, dataDir, wrapper
   const sdkMessages = buildSdkMessages({ messages });
   const thinkingResolved = resolveThinking(thinking);
   const effort = typeof output_config?.effort === "string" ? output_config.effort : null;
+  // The request's output cap: the API sends the model's own from its catalog (or less, for a call that asks for less),
+  // and the CLI takes it for this query. A request without one runs at the configured default.
+  const maxTokens = Number.isInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : null;
   const dirs = ensureProviderDirs(userId, "claude", dataDir);
 
+  // The request's own `close` has already fired once its body was read; the response's `close` before it has
+  // finished is the caller going away (Stop, a deadline, a dropped connection).
   const controller = new AbortController();
-  req.on("close", () => controller.abort());
+  res.once("close", () => { if (!res.writableFinished) controller.abort(); });
   const gen = runQuery({
     messages: sdkMessages, systemPromptOverride, thinking: thinkingResolved, model, effort,
-    cwd: dirs.claudeCwd, env: childEnv("claude", dirs), wrapperPath, signal: controller.signal,
+    cwd: dirs.claudeCwd, env: childEnv("claude", dirs, maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}), wrapperPath, signal: controller.signal,
     log: (line) => log(`[claude:${userId}] ${line}`),
     ...(queryImpl ? { queryImpl } : {}),
   });
@@ -115,7 +123,9 @@ async function handleAnthropicMessages(req, res, { userId, log, dataDir, wrapper
   await streamAnthropic(res, gen, { model });
 }
 
-async function streamComposer(req, res, { userId, codex, maxBodyBytes }) {
+// A composer turn as server-sent events (start, text_delta, text_reset, thinking_delta, done, error) from an engine with
+// a `stream(userId, payload, callbacks, signal)` method. An error that carries an `errorType` sends it as the event's type.
+async function streamComposer(req, res, { userId, engine, maxBodyBytes }) {
   const payload = await readBody(req, maxBodyBytes);
   const controller = new AbortController();
   let settled = false;
@@ -125,14 +135,17 @@ async function streamComposer(req, res, { userId, codex, maxBodyBytes }) {
   keepalive.unref?.();
   res.once("close", () => { if (!settled) controller.abort(); });
   try {
-    await codex.stream(userId, payload, {
+    await engine.stream(userId, payload, {
       onStart: () => write("start", { model: payload.model }),
       onDelta: (delta) => write("text_delta", { delta }),
+      // The model answered again after a dropped stream: the text sent so far is not part of the reply.
+      onReset: () => write("text_reset", {}),
       onThinkingDelta: (delta) => write("thinking_delta", { delta }),
       onComplete: (result) => write("done", result),
     }, controller.signal);
   } catch (error) {
-    write("error", { error: error instanceof Error ? error.message : "CodexBridge generation failed" });
+    const type = typeof error?.errorType === "string" ? error.errorType : null;
+    write("error", { error: error instanceof Error ? error.message : "CodexBridge generation failed", ...(type ? { type } : {}) });
   } finally {
     settled = true;
     clearInterval(keepalive);
@@ -181,11 +194,17 @@ export async function main() {
   const versions = await readVersions();
   const claude = new ClaudeAccounts();
   const codex = new CodexPool();
-  const server = createRunnerServer({ claude, codex, versions });
+  const server = createRunnerServer({
+    claude, codex, versions,
+  });
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`[runner] listening on :${PORT} · data ${DATA_DIR} · claude ${versions.claudeVersion ?? "unavailable"} · codex ${versions.codexVersion ?? "unavailable"}`);
   });
-  const shutdown = async () => { server.close(); claude.cancelAll(); await codex.stopAll(); };
+  const shutdown = async () => {
+    server.close();
+    claude.cancelAll();
+    await codex.stopAll();
+  };
   for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => shutdown().finally(() => process.exit(0)));
   return { server, shutdown };
 }

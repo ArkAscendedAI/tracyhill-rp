@@ -15,6 +15,7 @@ export function PasswordDialog({ open, onClose }: PasswordDialogProps) {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [localError, setLocalError] = useState("");
   const mutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: changePassword,
     onSuccess: () => {
       setCurrentPassword("");

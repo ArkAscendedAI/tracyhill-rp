@@ -4,10 +4,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFolderRequestSchema, createSessionRequestSchema, updateFolderRequestSchema, updateSessionRequestSchema, workspaceSearchRequestSchema } from "@tracyhill-rp/contracts";
 import type { CurrentUser, Folder, SessionSummary, WorkspaceStateResponse } from "@tracyhill-rp/contracts";
 
+import { campaignIdsWithLiveSession } from "../features/campaigns/campaignLink";
 import { SessionConversation } from "../features/chat/SessionConversation";
+import { ChatDraftStore } from "../features/chat/composerRestore";
 import { createEmptySessionStreamState, EMPTY_SESSION_STREAM_STATE, type SessionStreamState } from "../features/chat/sessionStreamState";
 import { createUserScopedCacheWriter } from "../features/auth/authCache";
-import { CodingBackendProvider, CLAUDE_BACKEND, KIMI_BACKEND } from "../features/claudeCode/backend";
+import { CodingBackendProvider, CLAUDE_BACKEND, KIMI_BACKEND, withServiceModels } from "../features/claudeCode/backend";
 import { ClaudeDraftStore } from "../features/claudeCode/claudeDrafts";
 import { CodexDraftStore } from "../features/codex/codexDrafts";
 import { getActivePipelineRuns } from "../features/pipeline/pipelineApi";
@@ -29,10 +31,12 @@ import {
   updateSession,
   updateWorkspacePreferences,
 } from "../features/workspace/workspaceApi";
-import { buildFolderTree, collectDescendantFolderIds, flattenFolderOptions, getFolderDepth, MAX_FOLDER_DEPTH, getFolderPathLabel, type FolderOption, type FolderTreeNode } from "../features/workspace/folderTree";
+import { buildFolderTree, collectDescendantFolderIds, flattenFolderOptions, getFolderDepth, MAX_FOLDER_DEPTH, getFolderPathLabel, type FolderOption } from "../features/workspace/folderTree";
+import { formatShortWhen, orderSidebarItems, sessionRecency, type SidebarItem } from "../features/workspace/sidebarOrder";
 import { useWorkspaceSearch } from "../features/workspace/useWorkspaceSearch";
-import { searchShowsResults, searchStatusLabel } from "./searchStatus";
-import { CODING_PANELS_QUERY_KEY, codingPanelReady, codingPanelsNote, getCodingPanels } from "./codingPanels";
+import { AnswerOrder } from "./answerOrder";
+import { searchResultLabel, searchShowsResults, searchStatusLabel } from "./searchStatus";
+import { CODING_PANELS_QUERY_KEY, codingPanelReady, codingPanelReason, codingPanelsNote, getCodingPanels } from "./codingPanels";
 import { useWorkspaceState } from "../features/workspace/useWorkspaceState";
 import { CommandPalette, type PaletteAction } from "../features/workspace/CommandPalette";
 import { stringMaxLength } from "../features/lorebook/contractBounds";
@@ -99,11 +103,15 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
   const [codexDrafts] = useState(() => new CodexDraftStore());
   const [claudeDrafts] = useState(() => new ClaudeDraftStore());
   const [kimiDrafts] = useState(() => new ClaudeDraftStore());
+  // The chat composer's drafts, one per session, for the same life: the conversation remounts on every session change.
+  const [chatDrafts] = useState(() => new ChatDraftStore());
   const [codexFullScreen, setCodexFullScreen] = useState(false);
   const [kimiFullScreen, setKimiFullScreen] = useState(false);
-  // The coding panels this server has set up (never set up automatically). The others are
-  // greyed out in the coding menu, left out of the palette, and their shortcuts stay with the browser. The shortcut
-  // listeners read the answer through a ref so they need no re-binding.
+  // Each coding panel's state on this server (never set up automatically). A panel not set up or not offered is greyed
+  // out in the coding menu with the reason, left out of the palette, and its shortcut stays with the browser; one whose
+  // service lacks its sign-in or key stays open and reports its own errors. The
+  // shortcut listeners read the answer through a ref so they need no re-binding. The Claude Code and Kimi pickers take
+  // the models and effort levels their service reports.
   const codingPanels = useQuery({ queryKey: CODING_PANELS_QUERY_KEY, queryFn: getCodingPanels, enabled: user.role === "admin", staleTime: 5 * 60_000, retry: false });
   const panelReady = {
     claudeCode: codingPanelReady(codingPanels.data, "claudeCode"),
@@ -112,6 +120,8 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
   };
   const anyPanelReady = panelReady.claudeCode || panelReady.codex || panelReady.kimi;
   const panelsNote = codingPanelsNote(codingPanels.data);
+  const claudeBackend = useMemo(() => withServiceModels(CLAUDE_BACKEND, codingPanels.data?.claudeCode), [codingPanels.data]);
+  const kimiBackend = useMemo(() => withServiceModels(KIMI_BACKEND, codingPanels.data?.kimi), [codingPanels.data]);
   const panelReadyRef = useRef(panelReady);
   useEffect(() => { panelReadyRef.current = panelReady; });
 
@@ -195,9 +205,8 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
   // (logout / 401 while dragging).
   const [resizing, setResizing] = useState(false);
   const resizeOriginRef = useRef({ x: 0, width: 320 });
-  // Hooks must stay above the loading/error early returns below — this effect
-  // originally sat next to startSidebarResize (after them) and threw React
-  // #310 on the first authenticated render in production.
+  // This effect is a hook, so it stays above the loading and error early returns
+  // below: a hook placed after them would run on some renders only, which React rejects.
   useEffect(() => {
     if (!resizing) return;
     const onMove = (moveEvent: MouseEvent) => {
@@ -242,7 +251,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
   const activePipelines = useQuery({
     queryKey: ["pipeline-active"],
     queryFn: getActivePipelineRuns,
-    // 1000ms (was 250ms — excessive; CampaignPanel already uses 2s with the same note).
+    // Polls once a second, and only while a run is queued or running.
     refetchInterval: (query) => query.state.data?.runs.some((entry) => entry.run.status === "queued" || entry.run.status === "running") ? 1000 : false,
   });
   const activeWizards = useQuery({
@@ -251,54 +260,66 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
     refetchInterval: (query) => query.state.data?.runs.some((run) => run.status === "queued" || run.status === "running") ? 1000 : false,
   });
 
+  // Each write answers with the whole workspace; an answer to a write sent before one already shown is dropped.
+  const [workspaceOrder] = useState(() => new AnswerOrder<WorkspaceStateResponse>());
   const setWorkspaceState = (next: WorkspaceStateResponse) => {
+    if (!workspaceOrder.take(next)) return;
     cacheUserQuery(["workspace-state"], next);
   };
 
   const createFolderMutation = useMutation({
-    mutationFn: createFolder,
+    mutationFn: workspaceOrder.track(createFolder),
     onSuccess: setWorkspaceState,
   });
   const updateFolderMutation = useMutation({
-    mutationFn: ({ folderId, payload }: { folderId: string; payload: Parameters<typeof updateFolder>[1] }) => updateFolder(folderId, payload),
+    mutationFn: workspaceOrder.track(({ folderId, payload }: { folderId: string; payload: Parameters<typeof updateFolder>[1] }) => updateFolder(folderId, payload)),
     onSuccess: setWorkspaceState,
   });
   const deleteFolderMutation = useMutation({
-    mutationFn: deleteFolder,
+    mutationFn: workspaceOrder.track(deleteFolder),
     onSuccess: setWorkspaceState,
   });
   const createSessionMutation = useMutation({
-    mutationFn: createSession,
+    mutationFn: workspaceOrder.track(createSession),
     onSuccess: setWorkspaceState,
   });
-  const updateSessionMutation = useMutation({
-    mutationFn: ({ sessionId, payload }: { sessionId: string; payload: Parameters<typeof updateSession>[1] }) => updateSession(sessionId, payload),
-    onSuccess: setWorkspaceState,
+  const updateSessionMutation = useMutation<WorkspaceStateResponse, Error, { sessionId: string; payload: Parameters<typeof updateSession>[1] }>({
+    mutationFn: workspaceOrder.track(({ sessionId, payload }: { sessionId: string; payload: Parameters<typeof updateSession>[1] }) => updateSession(sessionId, payload)),
+    onSuccess: (next, { sessionId, payload }) => {
+      setWorkspaceState(next);
+      // Renaming a campaign's session renames the campaign, so the campaign list is read again.
+      if (payload.name && next.sessions.some((session) => session.id === sessionId && session.campaignId)) {
+        void queryClient.invalidateQueries({ queryKey: ["campaigns"] });
+      }
+    },
   });
   const deleteSessionMutation = useMutation({
-    mutationFn: deleteSession,
+    mutationFn: workspaceOrder.track(deleteSession),
     onSuccess: setWorkspaceState,
   });
   // Delete the old wizard, then create the new one (the server allows one active wizard session);
   // a failure reaches the global mutation-error toast with a message that says what state it left.
   const replaceWizardMutation = useMutation({
-    mutationFn: (oldWizardId: string) => replaceWizardSession(oldWizardId, { deleteSession, createSession, onState: setWorkspaceState }),
+    mutationFn: (oldWizardId: string) => replaceWizardSession(oldWizardId, { deleteSession: workspaceOrder.track(deleteSession), createSession: workspaceOrder.track(createSession), onState: setWorkspaceState }),
     onSuccess: setWorkspaceState,
   });
   const restoreSessionMutation = useMutation({
-    mutationFn: restoreSession,
+    mutationFn: workspaceOrder.track(restoreSession),
     onSuccess: setWorkspaceState,
   });
   const permanentlyDeleteSessionMutation = useMutation({
-    mutationFn: permanentlyDeleteSession,
+    mutationFn: workspaceOrder.track(permanentlyDeleteSession),
     onSuccess: setWorkspaceState,
   });
   const emptyRecycleBinMutation = useMutation({
-    mutationFn: emptyRecycleBin,
+    mutationFn: workspaceOrder.track(emptyRecycleBin),
     onSuccess: setWorkspaceState,
   });
+  // The delete confirmation's request is running: its buttons wait, so a second press cannot send it again.
+  const confirmPending = deleteFolderMutation.isPending || deleteSessionMutation.isPending || permanentlyDeleteSessionMutation.isPending
+    || replaceWizardMutation.isPending || emptyRecycleBinMutation.isPending;
   const updatePreferencesMutation = useMutation({
-    mutationFn: updateWorkspacePreferences,
+    mutationFn: workspaceOrder.track(updateWorkspacePreferences),
     onSuccess: setWorkspaceState,
   });
   const approveWizardMutation = useMutation({
@@ -371,14 +392,14 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
     const folders = workspace.data?.folders ?? [];
     const sessions = (workspace.data?.sessions ?? []).filter((session) => !session.deletedAt && session.sessionType !== "wizard");
     const sessionsByFolder = new Map(folders.map((folder) => [folder.id, sessions.filter((session) => session.folderId === folder.id)]));
-    return {
-      tree: buildFolderTree(folders),
-      sessionsByFolder,
-      rootSessions: sessions.filter((session) => !session.folderId),
-    };
+    const tree = buildFolderTree(folders);
+    const rootSessions = sessions.filter((session) => !session.folderId);
+    // Newest turn first, folders where their newest session would be (sidebarOrder.ts).
+    return { items: orderSidebarItems(tree, sessionsByFolder, rootSessions) };
   }, [workspace.data]);
   const folderOptions = useMemo(() => flattenFolderOptions(workspace.data?.folders ?? []), [workspace.data?.folders]);
   const deletedSessions = useMemo(() => (workspace.data?.sessions ?? []).filter((session) => Boolean(session.deletedAt)), [workspace.data]);
+  const campaignIdsWithSession = useMemo(() => campaignIdsWithLiveSession(workspace.data?.sessions ?? []), [workspace.data]);
   const reviewingWizardRun = activeWizards.data?.runs.find((run) => run.id === reviewingWizardRunId) ?? null;
   const wizardRunInFlight = activeWizards.data?.runs.some((run) => run.status === "queued" || run.status === "running") ?? false;
 
@@ -580,9 +601,9 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
             {codingMenuOpen ? (
               <div className="rail-flyout" aria-label="Coding panels">
                 <div className="rail-flyout-title">Coding panels</div>
-                <button type="button" className="ghost-button align-left" disabled={!panelReady.claudeCode} title={panelReady.claudeCode ? undefined : "Not set up on this server"} onClick={() => { setClaudeCodeFullScreen(true); setCodingMenuOpen(false); }}><Icon name="terminal" size={14} /> Claude Code <kbd>⌘⇧C</kbd></button>
-                <button type="button" className="ghost-button align-left" disabled={!panelReady.codex} title={panelReady.codex ? undefined : "Not set up on this server"} onClick={() => { setCodexFullScreen(true); setCodingMenuOpen(false); }}><Icon name="terminal" size={14} /> Codex <kbd>⌘⇧X</kbd></button>
-                <button type="button" className="ghost-button align-left" disabled={!panelReady.kimi} title={panelReady.kimi ? undefined : "Not set up on this server"} onClick={() => { setKimiFullScreen(true); setCodingMenuOpen(false); }}><Icon name="terminal" size={14} /> Kimi (K3) <kbd>⌘⇧K</kbd></button>
+                <button type="button" className="ghost-button align-left" disabled={!panelReady.claudeCode} title={codingPanelReason(codingPanels.data, "claudeCode")} onClick={() => { setClaudeCodeFullScreen(true); setCodingMenuOpen(false); }}><Icon name="terminal" size={14} /> Claude Code <kbd>⌘⇧C</kbd></button>
+                <button type="button" className="ghost-button align-left" disabled={!panelReady.codex} title={codingPanelReason(codingPanels.data, "codex")} onClick={() => { setCodexFullScreen(true); setCodingMenuOpen(false); }}><Icon name="terminal" size={14} /> Codex <kbd>⌘⇧X</kbd></button>
+                <button type="button" className="ghost-button align-left" disabled={!panelReady.kimi} title={codingPanelReason(codingPanels.data, "kimi")} onClick={() => { setKimiFullScreen(true); setCodingMenuOpen(false); }}><Icon name="terminal" size={14} /> Kimi (K3) <kbd>⌘⇧K</kbd></button>
                 {panelsNote ? <p className="rail-flyout-note">{panelsNote}</p> : null}
               </div>
             ) : null}
@@ -672,10 +693,10 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
 
           {newSessionFormOpen ? (
             <section className="sidebar-inline-form stack stack-tight">
-              <input aria-label="New session name" placeholder="Part 1" maxLength={SIDEBAR_TEXT_MAX.newSession} value={newSessionName} onChange={(event) => setNewSessionName(event.target.value)} />
+              <input aria-label="New session name" placeholder="Session name" maxLength={SIDEBAR_TEXT_MAX.newSession} value={newSessionName} onChange={(event) => setNewSessionName(event.target.value)} />
               <div className="inline-form">
                 <select aria-label="New session folder" value={newSessionFolderId} onChange={(event) => setNewSessionFolderId(event.target.value)}>
-                  <option value="root">Unfiled</option>
+                  <option value="root">No folder</option>
                   {folderOptions.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
                 </select>
                 <button type="button" onClick={submitNewSession} disabled={busy}>Create</button>
@@ -685,7 +706,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
 
           {newFolderFormOpen ? (
             <section className="sidebar-inline-form stack stack-tight">
-              <input aria-label="New folder name" placeholder="Campaign folder" maxLength={SIDEBAR_TEXT_MAX.newFolder} value={newFolderName} onChange={(event) => setNewFolderName(event.target.value)} />
+              <input aria-label="New folder name" placeholder="Folder name" maxLength={SIDEBAR_TEXT_MAX.newFolder} value={newFolderName} onChange={(event) => setNewFolderName(event.target.value)} />
               <div className="inline-form">
                 <select aria-label="New folder parent" value={newFolderParentId} onChange={(event) => setNewFolderParentId(event.target.value)}>
                   <option value="root">Root</option>
@@ -714,8 +735,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
               }}
             >
               <FolderTree
-                nodes={groupedSessions.tree}
-                sessionsByFolder={groupedSessions.sessionsByFolder}
+                items={groupedSessions.items}
                 folders={workspace.data.folders}
                 folderOptions={folderOptions}
                 activeSessionId={workspace.data.preferences.activeSessionId}
@@ -753,28 +773,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
                 onFolderDragLeave={handleFolderDragLeave}
                 onFolderDrop={handleFolderDrop}
               />
-              {groupedSessions.rootSessions.length ? <p className="sidebar-subhead muted small-copy">Unfiled</p> : null}
-              {groupedSessions.rootSessions.length === 0 ? <p className="muted small-copy">No unfiled sessions.</p> : groupedSessions.rootSessions.map((session) => (
-                <SessionRow
-                  key={session.id}
-                  session={session}
-                  folderOptions={folderOptions}
-                  activeSessionId={workspace.data.preferences.activeSessionId}
-                  editingSessionId={editingSessionId}
-                  editingSessionName={editingSessionName}
-                  setEditingSessionName={setEditingSessionName}
-                  onActivate={(sessionId) => updatePreferencesMutation.mutate({ activeSessionId: sessionId })}
-                  onStartRename={startSessionRename}
-                  onSaveRename={saveSessionRename}
-                  onMove={(folderId) => moveSessionToFolder(session.id, folderId)}
-                  onDelete={() => setConfirming({ type: "session", id: session.id, name: session.name })}
-                  onDragStart={handleSessionDragStart}
-                  onDragEnd={handleSessionDragEnd}
-                  dragging={draggingSessionId === session.id}
-                  streaming={streamingSessionIds.has(session.id)}
-                  busy={busy}
-                />
-              ))}
+              {groupedSessions.items.length === 0 ? <p className="muted small-copy">No sessions yet.</p> : null}
             </div>
           </section>
 
@@ -930,7 +929,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
                   >
                     <div className="search-result-meta">
                       <strong>{result.sessionName}</strong>
-                      <span className="muted small-copy">{result.type === "session" ? "Session name match" : `${result.role === "user" ? "You" : "Assistant"} message match`}</span>
+                      <span className="muted small-copy">{searchResultLabel(result)}</span>
                     </div>
                     <p className="search-result-excerpt">{result.excerpt}</p>
                   </button>
@@ -948,10 +947,12 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
             // REMOUNTED per session — never remove this key.
             key={activeSession.id}
             session={activeSession}
+            drafts={chatDrafts}
             streamState={sessionStreams[activeSession.id] ?? EMPTY_SESSION_STREAM_STATE}
             updateSessionStream={updateSessionStream}
             onOpenDrives={(campaignId, character) => setDrivesPanel({ open: true, campaignId, character })}
             isAdmin={user.role === "admin"}
+            campaignIdsWithSession={campaignIdsWithSession}
           />
         ) : (
           <section className="detail-panel empty-state-panel">
@@ -1032,7 +1033,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
 
       {claudeCodeFullScreen ? (
         <div className="ccp-fullscreen-root">
-          <CodingBackendProvider backend={CLAUDE_BACKEND}>
+          <CodingBackendProvider backend={claudeBackend}>
             <DeferredMount when fallback={PANEL_LOADING}><ClaudeCodePage drafts={claudeDrafts} onExit={() => setClaudeCodeFullScreen(false)} /></DeferredMount>
           </CodingBackendProvider>
         </div>
@@ -1040,7 +1041,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
 
       {kimiFullScreen ? (
         <div className="ccp-fullscreen-root">
-          <CodingBackendProvider backend={KIMI_BACKEND}>
+          <CodingBackendProvider backend={kimiBackend}>
             <DeferredMount when fallback={PANEL_LOADING}><ClaudeCodePage drafts={kimiDrafts} onExit={() => setKimiFullScreen(false)} /></DeferredMount>
           </CodingBackendProvider>
         </div>
@@ -1127,7 +1128,7 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
       </DeferredMount>
 
       {confirming ? (
-        <Dialog open onClose={() => setConfirming(null)} label={`Delete ${confirming.name}`} eyebrow="Confirm Delete" title={confirming.name} icon="trash" size="sm">
+        <Dialog open onClose={() => setConfirming(null)} closeDisabled={confirmPending} closeOnEscape={!confirmPending} label={`Delete ${confirming.name}`} eyebrow="Confirm Delete" title={confirming.name} icon="trash" size="sm">
             <p className="muted">
               {confirming.type === "folder"
                 ? "Deleting a folder keeps its sessions, moves them to the parent folder, and re-homes any child folders upward."
@@ -1136,16 +1137,17 @@ export function AppShell({ user, onLogout, onAccountDeleted, loggingOut }: AppSh
                     ? "Discarding a wizard session permanently removes the in-progress wizard conversation."
                     : "Deleting a session moves it to the recycle bin so it can be restored later."
                   : confirming.type === "permanent-session"
-                    ? "Permanently deleting a session removes it from the recycle bin and erases its stored chat history and generated images."
+                    ? "Permanently deleting a session removes it from the recycle bin and erases its stored chat history."
                     : confirming.type === "replace-wizard"
                       ? "A wizard session is already active. Replacing it permanently removes the current wizard conversation and starts a fresh one."
                       : "Emptying the recycle bin permanently deletes every session currently stored there."}
             </p>
             <div className="row gap-sm end">
-              <button type="button" className="secondary-button" onClick={() => setConfirming(null)}>Cancel</button>
+              <button type="button" className="secondary-button" onClick={() => setConfirming(null)} disabled={confirmPending}>Cancel</button>
               <button
                 type="button"
                 className="danger-button"
+                disabled={confirmPending}
                 onClick={() => {
                   if (confirming.type === "folder") {
                     deleteFolderMutation.mutate(confirming.id, { onSuccess: () => setConfirming(null) });
@@ -1234,14 +1236,15 @@ function SessionRow({
       onDragEnd={onDragEnd}
     >
       <div className="row gap-xs session-row-head">
-        <button type="button" className="ghost-button align-left inline-grow session-row-trigger" onClick={() => onActivate(session.id)}>
-          <span className="session-row-bullet"><Icon name={isActive ? "dot" : "circle"} size={10} /></span>
+        <button type="button" className="ghost-button align-left inline-grow session-row-trigger" onClick={() => onActivate(session.id)} title={sessionRowDetails(session)}>
+          <span className="session-row-bullet">{session.campaignId ? <Icon name="book" size={12} /> : <Icon name={isActive ? "dot" : "circle"} size={10} />}</span>
           <span className="session-row-name">{session.name}</span>
           {streaming ? <span className="stream-indicator" aria-hidden="true" /> : null}
+          <span className="session-row-when">{formatShortWhen(sessionRecency(session))}</span>
         </button>
         <div className="row gap-xs session-row-actions">
           <button type="button" className="ghost-button session-row-action" onClick={() => onStartRename(session)} title="Rename"><Icon name="pencil" size={14} /></button>
-          {session.folderId ? <button type="button" className="ghost-button session-row-action" onClick={() => onMove(null)} title="Move to unfiled"><Icon name="home" size={14} /></button> : null}
+          {session.folderId ? <button type="button" className="ghost-button session-row-action" onClick={() => onMove(null)} title="Move out of the folder"><Icon name="home" size={14} /></button> : null}
           <button type="button" className="ghost-button session-row-action danger-text" onClick={onDelete} title="Delete"><Icon name="x" size={14} /></button>
         </div>
       </div>
@@ -1251,28 +1254,29 @@ function SessionRow({
           <button type="button" onClick={onSaveRename} disabled={!editingSessionName.trim() || busy}>Save</button>
         </div>
       ) : null}
-      {!isEditing ? (
-        <p className="muted small-copy session-row-meta">
-          {session.messageCount} msgs
-          {session.campaignId ? " · campaign" : ""}
-          {session.lastMessageAt ? ` · ${formatTimestamp(session.lastMessageAt)}` : ""}
-        </p>
-      ) : (
+      {isEditing ? (
         <label className="row gap-xs muted small-copy">
           <span>Move</span>
           <select aria-label={`Move session ${session.name}`} value={session.folderId ?? "root"} onChange={(event) => onMove(event.target.value === "root" ? null : event.target.value)}>
-            <option value="root">Unfiled</option>
+            <option value="root">No folder</option>
             {folderOptions.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
           </select>
         </label>
-      )}
+      ) : null}
     </article>
   );
 }
 
+// The row's hover text: the full name (a long one is cut off in the row), then what it is and its last turn.
+function sessionRowDetails(session: SessionSummary): string {
+  const kind = session.campaignId ? "Campaign session" : "Chat";
+  const messages = `${session.messageCount} ${session.messageCount === 1 ? "message" : "messages"}`;
+  const last = session.lastMessageAt ? `last turn ${formatTimestamp(session.lastMessageAt)}` : "no turns yet";
+  return `${session.name}\n${kind} · ${messages} · ${last}`;
+}
+
 type FolderTreeProps = {
-  nodes: FolderTreeNode[];
-  sessionsByFolder: Map<string, SessionSummary[]>;
+  items: SidebarItem[];
   folders: Folder[];
   folderOptions: FolderOption[];
   activeSessionId: string | null;
@@ -1306,8 +1310,7 @@ type FolderTreeProps = {
 };
 
 function FolderTree({
-  nodes,
-  sessionsByFolder,
+  items,
   folders,
   folderOptions,
   activeSessionId,
@@ -1339,10 +1342,33 @@ function FolderTree({
   onFolderDragLeave,
   onFolderDrop,
 }: FolderTreeProps) {
-  return nodes.map((node) => {
-    const folder = node.folder;
-    const directSessions = sessionsByFolder.get(folder.id) ?? [];
-    const hasContent = directSessions.length > 0 || node.children.length > 0;
+  return items.map((item) => {
+    if (item.kind === "session") {
+      const session = item.session;
+      return (
+        <SessionRow
+          key={session.id}
+          session={session}
+          folderOptions={folderOptions}
+          activeSessionId={activeSessionId}
+          editingSessionId={editingSessionId}
+          editingSessionName={editingSessionName}
+          setEditingSessionName={setEditingSessionName}
+          onActivate={onActivateSession}
+          onStartRename={onStartSessionRename}
+          onSaveRename={onSaveSessionRename}
+          onMove={(folderId) => onMoveSession(session.id, folderId)}
+          onDelete={() => onDeleteSession(session)}
+          onDragStart={onSessionDragStart}
+          onDragEnd={onSessionDragEnd}
+          dragging={draggingSessionId === session.id}
+          streaming={streamingSessionIds.has(session.id)}
+          busy={busy}
+        />
+      );
+    }
+    const folder = item.node.folder;
+    const hasContent = item.items.length > 0;
     const selectableParents = flattenFolderOptions(folders, { excludeIds: collectDescendantFolderIds(folders, folder.id) });
     return (
       <article
@@ -1380,7 +1406,7 @@ function FolderTree({
                 <span className="folder-row-name">{folder.name}</span>
               </button>
               <div className="row gap-xs folder-row-actions">
-                <span className="muted small-copy">{directSessions.length + node.children.length}</span>
+                <span className="muted small-copy">{item.items.length}</span>
                 <button
                   type="button"
                   className="ghost-button session-row-action"
@@ -1398,30 +1424,8 @@ function FolderTree({
         </div>
         {!folder.collapsed ? (
           <div className="stack stack-tight folder-tree-children">
-            {directSessions.map((session) => (
-              <SessionRow
-                key={session.id}
-                session={session}
-                folderOptions={folderOptions}
-                activeSessionId={activeSessionId}
-                editingSessionId={editingSessionId}
-                editingSessionName={editingSessionName}
-                setEditingSessionName={setEditingSessionName}
-                onActivate={onActivateSession}
-                onStartRename={onStartSessionRename}
-                onSaveRename={onSaveSessionRename}
-                onMove={(folderId) => onMoveSession(session.id, folderId)}
-                onDelete={() => onDeleteSession(session)}
-                onDragStart={onSessionDragStart}
-                onDragEnd={onSessionDragEnd}
-                dragging={draggingSessionId === session.id}
-                streaming={streamingSessionIds.has(session.id)}
-                busy={busy}
-              />
-            ))}
             <FolderTree
-              nodes={node.children}
-              sessionsByFolder={sessionsByFolder}
+              items={item.items}
               folders={folders}
               folderOptions={folderOptions}
               activeSessionId={activeSessionId}

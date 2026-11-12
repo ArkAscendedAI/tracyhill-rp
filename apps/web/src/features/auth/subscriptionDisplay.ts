@@ -32,6 +32,17 @@ export function describeConnectedSubscription(status: Pick<SubscriptionStatus, "
   return "Connected";
 }
 
+/**
+ * The line on a card whose provider runs on another account's sign-in, which an administrator linked to this account:
+ * whose sign-in it is, and who has to sign in again when it is not connected.
+ */
+export function describeLinkedSubscription(status: Pick<SubscriptionStatus, "status" | "linkedFrom">, name: string): string {
+  const owner = status.linkedFrom?.trim();
+  const whose = owner ? `${owner}'s` : "another account's";
+  if (status.status === "connected") return `Your turns run on ${whose} ${name} sign-in, which an administrator set up for this account.`;
+  return `Your turns run on ${whose} ${name} sign-in, which is not connected.${owner ? ` ${owner} needs to sign in again.` : ""}`;
+}
+
 /** The short state word beside a card's title. */
 export function describeSubscriptionState(status: Pick<SubscriptionStatus, "status" | "available">): string {
   if (!status.available) return "Unavailable";

@@ -18,27 +18,30 @@ import { estimateHelperOverheadUsd, type ChatModel } from "@tracyhill-rp/model-c
 //   the server prices its sessionStats overhead figures
 //   with the same catalog function, estimateHelperOverheadUsd, and the status
 //   bar adds those figures (sessionOverheadCost) instead of pricing any itself.
-export type OverheadEntry = { source: string; modelId: string; inputTokens: number; outputTokens: number };
+export type OverheadEntry = { source: string; modelId: string; inputTokens: number; outputTokens: number; at?: string };
 
 export function sumOverheadCost(messages: ChatMessage[], rollingDiffOverhead: OverheadEntry[]): number | null {
   const all: OverheadEntry[] = [...rollingDiffOverhead];
+  // A reply's helper calls are priced at the rates in force when the reply was saved.
   for (const m of messages) {
-    if (m.overhead) all.push(...m.overhead);
+    if (m.overhead) all.push(...m.overhead.map((entry) => ({ ...entry, at: m.createdAt })));
   }
   // The server's rule, from the same catalog function (unpriced models add nothing).
   return estimateHelperOverheadUsd(all);
 }
 
 /**
- * The session's whole helper overhead: the server's two figures (per-message helpers and the
- * rolling diff, both priced by the catalog's estimateHelperOverheadUsd), so the client prices
- * nothing itself. The loaded window is priced here only when a
- * response carries no stats.
+ * The session's whole helper overhead: the server's figures (the per-message helpers and the rolling diff, each
+ * priced by the catalog's estimateHelperOverheadUsd), so the client prices nothing itself. The loaded window is priced
+ * here only when a response carries no stats.
  */
 export function sessionOverheadCost(sessionStats: SessionStats | null | undefined, messages: ChatMessage[], rollingDiffOverhead: OverheadEntry[]): number | null {
-  return sessionStats
-    ? addCosts(sessionStats.overheadCost, sessionStats.rollingDiffOverheadCost ?? null)
-    : sumOverheadCost(messages, rollingDiffOverhead);
+  if (!sessionStats) return sumOverheadCost(messages, rollingDiffOverhead);
+  const figures = [
+    sessionStats.overheadCost,
+    sessionStats.rollingDiffOverheadCost ?? null,
+  ];
+  return figures.reduce<number | null>((sum, figure) => addCosts(sum, figure), null);
 }
 
 export function addCosts(a: number | null, b: number | null): number | null {
@@ -63,4 +66,40 @@ export function describeSessionCostBasis(sessionModelSupportsCacheTtl: boolean, 
     ? `message cost at the session's current cache TTL (${CACHE_TTL_LABELS[cacheTtl]} — the per-turn TTL is not recorded, so changing the Cache dial re-prices history)`
     : "message cost from recorded usage";
   return `Estimate: ${messages}, plus helper overhead at standard rates (a helper's fast tier is not recorded; long-context tier by prompt size).`;
+}
+
+/** The server's count of calls with usage but no known price (absent from an older server: read as none). */
+export type UnpricedCounts = { unpricedTurnCount?: number; unpricedHelperCallCount?: number } | null | undefined;
+
+function unpricedPhrase(counts: UnpricedCounts): string {
+  const turns = counts?.unpricedTurnCount ?? 0;
+  const helpers = counts?.unpricedHelperCallCount ?? 0;
+  const parts = [
+    turns > 0 ? `${turns} ${turns === 1 ? "turn" : "turns"}` : "",
+    helpers > 0 ? `${helpers} helper ${helpers === 1 ? "call" : "calls"}` : "",
+  ].filter(Boolean);
+  return parts.join(" and ");
+}
+
+/** The two counts from the session stats, when the server sends them. */
+export function unpricedCountsOf(stats: object | null | undefined): UnpricedCounts {
+  const read = (key: string) => {
+    const value = stats ? (stats as Record<string, unknown>)[key] : undefined;
+    return typeof value === "number" ? value : 0;
+  };
+  return { unpricedTurnCount: read("unpricedTurnCount"), unpricedHelperCallCount: read("unpricedHelperCallCount") };
+}
+
+/** After the session's "~$" figure: how many calls it leaves out, or "" when none. */
+export function unpricedSuffix(counts: UnpricedCounts): string {
+  const phrase = unpricedPhrase(counts);
+  return phrase ? ` + ${phrase} unpriced` : "";
+}
+
+/** Added to the session figure's tooltip: what the left-out calls are, or "" when none. */
+export function describeUnpriced(counts: UnpricedCounts): string {
+  const phrase = unpricedPhrase(counts);
+  if (!phrase) return "";
+  const many = (counts?.unpricedTurnCount ?? 0) + (counts?.unpricedHelperCallCount ?? 0) > 1;
+  return ` ${phrase} ran on ${many ? "models" : "a model"} with no known price and ${many ? "are" : "is"} left out of the figure.`;
 }

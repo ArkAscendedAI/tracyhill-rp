@@ -26,6 +26,7 @@ export const lorebookEntryRevisions = sqliteTable("lorebook_entry_revisions", {
   // revisions captured before 0084 — revert leaves the current value for those.
   selectiveLogic: text("selective_logic"),
   scanDepth: integer("scan_depth"),
+  scanDepthOverride: integer("scan_depth_override"),
   position: text("position"),
   insertionOrder: integer("insertion_order"),
   probability: integer("probability"),

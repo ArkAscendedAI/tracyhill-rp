@@ -2,15 +2,20 @@ import { and, desc, eq, isNull, not, sql } from "drizzle-orm";
 
 import { sessions, type DatabaseClient } from "@tracyhill-rp/db";
 
+const byLastTurn = [desc(sql`coalesce(${sessions.lastMessageAt}, ${sessions.createdAt})`), desc(sessions.createdAt)];
+
 export class SessionRepository {
   constructor(private readonly db: DatabaseClient["db"]) {}
 
+  // The sidebar's order: the session with the newest turn first. Only a new message moves a session; renames, settings,
+  // folder moves and the workers' writes touch updated_at and leave the order alone. A session without a message yet
+  // ranks by when it was created.
   listForUser(userId: string) {
-    return this.db.select().from(sessions).where(eq(sessions.userId, userId)).orderBy(desc(sessions.updatedAt), desc(sessions.createdAt)).all();
+    return this.db.select().from(sessions).where(eq(sessions.userId, userId)).orderBy(...byLastTurn).all();
   }
 
   listActiveForUser(userId: string) {
-    return this.db.select().from(sessions).where(and(eq(sessions.userId, userId), isNull(sessions.deletedAt))).orderBy(desc(sessions.updatedAt), desc(sessions.createdAt)).all();
+    return this.db.select().from(sessions).where(and(eq(sessions.userId, userId), isNull(sessions.deletedAt))).orderBy(...byLastTurn).all();
   }
 
   listDeletedForUser(userId: string) {
@@ -26,9 +31,9 @@ export class SessionRepository {
 
   /** The campaign's most recently touched live session — the post-0077
    *  authority for campaign-scoped reads of per-session dials (embedding model
-   *  for manual lorebook writes, the coverage monitor, the reembed tool). Same
-   *  "newest by updated_at" rule workspaceService uses to clone dials onto a
-   *  new session. Deleted sessions are excluded. */
+   *  for manual lorebook writes and the coverage monitor). Same
+   *  "newest by updated_at" rule workspaceService uses to find the campaign's
+   *  session. Deleted sessions are excluded. */
   findNewestForCampaign(userId: string, campaignId: string) {
     return this.db.select({ id: sessions.id, contextOverridesJson: sessions.contextOverridesJson, updatedAt: sessions.updatedAt })
       .from(sessions)
@@ -94,7 +99,7 @@ export class SessionRepository {
   } as const;
 
   /**
-   * F (counters): decrement the kind's char counter by its threshold instead of
+   * Decrement the kind's char counter by its threshold instead of
    * zeroing it. Zeroing discarded the content that accumulated DURING the run
    * (the run only audited up to its start watermark), so a busy session could
    * starve the next enqueue. `MAX(0, chars - threshold)` preserves the overflow

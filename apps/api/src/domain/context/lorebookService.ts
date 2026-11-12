@@ -1,6 +1,6 @@
 import { DEFAULT_EMBEDDING_MODEL } from "@tracyhill-rp/model-catalog";
 import type { lorebookEntries, lorebookEntryRevisions } from "@tracyhill-rp/db";
-import { LOREBOOK_COMMENT_MAX_CHARS, LOREBOOK_MAX_KEYS, type CreateLorebookEntryRequest, type UpdateLorebookEntryRequest, type LorebookEntry, type LorebookEntrySummary, type LorebookListResponse, type LorebookSummaryListResponse, type LorebookBulkAction, type LorebookBulkResult, type LorebookImportResult, type LorebookExport, type LorebookExportFormat, type LorebookRevision, type LorebookRevertResponse, type LorebookDeletedListResponse, type CharacterCardImportResult, type MatchOptions, type SelectiveLogic, type LorebookPosition } from "@tracyhill-rp/contracts";
+import { LOREBOOK_COMMENT_MAX_CHARS, LOREBOOK_DEFAULT_SCAN_DEPTH, LOREBOOK_MAX_KEYS, THREADS_TAG, type CreateLorebookEntryRequest, type UpdateLorebookEntryRequest, type LorebookEntry, type LorebookEntrySummary, type LorebookListResponse, type LorebookSummaryListResponse, type LorebookBulkAction, type LorebookBulkResult, type LorebookImportResult, type LorebookExport, type LorebookExportFormat, type LorebookRevision, type LorebookRevertResponse, type LorebookDeletedListResponse, type CharacterCardImportResult, type MatchOptions, type SelectiveLogic, type LorebookPosition } from "@tracyhill-rp/contracts";
 
 import { createId } from "../../lib/ids";
 import { HttpError } from "../../lib/httpError";
@@ -12,7 +12,7 @@ import { estimateTokens } from "./lorebookTokenEstimator";
 import { importSillyTavernLorebook } from "./lorebookImporter";
 import { CharacterCardError, importCharacterCard } from "./characterCardImporter";
 import { buildLorebookExport } from "./lorebookExporter";
-import type { LorebookListOptions, LorebookRepository } from "./lorebookRepository";
+import { LorebookEntryChangedError, type LorebookListOptions, type LorebookRepository } from "./lorebookRepository";
 import type { LorebookRevisionRepository } from "./lorebookRevisionRepository";
 import type { LorebookEmbeddingRepository } from "./lorebookEmbeddingRepository";
 import type { EmbeddingService } from "./embeddingService";
@@ -22,6 +22,7 @@ import { resolveCampaignEmbedModel, type EmbedModelSessionSource } from "./embed
 import { normalizeKnownBy } from "./lorebookKnownBy";
 import { normalizeKeyList } from "./lorebookKeys";
 import { normalizeEntryTag } from "./lorebookTags";
+import { THREADS_TAG_MESSAGE, TRACKER_OWNED_MESSAGE, isThreadsTag, isTrackerOwned, trackerOwnedEntryIds } from "./trackerOwnership";
 
 const DEFAULT_EMBED_MODEL = DEFAULT_EMBEDDING_MODEL;
 
@@ -94,6 +95,9 @@ export class LorebookService {
   create(userId: string, campaignId: string, input: CreateLorebookEntryRequest): LorebookEntry {
     this.requireUser(userId);
     this.requireCampaign(userId, campaignId);
+    // `threads` is the tracker's: a row with it is frozen in the editors and
+    // the workers refuse it as a target.
+    if (isThreadsTag(input.tag)) throw new HttpError(400, THREADS_TAG_MESSAGE);
     const now = new Date().toISOString();
     const id = createId();
     this.lorebook.create({
@@ -110,6 +114,8 @@ export class LorebookService {
       keysSecondary: JSON.stringify(normalizeKeyList(input.keysSecondary).keys),
       selectiveLogic: input.selectiveLogic,
       scanDepth: input.scanDepth,
+      // A client without the switch means its own depth by a non-default number.
+      scanDepthOverride: (input.scanDepthOverride ?? input.scanDepth !== LOREBOOK_DEFAULT_SCAN_DEPTH) ? 1 : 0,
       position: input.position,
       insertionOrder: input.insertionOrder,
       probability: input.probability,
@@ -136,6 +142,14 @@ export class LorebookService {
     this.requireUser(userId);
     const existing = this.lorebook.findById(userId, entryId);
     if (!existing) throw new HttpError(404, "lorebook entry not found");
+    // The Thread Index and the entries its ledger lists are the tracker's to
+    // write (trackerOwnership.ts); a `threads` row outside the ledger is a stray
+    // and stays editable, though nothing can be tagged `threads` here.
+    if (isTrackerOwned(existing, trackerOwnedEntryIds(this.lorebook, userId, existing.campaignId))) throw new HttpError(409, TRACKER_OWNED_MESSAGE);
+    if (input.tag !== undefined && isThreadsTag(input.tag) && existing.tag !== THREADS_TAG) throw new HttpError(400, THREADS_TAG_MESSAGE);
+    // A client that says which version it loaded saves only onto that version (the repository's write checks it again
+    // inside its transaction, against a writer committing in between).
+    if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== existing.updatedAt) throw new LorebookEntryChangedError(entryId);
     const now = new Date().toISOString();
     const updates: Partial<typeof lorebookEntries.$inferInsert> = { updatedAt: now };
     if (input.name !== undefined) updates.name = input.name;
@@ -161,7 +175,13 @@ export class LorebookService {
     if (input.keys !== undefined) updates.keys = JSON.stringify(normalizeKeyList(input.keys).keys);
     if (input.keysSecondary !== undefined) updates.keysSecondary = JSON.stringify(normalizeKeyList(input.keysSecondary).keys);
     if (input.selectiveLogic !== undefined) updates.selectiveLogic = input.selectiveLogic;
-    if (input.scanDepth !== undefined) updates.scanDepth = input.scanDepth;
+    if (input.scanDepth !== undefined) {
+      updates.scanDepth = input.scanDepth;
+      // A client without the switch means its own depth by a changed number; an
+      // unchanged one (both clients send the whole entry back) changes nothing.
+      if (input.scanDepthOverride === undefined && input.scanDepth !== existing.scanDepth) updates.scanDepthOverride = 1;
+    }
+    if (input.scanDepthOverride !== undefined) updates.scanDepthOverride = input.scanDepthOverride ? 1 : 0;
     if (input.position !== undefined) updates.position = input.position;
     if (input.insertionOrder !== undefined) updates.insertionOrder = input.insertionOrder;
     if (input.probability !== undefined) updates.probability = input.probability;
@@ -175,7 +195,7 @@ export class LorebookService {
     if (input.delayUntilRecursion !== undefined) updates.delayUntilRecursion = input.delayUntilRecursion ? 1 : 0;
     if (input.knownBy !== undefined) updates.knownBy = storedKnownBy(input.knownBy);
     if (input.matchOptions !== undefined) updates.matchOptionsJson = input.matchOptions ? JSON.stringify(input.matchOptions) : null;
-    this.lorebook.update(userId, entryId, updates);
+    this.lorebook.update(userId, entryId, updates, { expectedUpdatedAt: input.expectedUpdatedAt });
     if (input.content !== undefined) {
       for (const model of this.resolveEmbedModels(userId, existing.campaignId)) this.embedEntry(userId, entryId, input.content, model, undefined, existing.campaignId);
     } else if (input.isEnabled === true && existing.isEnabled === 0) {
@@ -194,7 +214,9 @@ export class LorebookService {
     // Ownership check BEFORE cleanup: deleteForEntry/clearActivationStateForEntry
     // are entryId-only — without this, passing another user's entryId deleted
     // their embeddings + activation state while the entry row survived.
-    if (!this.lorebook.findById(userId, entryId)) throw new HttpError(404, "lorebook entry not found");
+    const existing = this.lorebook.findById(userId, entryId);
+    if (!existing) throw new HttpError(404, "lorebook entry not found");
+    if (isTrackerOwned(existing, trackerOwnedEntryIds(this.lorebook, userId, existing.campaignId))) throw new HttpError(409, TRACKER_OWNED_MESSAGE);
     this.lorebook.transact(() => {
       this.lorebook.remove(userId, entryId);
       this.embeddingRepo?.deleteForEntry(entryId);
@@ -213,12 +235,23 @@ export class LorebookService {
     this.requireUser(userId);
     this.requireCampaign(userId, campaignId);
     const warnings: string[] = [];
+    if (action.action === "retag" && isThreadsTag(action.tag)) throw new HttpError(400, THREADS_TAG_MESSAGE);
+    // The entries the thread tracker owns are left alone, whatever the verb,
+    // and the reply names them.
+    const owned = trackerOwnedEntryIds(this.lorebook, userId, campaignId);
+    const left = this.lorebook.findByIds(userId, action.entryIds, campaignId).filter((row) => isTrackerOwned(row, owned));
+    const entryIds = left.length > 0 ? action.entryIds.filter((id) => !left.some((row) => row.id === id)) : action.entryIds;
+    if (left.length > 0) {
+      const names = left.slice(0, 5).map((row) => `"${row.name}"`).join(", ") + (left.length > 5 ? ` +${left.length - 5} more` : "");
+      warnings.push(`${left.length} entr${left.length === 1 ? "y" : "ies"} the thread tracker owns left alone (it rewrites them from its ledger): ${names}`);
+    }
+    if (entryIds.length === 0) return { ok: true, warnings };
     switch (action.action) {
       case "enable": {
         // Rows that transition disabled → enabled get their vector,
         // stale-only, under the campaign's model — same reason as update().
-        const waking = this.lorebook.findByIds(userId, action.entryIds, campaignId).filter((e) => e.isEnabled === 0);
-        this.lorebook.bulkSetEnabled(userId, action.entryIds, true, campaignId);
+        const waking = this.lorebook.findByIds(userId, entryIds, campaignId).filter((e) => e.isEnabled === 0);
+        this.lorebook.bulkSetEnabled(userId, entryIds, true, campaignId);
         if (this.embeddingService && waking.length > 0) {
           const model = this.resolveCampaignEmbedModel(userId, campaignId);
           this.embeddingService.indexEntries(waking.map((e) => ({ id: e.id, userId: e.userId, content: e.content })), model, { staleOnly: true })
@@ -226,26 +259,26 @@ export class LorebookService {
         }
         break;
       }
-      case "disable": this.lorebook.bulkSetEnabled(userId, action.entryIds, false, campaignId); break;
+      case "disable": this.lorebook.bulkSetEnabled(userId, entryIds, false, campaignId); break;
       case "delete": {
         // Cleanup methods are entryId-only — restrict to ids the user owns IN THIS campaign.
-        const owned = this.lorebook.findByIds(userId, action.entryIds, campaignId).map(e => e.id);
+        const deletable = this.lorebook.findByIds(userId, entryIds, campaignId).map(e => e.id);
         this.lorebook.transact(() => {
-          for (const entryId of owned) {
+          for (const entryId of deletable) {
             this.embeddingRepo?.deleteForEntry(entryId);
             this.lorebook.clearActivationStateForEntry(entryId);
           }
-          this.lorebook.removeMany(userId, owned, campaignId);
+          this.lorebook.removeMany(userId, deletable, campaignId);
         });
         break;
       }
       // No/blank tag CLEARS the tag (null) — "" used to be stored and then
       // appeared in the tag picker.
-      case "retag": this.lorebook.bulkSetTag(userId, action.entryIds, action.tag?.trim() || null, campaignId); break;
+      case "retag": this.lorebook.bulkSetTag(userId, entryIds, action.tag?.trim() || null, campaignId); break;
       case "append_keys": {
         const keys = (action.keys ?? []).map((k) => k.trim()).filter(Boolean);
         if (keys.length === 0) throw new HttpError(400, "append_keys requires a non-empty keys array");
-        const { truncated } = this.lorebook.bulkAppendKeys(userId, action.entryIds, keys, campaignId);
+        const { truncated } = this.lorebook.bulkAppendKeys(userId, entryIds, keys, campaignId);
         if (truncated.length > 0) {
           // Not silent: the reply names every key left off, and the
           // events feed carries one row so the sweep's residue is visible even
@@ -263,7 +296,7 @@ export class LorebookService {
       }
       case "set_sticky": {
         if (action.sticky === undefined) throw new HttpError(400, "set_sticky requires a sticky value");
-        this.lorebook.bulkSetSticky(userId, action.entryIds, action.sticky, campaignId);
+        this.lorebook.bulkSetSticky(userId, entryIds, action.sticky, campaignId);
         break;
       }
     }
@@ -275,9 +308,9 @@ export class LorebookService {
     this.requireCampaign(userId, campaignId);
     if (format !== "sillytavern") throw new HttpError(400, "unsupported import format");
     const { createdIds, ...result } = importSillyTavernLorebook(this.lorebook, userId, campaignId, json);
-    // Index ONLY the rows this import created — re-indexing every enabled entry
-    // was a paid full re-embed of the campaign per import. Disabled
-    // imports are cold storage; the cold-inclusive reembed covers them.
+    // Index ONLY the rows this import created: re-indexing every enabled entry
+    // would be a paid full re-embed of the campaign per import. Disabled
+    // imports are cold storage; the re-embed after an embedding-model change covers them.
     if (this.embeddingService && createdIds.length > 0) {
       const created = this.lorebook.findByIds(userId, createdIds).filter((e) => e.isEnabled === 1);
       if (created.length > 0) {
@@ -397,6 +430,7 @@ export class LorebookService {
     const revision = this.revisions.findById(userId, revisionId);
     if (!revision || revision.entryId !== entryId || revision.sealed === 1) throw new HttpError(404, "revision not found");
     const existing = this.lorebook.findById(userId, entryId);
+    if (existing && isTrackerOwned(existing, trackerOwnedEntryIds(this.lorebook, userId, existing.campaignId))) throw new HttpError(409, TRACKER_OWNED_MESSAGE);
     const now = new Date().toISOString();
     const snapshot = {
       name: revision.name,
@@ -427,6 +461,8 @@ export class LorebookService {
         delayUntilRecursion: revision.delayUntilRecursion ?? 0,
         matchOptionsJson: revision.matchOptionsJson ?? null,
       } : {}),
+      // The scan-depth switch is captured since 0095; an older revision leaves the entry's current value.
+      ...(revision.scanDepthOverride != null ? { scanDepthOverride: revision.scanDepthOverride } : {}),
     };
 
     if (!existing) {
@@ -513,6 +549,7 @@ function toContract(row: typeof lorebookEntries.$inferSelect): LorebookEntry {
     // create/update, the importer maps) only ever store members of the enum.
     selectiveLogic: row.selectiveLogic as SelectiveLogic,
     scanDepth: row.scanDepth,
+    scanDepthOverride: row.scanDepthOverride === 1,
     position: row.position as LorebookPosition,
     insertionOrder: row.insertionOrder,
     probability: row.probability,
@@ -564,6 +601,7 @@ function revisionToContract(row: typeof lorebookEntryRevisions.$inferSelect): Lo
     // 0084 dials (null on pre-0084 revisions).
     selectiveLogic: row.selectiveLogic ?? null,
     scanDepth: row.scanDepth ?? null,
+    scanDepthOverride: row.scanDepthOverride == null ? null : row.scanDepthOverride === 1,
     position: row.position ?? null,
     insertionOrder: row.insertionOrder ?? null,
     probability: row.probability ?? null,

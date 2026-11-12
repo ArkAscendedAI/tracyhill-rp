@@ -39,8 +39,8 @@
   /* Role tokens for the literals base.css still spelled after the secondary palette above.
      Values are exactly the former literals — a palette change now reaches these
      surfaces through tokens.css instead of leaving them behind. */
-  --text-on-accent: #fff;            /* text on accent / purple / green / danger fills (buttons, badges) */
-  --text-on-accent-dark: #08111d;    /* default <button> text on the accent fill */
+  --text-on-accent: #fff;            /* text on the --purple-strong fill and the wizard's ready gradient; too light for the accent, purple, green and danger fills */
+  --text-on-accent-dark: #08111d;    /* text on the accent, purple and danger fills */
   --text-strong: #fff;               /* <strong> inside the transcript body */
   --text-body: #a0aab4;              /* transcript narration (.msg-body); dialogue (.dlg) uses --text so it stands out */
   --text-warm: #f0e6e4;              /* refusal explanation copy */
@@ -64,7 +64,7 @@
   --wizard-ready-grad-a: #5a3d88;
   --wizard-ready-grad-b: #8b5fc1;
   --wizard-ready-grad-a-hover: #6b48a0;
-  --wizard-ready-grad-b-hover: #a374d6;
+  --wizard-ready-grad-b-hover: #8d61c3;
   /* Code / diff palette (GitHub-dark): syntax tokens, coding-panel and transcript diffs. */
   --code-string: #a5d6ff;
   --code-keyword: #ff7b72;

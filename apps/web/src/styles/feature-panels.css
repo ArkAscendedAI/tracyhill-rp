@@ -42,7 +42,7 @@
 .ccp-rail-toggle:hover { border-color: var(--accent); color: var(--accent); }
 .ccp-rail-new {
   background: var(--accent);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border: none;
   border-radius: 6px;
   padding: 4px 12px;
@@ -90,6 +90,7 @@
 .ccp-rail-row.is-active .ccp-rail-row-btn { background: rgba(88, 166, 255, 0.16); color: var(--accent); }
 .ccp-rail-row.is-live .ccp-rail-row-btn { border-left: 2px solid var(--green, #3fb950); padding-left: 6px; }
 .ccp-rail-row-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ccp-rail-row-gone { color: var(--muted); font-style: italic; }
 .ccp-rail-row-rename {
   width: 100%;
   background: var(--surface);
@@ -294,7 +295,7 @@
   bottom: 16px;
   right: 16px;
   background: var(--accent);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border: none;
   border-radius: 18px;
   padding: 6px 14px;
@@ -383,7 +384,7 @@
 }
 .ccp-composer-send {
   background: var(--purple, #bc8cff);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border: none;
   padding: 0 18px;
   height: 36px;
@@ -395,7 +396,7 @@
 .ccp-composer-send:disabled { opacity: 0.4; cursor: default; }
 .ccp-composer-stop {
   background: var(--red, #f85149);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border: none;
   padding: 0 16px;
   height: 36px;
@@ -589,7 +590,7 @@
 .ccp-question-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
 .ccp-question-submit {
   background: var(--accent);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border: none;
   padding: 6px 18px;
   border-radius: 6px;
@@ -614,7 +615,7 @@
 }
 .ccp-plan-approve-btn {
   background: var(--green, #3fb950);
-  color: var(--text-on-accent);
+  color: var(--text-on-green);
   border: none;
   padding: 10px 24px;
   border-radius: 8px;
@@ -744,7 +745,7 @@
 .ccp-memory-dirty { color: var(--amber, #d29922); font-size: 10px; }
 .ccp-memory-save {
   background: var(--accent);
-  color: var(--text-on-accent);
+  color: var(--text-on-accent-dark);
   border: none;
   padding: 4px 14px;
   border-radius: 6px;
@@ -766,6 +767,9 @@
   min-height: 0;
 }
 .ccp-memory-textarea:focus { outline: none; border-color: var(--accent); }
+.ccp-memory-conflict { display: flex; flex-direction: column; gap: 6px; }
+.ccp-memory-conflict-actions { display: flex; gap: 8px; }
+.ccp-memory-current { color: var(--muted); }
 .ccp-subagent { margin: 6px 0 6px 14px; border-left: 2px solid rgba(188, 140, 255, 0.35); padding-left: 12px; }
 .ccp-compact-marker { max-width: 820px; margin: 16px auto; display: flex; align-items: center; justify-content: center; }
 .ccp-compact-marker span { font-size: 11.5px; color: var(--muted); font-family: var(--font-mono); border: 1px dashed var(--surface-border); border-radius: 999px; padding: 3px 14px; }
@@ -847,7 +851,7 @@
 .ccp-shortcuts-table td { padding: 4px 8px; color: var(--text); }
 .ccp-shortcuts-key { white-space: nowrap; width: 130px; }
 .ccp-shortcuts kbd { background: var(--bg); border: 1px solid var(--surface-border); border-radius: 4px; padding: 1px 6px; font-family: var(--font-mono); font-size: 11px; color: var(--accent); }
-.ccp-shortcuts-close { margin-top: 14px; background: var(--accent); color: var(--text-on-accent); border: none; border-radius: 6px; padding: 6px 16px; cursor: pointer; font-size: 12px; }
+.ccp-shortcuts-close { margin-top: 14px; background: var(--accent); color: var(--text-on-accent-dark); border: none; border-radius: 6px; padding: 6px 16px; cursor: pointer; font-size: 12px; }
 .ccp-todos { border: 1px solid var(--surface-border); border-radius: 8px; background: rgba(255, 255, 255, 0.02); margin: 2px 0; font-family: var(--font-mono); }
 .ccp-todos-head { display: flex; align-items: center; gap: 8px; width: 100%; background: none; border: none; color: var(--text); padding: 6px 10px; cursor: pointer; font-size: 12.5px; text-align: left; }
 .ccp-todos-caret { color: var(--text2); width: 10px; flex-shrink: 0; }

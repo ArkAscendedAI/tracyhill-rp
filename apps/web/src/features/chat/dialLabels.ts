@@ -1,8 +1,7 @@
 import type { ChatModel } from "@tracyhill-rp/model-catalog";
 
 // Wording for two capability-driven labels.
-// Derived from catalog flags only — never from a provider name (the standing
-// rule: "Use model capabilities … not provider allowlists").
+// Derived from catalog flags only, never from a provider name.
 
 /**
  * The disabled Thinking control shown for `thinkingAlwaysOn` entries. Only

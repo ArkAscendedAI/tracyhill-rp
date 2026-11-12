@@ -1,3 +1,4 @@
+import { CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS } from "@tracyhill-rp/contracts";
 import type { AuditFinding, AuditFindingsResponse, AuditFindingStatus, CampaignAuditReport, CampaignAuditStatusResponse, EnqueueCampaignAuditRequest, PipelineRunStatus, SubmitAuditRulingsRequest } from "@tracyhill-rp/contracts";
 
 import { createId } from "../../lib/ids";
@@ -70,7 +71,7 @@ export class CampaignAuditService {
     if (this.runs.hasQueuedOrRunningByKindAndCampaign("campaign_audit", campaignId)) {
       throw new HttpError(409, "a campaign audit is already queued or running for this campaign");
     }
-    // Engine dials are per-session overrides (world-tick lesson): resolve
+    // Engine dials are per-session overrides: resolve
     // through the launching session when one is given.
     const session = req.sessionId ? this.sessions.findById(userId, req.sessionId) : null;
     if (req.sessionId && (!session || session.campaignId !== campaignId)) {
@@ -98,7 +99,7 @@ export class CampaignAuditService {
       auditModel: modelId,
       embeddingModel: this.embeddingModelFor(userId, campaignId, session, settings),
       workerEffort: settings?.workerEffort ?? "model-max",
-      openaiFastMode: settings?.openaiFastModeEnabled ?? false,
+      openaiFastMode: settings?.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled,
       auto: false,
     };
     // Resume-from-failed seed: if the most-recent audit FAILED within 6h at the
@@ -216,7 +217,7 @@ export class CampaignAuditService {
           auditModel: settings?.auditModel ?? "claude-opus-4-6-bridge",
           embeddingModel: this.embeddingModelFor(userId, campaignId, session, settings),
           workerEffort: settings?.workerEffort ?? "model-max",
-          openaiFastMode: settings?.openaiFastModeEnabled ?? false,
+          openaiFastMode: settings?.openaiFastModeEnabled ?? CONTEXT_SETTINGS_EFFECTIVE_DEFAULTS.openaiFastModeEnabled,
           findingIds: ids,
         }),
         requestedAt: now, updatedAt: now,

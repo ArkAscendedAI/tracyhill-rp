@@ -8,11 +8,9 @@ import { AuditFindingRepository } from "./auditFindingRepository";
 
 import type { SystemEventSource } from "../system/systemEvents";
 
-// The retired campaign_review detailsJson shape (`steps`/`review`, watermark
-// keys, `models`) is gone from the wire (2026-09-02): no live kind ever wrote
-// it, and its last reader (the Android PipelineModels) dropped it. Run details
-// are per-kind JSON owned by the workers; the API passes `details_json` through
-// opaquely (cancel keeps it, the audit/recap status routes parse their own).
+// Run details are per-kind JSON owned by the workers; the API passes
+// `details_json` through opaquely (cancel keeps it, the audit/recap status
+// routes parse their own).
 export class PipelineRunRepository {
   constructor(private readonly db: DatabaseClient["db"]) {}
 
@@ -62,10 +60,26 @@ export class PipelineRunRepository {
       .get();
   }
 
+  /** The newest run of this kind that settled its automatic trigger: completed, or failed with an error that would
+   *  repeat (the worker stamps `settlesTrigger` on such a failure; a transient failure leaves the trigger armed). */
+  findLatestSettledByKindAndCampaign(kind: string, campaignId: string, detailsField?: { path: string; value: string }) {
+    const conditions = [
+      eq(pipelineRuns.kind, kind), eq(pipelineRuns.campaignId, campaignId),
+      or(eq(pipelineRuns.status, "completed"), and(eq(pipelineRuns.status, "failed"), sql`json_extract(${pipelineRuns.detailsJson}, '$.settlesTrigger') = 1`)),
+    ];
+    if (detailsField) {
+      conditions.push(sql`json_extract(${pipelineRuns.detailsJson}, ${detailsField.path}) = ${detailsField.value}`);
+    }
+    return this.db.select().from(pipelineRuns)
+      .where(and(...conditions))
+      .orderBy(desc(pipelineRuns.completedAt))
+      .get();
+  }
+
   listActiveForUser(userId: string) {
     // "Active" = queued/running only. The old completed-unapproved clause was
     // the campaign-review approve-nudge; with the approval surface sunset those
-    // rows (including historical ones still in prod) would linger in the
+    // rows (historical ones included) would linger in the
     // activity bar forever with no possible action. (The `approved_at IS NULL`
     // guard went with it — a queued/running row is never approved.)
     return this.db.select().from(pipelineRuns)
@@ -120,7 +134,7 @@ export class PipelineRunRepository {
     // This condition decides ELIGIBILITY, not concurrency.
     // Execution is serial per campaign lane: PipelineWorker.drainLane awaits one
     // runNext(lane, campaignId) at a time behind its drainingLanes guard, one
-    // worker per process, and production runs a single worker process. What the
+    // worker per process, and a deployment runs a single worker process. What the
     // CASE below waives is the per-campaign lock: the fast auto kinds listed first
     // are eligible even while another run of their campaign is `running` (the
     // slow-lane audit, or a run held by another process); the retired
@@ -290,12 +304,11 @@ export class PipelineRunRepository {
   }
 
   /**
-   * Process-level liveness (2026-09-27): the worker's main loop refreshes every
+   * Process-level liveness: the worker's main loop refreshes every
    * run it is executing on each heartbeat, so a live run can never look stale
-   * to the 60-min sweep however its own stage beats fare. A campaign audit was
-   * once reaped at 82 min while the worker loop was demonstrably
-   * alive: its per-call beats ran on the audit's own connection and every
-   * failure was swallowed. Only `running` rows move; returns how many did.
+   * to the 60-min sweep however its own stage beats fare (a long run's own
+   * beats can fail without the run noticing). Only `running` rows move;
+   * returns how many did.
    */
   touchRunning(runIds: readonly string[], nowIso: string = new Date().toISOString()): number {
     if (runIds.length === 0) return 0;
@@ -331,13 +344,15 @@ export class PipelineRunRepository {
     return orphans;
   }
 
-  listCompletedRollingDiffsForSession(userId: string, sessionId: string) {
+  /** The session's finished rolling diffs, the ones that failed or were canceled included: a run that stops after its
+   *  model calls still records their usage in its details, and that usage was paid for. */
+  listRollingDiffUsageForSession(userId: string, sessionId: string) {
     return this.db.select().from(pipelineRuns)
       .where(and(
         eq(pipelineRuns.userId, userId),
         eq(pipelineRuns.sessionId, sessionId),
         eq(pipelineRuns.kind, "rolling_diff"),
-        eq(pipelineRuns.status, "completed"),
+        inArray(pipelineRuns.status, ["completed", "failed", "canceled"]),
       ))
       .all();
   }

@@ -1,6 +1,7 @@
 import type { RequestHandler } from "express";
 
 import type { UserRepository } from "../../domain/users/userRepository";
+import { setAccountRole } from "../auditContext";
 
 export function createRequireAdmin(users: UserRepository): RequestHandler {
   return (req, res, next) => {
@@ -18,6 +19,7 @@ export function createRequireAdmin(users: UserRepository): RequestHandler {
       res.status(403).json({ error: "admin required" });
       return;
     }
+    setAccountRole(res, user.role);
     next();
   };
 }

@@ -19,3 +19,13 @@ export function ackButtonLabel(tab: SystemEventClass, shownCount: number, total:
   if (shownCount < total) return tab === "alert" ? `Acknowledge the ${shownCount} shown` : `Mark the ${shownCount} shown read`;
   return tab === "alert" ? "Acknowledge alerts" : "Mark notices read";
 }
+
+/** Sources whose stored name does not read as words. */
+const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  contest: "contested actions",
+};
+
+/** The heading an event's source shows under: its label, else the stored name with underscores as spaces. */
+export function systemEventSourceLabel(source: string): string {
+  return SOURCE_LABELS[source] ?? source.replace(/_/g, " ");
+}

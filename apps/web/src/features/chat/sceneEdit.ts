@@ -1,6 +1,7 @@
 // The Edit-scene form on a scene divider: its fields, the edit it sends and what it does once the save returns.
 
 import { SCENE_EDIT_LIMITS, formatCount } from "./chatInputLimits";
+import { splitOutsideParentheses } from "./sceneNames";
 
 export type SceneEditPayload = { location?: string; present?: string[]; presentUnaware?: string[]; reason?: string | null; date?: string | null; time?: string | null };
 
@@ -26,7 +27,8 @@ export function sceneEditFields(scene: SceneEditScene): SceneEditFields {
 
 /** The edit Save sends: only the fields that differ from the stored scene. */
 export function sceneEditPayload(fields: SceneEditFields, scene: SceneEditScene): SceneEditPayload {
-  const splitList = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+  // A name's note may hold a comma ("Serena (Cell 6, behind glass)"): split as the server does.
+  const splitList = (s: string) => splitOutsideParentheses(s).map((x) => x.trim()).filter(Boolean);
   return {
     location: fields.location.trim() !== scene.location ? fields.location.trim() : undefined,
     present: fields.present !== scene.present.join(", ") ? splitList(fields.present) : undefined,

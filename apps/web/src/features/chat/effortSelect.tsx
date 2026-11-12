@@ -7,9 +7,10 @@ import { composerEffortOnWire, type ChatModel, type EffortLevel } from "@tracyhi
 // the provider-runtime tests), says when that differs from the saved value, and
 // leaves the saved value alone until the user picks another.
 //
-// Google effort models (Gemini 3.x) cannot turn
+// Google effort models (Gemini 3.x, Gemini 4 Argon) cannot turn
 // thinking off. Thinking mode "off" runs their lowest level and forwards the session temperature
-// (provider-runtime buildGeminiGenerationConfig). The web never writes "off" for them, but a
+// to a model that keeps the dial (provider-runtime buildGeminiGenerationConfig; the 3.x Flash models
+// and Argon have none, so their texts leave the temperature out). The web never writes "off" for them, but a
 // session can hold it (an API or Android PATCH, a campaign part cloned from such a session), and
 // then nothing on the web turned thinking back on: the select showed the lowest level and a pick
 // saved only `effort`, which the runtime ignores while thinking is off. In that state the select
@@ -40,7 +41,13 @@ export type EffortSelectState = {
 /** The select's value for the Gemini 3.x thinking-off entry. */
 export const EFFORT_OFF_VALUE = "off";
 const OFF_LABEL = "Off (lowest level)";
-const OFF_TITLE = "Turns thinking off. This model then runs its lowest level and uses the session temperature.";
+
+/** What the Off entry does; the temperature is named only for a model that uses it. */
+function offTitle(model: ChatModel): string {
+  return model.supportsTemperature === false
+    ? "Turns thinking off. This model then runs its lowest level."
+    : "Turns thinking off. This model then runs its lowest level and uses the session temperature.";
+}
 
 /** Gemini 3.x: thinking cannot be disabled; "off" runs the lowest level and is the only mode that honours temperature. */
 function geminiThinkingChoice(model: ChatModel): boolean {
@@ -65,7 +72,9 @@ export function effortSelectState(model: ChatModel, saved: EffortLevel | null | 
       value: EFFORT_OFF_VALUE,
       placeholder: null,
       offChoice,
-      title: `Thinking is off for this session. This model cannot turn thinking off, so it runs its lowest level (${effortLabel(runs ?? "low")}) and uses the session temperature. Pick a level to turn thinking on. The model then runs at temperature 1.`,
+      title: model.supportsTemperature === false
+        ? `Thinking is off for this session. This model cannot turn thinking off, so it runs its lowest level (${effortLabel(runs ?? "low")}). Pick a level to turn thinking on.`
+        : `Thinking is off for this session. This model cannot turn thinking off, so it runs its lowest level (${effortLabel(runs ?? "low")}) and uses the session temperature. Pick a level to turn thinking on. The model then runs at temperature 1.`,
     };
   }
   const placeholder = runs === null ? { value: "", label: "Provider default" } : options.includes(runs) ? null : { value: runs, label: effortLabel(runs) };
@@ -88,7 +97,7 @@ export function EffortSelect({ model, saved, thinkingMode, ariaLabel, disabled, 
   return (
     <select aria-label={ariaLabel} value={state.value} title={state.title} disabled={disabled} onChange={(event) => onChange(effortChangeSettings(model, thinkingMode, event.target.value))}>
       {state.placeholder ? <option value={state.placeholder.value} disabled>{state.placeholder.label}</option> : null}
-      {state.offChoice ? <option value={EFFORT_OFF_VALUE} title={OFF_TITLE}>{OFF_LABEL}</option> : null}
+      {state.offChoice ? <option value={EFFORT_OFF_VALUE} title={offTitle(model)}>{OFF_LABEL}</option> : null}
       {state.options.map((effort) => <option key={effort} value={effort}>{effortLabel(effort)}</option>)}
     </select>
   );

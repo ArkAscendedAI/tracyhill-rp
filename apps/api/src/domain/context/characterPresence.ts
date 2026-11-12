@@ -1,13 +1,13 @@
-// Presence resolution (2026-09-29, the scene-present over-match).
+// Presence resolution.
 //
 // A scene lists who is present by name. Two consumers need to know which `characters` entries ARE those people:
 // the engine's scene-present guarantee (the person's own core is forced into context) and the rolling diff's
-// coverage contract (the entries it must show in full and account for). Both used a loose matcher that also
-// accepted an entry whose annotation mentions the person ("Petra Kesh — Corin Vale's … Source"), an entry that
+// coverage contract (the entries it must show in full and account for). A loose matcher would also
+// accept an entry whose annotation mentions the person ("Petra Kesh — Corin Vale's … Source"), an entry that
 // carries the person's name as a retrieval key (Doran Ash keyed "Bram Ryder"), and an entry whose key is
-// part of the name (Mara's "ryder" for a present "Nessa Ryder"). Measured on 2026-09-29 across two long campaigns:
-// those made up every one of the 74 non-identity matches, and about 45 % of the
-// forced-entry tokens. An entry about someone else keeps competing on its keys; it just is not that person.
+// part of the name (Mara's "ryder" for a present "Nessa Ryder"), and on a long campaign such matches can take
+// close to half of the forced-entry tokens. An entry about someone else keeps competing on its keys; it just is
+// not that person.
 //
 // Identities: entries sharing a base name (a core and its aspect entries) are one person, and so are names that nest
 // without ambiguity ("Aldric Hale" in "Aldric Doran Hale"; "The Mayor", "Mayor Thorne" and "Mayor Ryn Thorne
@@ -101,7 +101,8 @@ export interface CharacterIdentity {
   entries: IdentityEntry[];
 }
 
-/** Most entries a genuinely ambiguous partial name may load (two Petras load both; ten Corins load none). */
+/** Most people a genuinely ambiguous partial name may load, each with all of their entries (two Petras load both; ten
+ *  Corins load none). */
 export const PRESENCE_MAX_AMBIGUOUS = 3;
 /** Partial names match identities of at most this many name tokens ("What Kesh Knows About Corin Vale" is a
  *  description, not a name). */
@@ -177,6 +178,10 @@ export function presentNoteMembers(raw: string): string[] {
   return out;
 }
 
+/** A quoted nickname inside a name. An apostrophe between two letters is part of the word ("D'Arcy O'Neil",
+ *  "Gran's Girl"), never a quote mark: the opening quote has no letter before it, the closing one no letter after. */
+const QUOTED_NICKNAME = /(?<!\p{L})["“'‘]((?:[^"”'’]|(?<=\p{L})['’](?=\p{L})){2,30}?)["”'’](?!\p{L})/gu;
+
 /** The names an entry is: its base (before the first " — "), without parentheticals or quotes, and the aliases
  *  written into the name. A quoted nickname and either side of a slash always count; when a quoted nickname leaves at
  *  most one word behind ("Unidentified “Stranger”", `"Big Ryn"`), the base keeps it. A parenthetical or an
@@ -196,11 +201,11 @@ export function entryIdentityNames(name: string, keys: readonly string[] = []): 
   }
   // "Nessa 'Gran' Ryder": the quoted nickname is an alias, and the base is the name without it.
   let unquoted = base0, withNickname = base0, quoted = 0;
-  for (const m of base0.matchAll(/["“'‘]([^"”'’]{2,30})["”'’]/g)) {
+  for (const m of base0.matchAll(QUOTED_NICKNAME)) {
     if (!/^\p{Lu}/u.test(m[1]!)) continue;
     aliases.push(m[1]!.trim());
     unquoted = unquoted.replace(m[0], " ");
-    withNickname = withNickname.replace(m[0], ` ${m[1]} `);
+    withNickname = withNickname.replace(m[0], () => ` ${m[1]} `);
     quoted++;
   }
   let base = clean(unquoted);
@@ -566,8 +571,9 @@ export class PresenceResolver {
    *  order. A mention inside another person's own name belongs to that person: "Thorne" inside "Ryn Thorne" is Ryn,
    *  not every Thorne; a bare "Thorne" is every Thorne who carries the surname. A mention inside a player-character
    *  name ("Corin" in "Corin Vale") is the PC's. A possessive topic entry's name ("Mara's Known Languages") never
-   *  takes a mention from the person it is about. */
-  appearedIn(text: string): string[] {
+   *  takes a mention from the person it is about. `counts` receives each mentioned entry's number of mentions and
+   *  `firsts` the offset of its first one. */
+  appearedIn(text: string, counts?: Map<string, number>, firsts?: Map<string, number>): string[] {
     if (!text) return [];
     const index = this.indexFor(text);
     const ownNameSpans: Span[] = [];
@@ -607,14 +613,43 @@ export class PresenceResolver {
     const out: string[] = [];
     for (const identity of this.identities) {
       for (const entry of identity.entries) {
-        const mentioned = this.entrySelfNames(identity, entry).some((name) => {
+        const spans: Array<{ start: number; end: number }> = [];
+        for (const name of this.entrySelfNames(identity, entry)) {
           const key = name.toLowerCase();
-          return index.wholeWordStarts(key, false).some((start) => !shadowed({ identity, start, end: start + key.length }));
-        });
-        if (mentioned) out.push(entry.id);
+          for (const start of index.wholeWordStarts(key, false)) if (!shadowed({ identity, start, end: start + key.length })) spans.push({ start, end: start + key.length });
+        }
+        // One mention per stretch of text: "Ryn Thorne" holds both "Ryn Thorne" and "Thorne" and counts once.
+        spans.sort((a, b) => a.start - b.start || b.end - a.end);
+        let hits = 0, reach = -1;
+        for (const span of spans) {
+          if (span.start >= reach) hits++;
+          reach = Math.max(reach, span.end);
+        }
+        if (hits > 0) {
+          out.push(entry.id);
+          counts?.set(entry.id, hits);
+          firsts?.set(entry.id, spans[0]!.start);
+        }
       }
     }
     return out;
+  }
+
+  /** How often each mentioned entry's own names occur in `text`, counted the way `appearedIn` matches them: the
+   *  rolling diff ranks characters who are only named in its window by this count, so the person a scene talks
+   *  about outranks one it mentions in passing. */
+  mentionCounts(text: string): Map<string, number> {
+    const counts = new Map<string, number>();
+    this.appearedIn(text, counts);
+    return counts;
+  }
+
+  /** Where a text first mentions each entry it mentions (the character offset of the first mention `appearedIn`
+   *  counts): the present-character cap puts the people the player's turn names first in that order. */
+  firstMentions(text: string): Map<string, number> {
+    const firsts = new Map<string, number>();
+    this.appearedIn(text, undefined, firsts);
+    return firsts;
   }
 }
 

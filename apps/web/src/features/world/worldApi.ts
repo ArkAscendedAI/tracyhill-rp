@@ -10,7 +10,6 @@ export function getDramatistLog(campaignId: string) {
   return apiFetch<DramatistLogResponse>(`/api/world/campaigns/${campaignId}/dramatist-log`);
 }
 
-
 export function getAdversarialState(campaignId: string) {
   return apiFetch<AdversarialInspectResponse>(`/api/world/campaigns/${campaignId}/adversarial`);
 }

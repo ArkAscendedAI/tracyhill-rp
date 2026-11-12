@@ -2,11 +2,12 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createUserScopedCacheWriter } from "../auth/authCache";
 
-import { contextSettingsSchema, enqueueWizardRunRequestSchema, updateWizardTemplatesRequestSchema, type CampaignsListResponse } from "@tracyhill-rp/contracts";
+import { WIZARD_DEFAULT_EFFORT, contextSettingsSchema, enqueueWizardRunRequestSchema, findNonCanonicalStrippedLines, sectionAPlayerCharacterName, updateWizardTemplatesRequestSchema, type CampaignsListResponse } from "@tracyhill-rp/contracts";
 
 import { DiffView } from "../../shared/ui/DiffView";
 import { resolveWizardTemplateSeed } from "./wizardTemplateDraft";
-import { planCampaignSave } from "./campaignSave";
+import { campaignPromptTooLong, campaignsWithConflictRow, planCampaignSave, promptReseedDecision, promptSeedOf, type CampaignPromptSeed } from "./campaignSave";
+import { ApiError } from "../../shared/api/client";
 import { NumericInput } from "../../shared/ui/NumericInput";
 import { QueryError } from "../../shared/ui/QueryError";
 import { overLimitMessage } from "../../shared/text/lengthCap";
@@ -18,12 +19,13 @@ import { cancelPipelineRun, getPipelineRuns } from "../pipeline/pipelineApi";
 import { CampaignAuditDialog } from "../pipeline/CampaignAuditDialog";
 import { CancelRunDialog } from "../pipeline/CancelRun";
 import { formatPipelineStatus, type CancelRunTarget } from "../pipeline/pipelineUtils";
-import { approveWizardRun, cancelWizardRun, dismissWizardRun, enqueueWizardRun, getWizardRuns, getWizardTemplates, retryWizardRun, updateWizardTemplates } from "../wizard/wizardApi";
+import { approveWizardRun, cancelWizardRun, dismissWizardRun, enqueueWizardRun, getWizardRuns, getWizardTemplates, resetWizardTemplates, retryWizardRun, updateWizardTemplates } from "../wizard/wizardApi";
 import { WizardReviewDialog } from "../wizard/WizardReviewDialog";
 import { CancelWizardDialog } from "../wizard/CancelWizardDialog";
+import { rerunDiscardsSentence, reviewDraftStore } from "../wizard/reviewDraftStore";
+import { seedReviewDrafts } from "../wizard/wizardReviewDraft";
 import { cancelWizardTargetOf, formatWizardStatus, type CancelWizardTarget } from "../wizard/wizardUtils";
 import { startSessionFromCampaign } from "../workspace/workspaceApi";
-import { flattenFolderOptions } from "../workspace/folderTree";
 import { useWorkspaceState } from "../workspace/useWorkspaceState";
 import { useCampaigns } from "./useCampaigns";
 import { Icon } from "../../shared/ui/Icon";
@@ -61,8 +63,6 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
     queryFn: getProviderKeys,
     enabled: open,
   });
-  const availableFolders = workspace.data?.folders ?? [];
-  const availableFolderOptions = flattenFolderOptions(availableFolders);
   const availableChatModels = buildAvailableChatModels(providerConfig.data);
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
   // Deleting a campaign also deletes its lorebook — confirm in-app.
@@ -72,14 +72,19 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
   const [topTab, setTopTab] = useState<"campaigns" | "wizard">("campaigns");
   const [editorTab, setEditorTab] = useState<"system" | "pipeline" | "history">("system");
   const [newName, setNewName] = useState("");
-  const [newFolderId, setNewFolderId] = useState("root");
   const [newVersion, setNewVersion] = useState(0);
   const [editingCampaignId, setEditingCampaignId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
-  const [editingFolderId, setEditingFolderId] = useState("root");
   const [editingVersion, setEditingVersion] = useState(0);
   const [editingInitialVersion, setEditingInitialVersion] = useState(0);
   const [editingSystemPrompt, setEditingSystemPrompt] = useState("");
+  // The prompt (and its hash) the editor was filled from: a Save sends the prompt only when the draft differs from it,
+  // with the hash as its precondition.
+  const [editingSeed, setEditingSeed] = useState<CampaignPromptSeed | null>(null);
+  // What the last restore says beyond its result (the player character section kept as it is).
+  const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
+  // Reset to the default example prompt asks first.
+  const [confirmTemplateReset, setConfirmTemplateReset] = useState(false);
   const [wizardExampleSystemPrompt, setWizardExampleSystemPrompt] = useState("");
   // The server text the textarea was last seeded from, and whether a refetch
   // saw a different server value under an unsaved edit.
@@ -101,7 +106,7 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
   // campaign rows. Holds the campaign the user clicked while the current one is dirty.
   const [pendingSwitchCampaign, setPendingSwitchCampaign] = useState<CampaignsListResponse["campaigns"][number] | null>(null);
   // A History restore requested while the editor holds unsaved edits, awaiting the in-app confirm.
-  const [pendingRestore, setPendingRestore] = useState<{ campaignId: string; version: number; archiveId: string | null } | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{ campaignId: string; version: number; archiveId: string | null; expectedHash: string | null } | null>(null);
 
   const wizardTemplates = useQuery({
     queryKey: ["wizard-templates"],
@@ -150,33 +155,62 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
   const setCampaignState = (next: CampaignsListResponse) => {
     cacheUserQuery(["campaigns"], next);
   };
+  // A refused save or restore (409) answers with the campaign as it is now; without it, the list is read again.
+  const takeConflictCampaign = (error: ApiError) => {
+    const next = campaignsWithConflictRow(queryClient.getQueryData<CampaignsListResponse>(["campaigns"]), error);
+    if (next) setCampaignState(next);
+    else void queryClient.invalidateQueries({ queryKey: ["campaigns"] });
+  };
 
   const createCampaignMutation = useMutation({
     mutationFn: createCampaign,
     onSuccess: setCampaignState,
   });
   const updateCampaignMutation = useMutation({
-    mutationFn: ({ campaignId, payload }: { campaignId: string; payload: Parameters<typeof updateCampaign>[1] }) => updateCampaign(campaignId, payload),
-    onSuccess: setCampaignState,
+    meta: { inlineError: true },
+    mutationFn: ({ campaignId, payload }: { campaignId: string; payload: Parameters<typeof updateCampaign>[1]; renamed: boolean }) => updateCampaign(campaignId, payload),
+    onSuccess: (next, { renamed }) => {
+      setCampaignState(next);
+      // A rename renames the campaign's session too, so the sidebar reads the sessions again.
+      if (renamed) void queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
+    },
   });
   const deleteCampaignMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: deleteCampaign,
-    onSuccess: setCampaignState,
+    onSuccess: (next, campaignId) => {
+      setCampaignState(next);
+      // The delete takes the campaign off its session too: the sidebar reads the sessions again, and the deleted
+      // campaign's own reads go.
+      void queryClient.invalidateQueries({ queryKey: ["workspace-state"] });
+      for (const key of ["campaign-versions", "pipeline-runs", "campaign-perspective"]) queryClient.removeQueries({ queryKey: [key, campaignId] });
+    },
     onError: (nextError) => setError(nextError instanceof Error ? nextError.message : "campaign delete failed"),
   });
   const restoreVersionMutation = useMutation({
-    mutationFn: ({ campaignId, version, archiveId }: { campaignId: string; version: number; archiveId: string | null }) => restoreCampaignVersion(campaignId, version, archiveId),
+    meta: { inlineError: true },
+    mutationFn: ({ campaignId, version, archiveId, expectedHash }: { campaignId: string; version: number; archiveId: string | null; expectedHash: string | null }) => restoreCampaignVersion(campaignId, version, archiveId, expectedHash),
     onSuccess: (next, variables) => {
       setCampaignState(next);
       void queryClient.invalidateQueries({ queryKey: ["campaign-versions", variables.campaignId] });
+      void queryClient.invalidateQueries({ queryKey: ["campaign-perspective", variables.campaignId] });
       // Re-seed the open editor — its fields kept the PRE-restore values, so a
       // subsequent Save silently clobbered the restore.
       const updated = next.campaigns.find((entry) => entry.id === variables.campaignId);
       if (updated && editingCampaignId === variables.campaignId) selectCampaign(updated);
+      setRestoreNotice(next.sectionAKept ? "The player character section was kept as it is now." : null);
     },
-    onError: (nextError) => setError(nextError instanceof Error ? nextError.message : "version restore failed"),
+    onError: (nextError, variables) => {
+      setError(nextError instanceof Error ? nextError.message : "version restore failed");
+      // Refused because the prompt changed since the history was read: read both again.
+      if (nextError instanceof ApiError && nextError.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: ["campaign-versions", variables.campaignId] });
+        takeConflictCampaign(nextError);
+      }
+    },
   });
   const startSessionMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: startSessionFromCampaign,
     onSuccess: (next) => {
       cacheUserQuery(["workspace-state"], next);
@@ -184,6 +218,7 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
     onError: (nextError) => setError(nextError instanceof Error ? nextError.message : "start session failed"),
   });
   const cancelPipelineMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: ({ campaignId, runId }: { campaignId: string; runId: string }) => cancelPipelineRun(campaignId, runId),
     onSuccess: (next) => {
       cacheUserQuery(["pipeline-runs", next.campaignId], next);
@@ -192,9 +227,28 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
     onError: (nextError) => setError(nextError instanceof Error ? nextError.message : "pipeline cancel failed"),
   });
   const updateWizardTemplatesMutation = useMutation({
+    meta: { inlineError: true },
     mutationFn: updateWizardTemplates,
     onSuccess: (next) => {
       cacheUserQuery(["wizard-templates"], next);
+    },
+  });
+  const resetWizardTemplatesMutation = useMutation({
+    meta: { inlineError: true },
+    mutationFn: resetWizardTemplates,
+    onSuccess: (next) => {
+      cacheUserQuery(["wizard-templates"], next);
+      const incoming = next.templates.exampleSystemPrompt;
+      setWizardExampleSystemPrompt(incoming);
+      setWizardTemplateSeed(incoming);
+      setWizardTemplateServerChanged(false);
+      setConfirmTemplateReset(false);
+    },
+    onError: (nextError) => {
+      setConfirmTemplateReset(false);
+      setError(nextError instanceof ApiError && nextError.status === 404
+        ? "This server cannot reset the template yet."
+        : nextError instanceof Error ? nextError.message : "wizard template reset failed");
     },
   });
   const enqueueWizardMutation = useMutation({
@@ -241,6 +295,7 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
     || startSessionMutation.isPending
     || cancelPipelineMutation.isPending
     || updateWizardTemplatesMutation.isPending
+    || resetWizardTemplatesMutation.isPending
     || enqueueWizardMutation.isPending
     || approveWizardMutation.isPending
     || retryWizardMutation.isPending
@@ -256,12 +311,29 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
     setSelectedCampaignId(campaign.id);
     setEditingCampaignId(campaign.id);
     setEditingName(campaign.name);
-    setEditingFolderId(campaign.folderId ?? "root");
     setEditingVersion(campaign.version);
     setEditingInitialVersion(campaign.version);
     setEditingSystemPrompt(campaign.systemPrompt);
+    setEditingSeed(promptSeedOf(campaign));
     setEditorTab("system");
+    // A Delete armed on another campaign never carries over to this one.
+    setConfirmDeleteCampaign(false);
+    setRestoreNotice(null);
   };
+
+  // The stored prompt moved under the open editor (a perspective switch, the prompt updater, another tab): an
+  // untouched draft takes it quietly; an edited one keeps the person's text and the editor shows the newer prompt.
+  useEffect(() => {
+    const live = campaigns.data?.campaigns.find((entry) => entry.id === editingCampaignId);
+    if (!live || !editingSeed) return;
+    if (promptReseedDecision(editingSeed, editingSystemPrompt, live) !== "reseed") return;
+    setEditingSystemPrompt(live.systemPrompt);
+    setEditingSeed(promptSeedOf(live));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs on server data only; the draft and seed are read, not tracked
+  }, [campaigns.data]);
+
+  // An armed Delete does not survive closing the panel.
+  useEffect(() => { if (!open) setConfirmDeleteCampaign(false); }, [open]);
 
   if (!open) return null;
 
@@ -271,13 +343,11 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
     setError("");
     createCampaignMutation.mutate({
       name,
-      folderId: newFolderId === "root" ? null : newFolderId,
       version: newVersion,
       systemPrompt: "",
     }, {
       onSuccess: () => {
         setNewName("");
-        setNewFolderId("root");
         setNewVersion(0);
       },
       onError: (nextError) => setError(nextError instanceof Error ? nextError.message : "campaign create failed"),
@@ -287,13 +357,14 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
   const saveCampaign = () => {
     if (!editingCampaignId || !editingName.trim()) return;
     // An emptied prompt is refused here, visibly: the server would keep the stored one.
-    const storedSystemPrompt = campaigns.data?.campaigns.find((entry) => entry.id === editingCampaignId)?.systemPrompt ?? "";
-    const plan = planCampaignSave({ name: editingName, folderId: editingFolderId, version: editingVersion, initialVersion: editingInitialVersion, systemPrompt: editingSystemPrompt }, storedSystemPrompt);
+    const stored = campaigns.data?.campaigns.find((entry) => entry.id === editingCampaignId);
+    const plan = planCampaignSave({ name: editingName, version: editingVersion, initialVersion: editingInitialVersion, systemPrompt: editingSystemPrompt }, stored?.systemPrompt ?? "", editingSeed ?? undefined);
     if (plan.kind === "refuse") { setError(plan.message); return; }
     setError("");
     updateCampaignMutation.mutate({
       campaignId: editingCampaignId,
       payload: plan.payload,
+      renamed: plan.payload.name !== stored?.name,
     }, {
       onSuccess: (next) => {
         void queryClient.invalidateQueries({ queryKey: ["campaign-versions", editingCampaignId] });
@@ -303,9 +374,12 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
         const updated = next.campaigns.find((entry) => entry.id === editingCampaignId);
         if (updated) selectCampaign(updated);
       },
-      // Saves are last-write-wins across browsers — the campaign PATCH has no
-      // updatedAt precondition, so there is no 409 to translate.
-      onError: (nextError) => setError(nextError instanceof Error ? nextError.message : "campaign update failed"),
+      // A prompt changed since the editor was filled is refused (409): the person's text stays in the editor, and the
+      // campaigns are read again so the newer prompt shows beside it.
+      onError: (nextError) => {
+        setError(nextError instanceof Error ? nextError.message : "campaign update failed");
+        if (nextError instanceof ApiError && nextError.status === 409) takeConflictCampaign(nextError);
+      },
     });
   };
 
@@ -356,17 +430,29 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
   };
 
   const selectedCampaign = campaigns.data?.campaigns.find((c) => c.id === selectedCampaignId) ?? null;
-  // Detect unsaved editor edits relative to the loaded campaign.
+  // A campaign has one session: once it has a live one, the button opens it.
+  const selectedCampaignHasSession = selectedCampaign != null
+    && (workspace.data?.sessions ?? []).some((session) => session.campaignId === selectedCampaign.id && !session.deletedAt);
+  // Detect unsaved editor edits relative to what the editor was filled with (a prompt that changed on the server
+  // under an untouched draft is not an edit).
   const editorDirty = Boolean(
     selectedCampaign
     && editingCampaignId === selectedCampaign.id
     && (
       editingName !== selectedCampaign.name
-      || (editingFolderId === "root" ? null : editingFolderId) !== (selectedCampaign.folderId ?? null)
       || editingVersion !== editingInitialVersion
-      || editingSystemPrompt !== selectedCampaign.systemPrompt
+      || editingSystemPrompt !== (editingSeed?.prompt ?? selectedCampaign.systemPrompt)
     ),
   );
+  // The stored prompt moved while the draft was edited: shown beside the draft, with the two ways on.
+  const promptChangedOnServer = selectedCampaign && editingSeed && editingCampaignId === selectedCampaign.id
+    && promptReseedDecision(editingSeed, editingSystemPrompt, selectedCampaign) === "changed"
+    ? selectedCampaign
+    : null;
+  const promptEdited = editingSeed != null && editingSystemPrompt !== editingSeed.prompt;
+  const promptTooLong = campaignPromptTooLong(editingSystemPrompt);
+  // Text under Section A that is not the canonical block: a perspective switch refuses until it moves.
+  const sectionAExtra = findNonCanonicalStrippedLines(editingSystemPrompt, sectionAPlayerCharacterName(editingSystemPrompt))[0] ?? null;
   // Switching rows: guard against silently discarding unsaved edits.
   const requestSelectCampaign = (campaign: CampaignsListResponse["campaigns"][number]) => {
     if (campaign.id === selectedCampaignId) return;
@@ -377,11 +463,11 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
   // unsaved edits in any field: ask first while there are some; without edits it restores at once.
   // While it runs the editor's fields are held, since the re-seed would overwrite anything typed meanwhile, and the
   // row being restored says so. Its result replaces an earlier error, as a save's does.
-  const startRestore = (request: { campaignId: string; version: number; archiveId: string | null }) => {
+  const startRestore = (request: { campaignId: string; version: number; archiveId: string | null; expectedHash: string | null }) => {
     setError("");
     restoreVersionMutation.mutate(request);
   };
-  const requestRestore = (request: { campaignId: string; version: number; archiveId: string | null }) => {
+  const requestRestore = (request: { campaignId: string; version: number; archiveId: string | null; expectedHash: string | null }) => {
     if (editorDirty) { setPendingRestore(request); return; }
     startRestore(request);
   };
@@ -397,13 +483,14 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
           <Icon name="book" size={16} />
           <span className="cc-title">Campaign Manager</span>
           <div className="campaign-tabs" style={{ marginBottom: 0, borderBottom: "none", flex: 1 }}>
-            <button type="button" className={`campaign-tab${topTab === "campaigns" ? " active" : ""}`} onClick={() => setTopTab("campaigns")}>Campaigns{campaigns.data ? ` (${campaigns.data.campaigns.length})` : ""}</button>
-            <button type="button" className={`campaign-tab${topTab === "wizard" ? " active" : ""}`} onClick={() => setTopTab("wizard")}>Wizard</button>
+            <button type="button" className={`campaign-tab${topTab === "campaigns" ? " active" : ""}`} onClick={() => { setTopTab("campaigns"); setConfirmDeleteCampaign(false); }}>Campaigns{campaigns.data ? ` (${campaigns.data.campaigns.length})` : ""}</button>
+            <button type="button" className={`campaign-tab${topTab === "wizard" ? " active" : ""}`} onClick={() => { setTopTab("wizard"); setConfirmDeleteCampaign(false); }}>Wizard</button>
           </div>
           <button type="button" className="ghost-button" onClick={onClose} title="Close"><Icon name="x" size={16} /></button>
         </div>
 
         {error ? <div style={{ padding: "4px 12px" }}><p className="error">{error}</p></div> : null}
+        {restoreNotice ? <div style={{ padding: "4px 12px" }}><p className="muted small-copy" role="status">{restoreNotice}</p></div> : null}
 
         {topTab === "campaigns" ? (
           <div className="campaign-layout">
@@ -416,10 +503,6 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
               {creating ? (
                 <div className="campaign-create-form">
                   <input placeholder="Campaign name" value={newName} onChange={(event) => setNewName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitNewCampaign(); }} />
-                  <select value={newFolderId} onChange={(event) => setNewFolderId(event.target.value)}>
-                    <option value="root">No folder</option>
-                    {availableFolderOptions.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
-                  </select>
                   <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                     <label style={{ fontSize: 10, color: "var(--text2)", whiteSpace: "nowrap" }}>Version:</label>
                     <NumericInput min={0} value={newVersion} onChange={(v) => setNewVersion(v)} style={{ width: 50 }} />
@@ -455,10 +538,6 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
                 <>
                   <div className="campaign-editor-header">
                     <input className="campaign-name-input" value={editingName} onChange={(event) => setEditingName(event.target.value)} readOnly={restoring != null} />
-                    <select value={editingFolderId} onChange={(event) => setEditingFolderId(event.target.value)} disabled={restoring != null} style={{ fontSize: 11 }}>
-                      <option value="root">No folder</option>
-                      {availableFolderOptions.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
-                    </select>
                     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                       <label style={{ fontSize: 10, color: "var(--text2)" }}>v</label>
                       <NumericInput min={0} value={editingVersion} onChange={(v) => setEditingVersion(v)} disabled={restoring != null} style={{ width: 45, fontSize: 11, padding: "2px 4px" }} />
@@ -471,15 +550,33 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
                     ))}
                   </div>
 
-
                   {editorTab === "system" ? (
-                    <textarea
-                      className="campaign-textarea"
-                      value={editingSystemPrompt}
-                      onChange={(event) => setEditingSystemPrompt(event.target.value)}
-                      readOnly={restoring != null}
-                      placeholder="Paste System Prompt content here..."
-                    />
+                    <>
+                      <textarea
+                        className="campaign-textarea"
+                        aria-label="Campaign system prompt"
+                        value={editingSystemPrompt}
+                        onChange={(event) => setEditingSystemPrompt(event.target.value)}
+                        readOnly={restoring != null}
+                        placeholder="Paste System Prompt content here..."
+                      />
+                      {promptTooLong ? <p className="error small-copy campaign-prompt-note" role="alert">{promptTooLong}</p> : null}
+                      {sectionAExtra ? (
+                        <p className="muted small-copy campaign-prompt-note" role="status">
+                          Section A holds text of its own: &quot;{sectionAExtra.slice(0, 120)}&quot;. A perspective switch is refused until that text sits under its own &quot;## &quot; heading.
+                        </p>
+                      ) : null}
+                      {promptChangedOnServer ? (
+                        <div className="campaign-prompt-conflict" role="alert" aria-label="Prompt changed">
+                          <p className="small-copy">This prompt changed since you opened it. Your text is still above; the current prompt is below.</p>
+                          <textarea className="campaign-prompt-current" aria-label="The current system prompt" value={promptChangedOnServer.systemPrompt} readOnly />
+                          <div className="row gap-sm">
+                            <button type="button" className="secondary-button" onClick={() => { setEditingSeed(promptSeedOf(promptChangedOnServer)); setError(""); }}>Save mine on top</button>
+                            <button type="button" className="secondary-button" onClick={() => { setEditingSystemPrompt(promptChangedOnServer.systemPrompt); setEditingSeed(promptSeedOf(promptChangedOnServer)); setError(""); }}>Load the newer prompt (discards your edits)</button>
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
                   ) : null}
 
                   {editorTab === "pipeline" ? (
@@ -514,14 +611,14 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
                         campaignId={selectedCampaign.id}
                         busy={busy}
                         restoring={restoring}
-                        onRestore={(version, archiveId) => requestRestore({ campaignId: selectedCampaign.id, version, archiveId })}
+                        onRestore={(version, archiveId, expectedHash) => requestRestore({ campaignId: selectedCampaign.id, version, archiveId, expectedHash })}
                       />
                     </div>
                   ) : null}
 
                   <div className="campaign-actions">
-                    <button type="button" className="secondary-button" onClick={saveCampaign} disabled={!editingName.trim() || busy} style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>Save</button>
-                    <button type="button" className="secondary-button" onClick={() => startSessionMutation.mutate(selectedCampaign.id)} disabled={busy} style={{ borderColor: "var(--green)", color: "var(--green)" }}>Start Session</button>
+                    <button type="button" className="secondary-button" onClick={saveCampaign} disabled={!editingName.trim() || busy || (promptEdited && promptTooLong != null) || promptChangedOnServer != null} style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>Save</button>
+                    <button type="button" className="secondary-button" onClick={() => startSessionMutation.mutate(selectedCampaign.id)} disabled={busy} style={{ borderColor: "var(--green)", color: "var(--green)" }}>{selectedCampaignHasSession ? "Open Session" : "Start Session"}</button>
                     {confirmDeleteCampaign ? (
                       <>
                         <button type="button" className="danger-button" onClick={() => { deleteCampaignMutation.mutate(selectedCampaign.id); setConfirmDeleteCampaign(false); }} disabled={busy}>Confirm delete</button>
@@ -553,6 +650,7 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
                 </p>
               ) : null}
               <div className="row gap-sm end">
+                <button type="button" className="secondary-button" onClick={() => setConfirmTemplateReset(true)} disabled={busy}>Reset to Default</button>
                 <button type="button" className="secondary-button" onClick={saveWizardTemplateState} disabled={busy || wizardTemplateTooLong != null} style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>Save Templates</button>
               </div>
             </div>
@@ -570,6 +668,7 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
               <AutoTextarea aria-label="Wizard campaign brief" placeholder="Optional short summary of the setting, premise, cast, tone, and main character." minRows={3} maxRows={16} value={wizardBrief} onChange={(event) => setWizardBrief(event.target.value)} />
               <AutoTextarea aria-label="Wizard transcript" placeholder="Paste the wizard conversation transcript here. If blank, the brief above will be used." minRows={3} maxRows={16} value={wizardTranscript} onChange={(event) => setWizardTranscript(event.target.value)} />
               {wizardRunTooLong ? <p className="error small-copy" role="alert">{wizardRunTooLong}</p> : null}
+              <p className="muted small-copy">Runs at effort {WIZARD_DEFAULT_EFFORT}.</p>
               <div className="row gap-sm end">
                 <button type="button" className="secondary-button" onClick={submitWizardRun} disabled={!wizardCampaignName.trim() || (!wizardBrief.trim() && !wizardTranscript.trim()) || !wizardModelId || busy || wizardRunTooLong != null} title={wizardModelId ? undefined : "No chat model is available — add a provider key first"} style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>Run Wizard</button>
               </div>
@@ -594,6 +693,22 @@ export function CampaignPanel({ open, onClose }: CampaignPanelProps) {
           onRetry={(runId) => retryWizardMutation.mutate(runId, { onSuccess: () => setReviewingWizardRunId(null) })}
           onCancel={(runId) => cancelWizardMutation.mutate(runId, { onSuccess: () => setReviewingWizardRunId(null) })}
         />
+
+        <Dialog
+          open={confirmTemplateReset}
+          onClose={() => setConfirmTemplateReset(false)}
+          label="Reset the example prompt"
+          title="Reset to the default?"
+          icon="alert"
+          size="sm"
+          zIndex={300}
+          footer={<>
+              <button type="button" className="secondary-button" onClick={() => setConfirmTemplateReset(false)}>Keep Mine</button>
+              <button type="button" className="danger-button" disabled={busy} onClick={() => resetWizardTemplatesMutation.mutate()}>Reset</button>
+          </>}
+        >
+          <p className="muted">Replace your example prompt with the current default? Your text is not kept.</p>
+        </Dialog>
 
         {pendingSwitchCampaign ? (
           <Dialog
@@ -655,6 +770,14 @@ export function WizardRunStatusPanel({
   const latest = runs.data?.runs[0] ?? null;
   // Cancel Wizard asks first, as the Pipeline tab's Cancel Run does.
   const [confirming, setConfirming] = useState<CancelWizardTarget | null>(null);
+  // Dismiss deletes the run's generated work, so it always asks; Retry asks when the review holds edits it would drop.
+  const [confirmingDismiss, setConfirmingDismiss] = useState<{ runId: string; name: string; imported: boolean } | null>(null);
+  const [confirmingRetry, setConfirmingRetry] = useState<{ runId: string; fields: string[] } | null>(null);
+  const retry = (run: NonNullable<typeof latest>) => {
+    const fields = reviewDraftStore.changedFields(run.id, seedReviewDrafts(run));
+    if (fields.length) { setConfirmingRetry({ runId: run.id, fields }); return; }
+    onRetry(run.id);
+  };
 
   // A failed read says why with Retry: alone on a first read, above the last read's run on a re-read.
   // "No wizard runs yet." is claimed only from a read that found none.
@@ -682,10 +805,10 @@ export function WizardRunStatusPanel({
               <button type="button" className="danger-button" onClick={() => setConfirming(cancelWizardTargetOf(latest))} disabled={busy}>Cancel Wizard</button>
             ) : null}
             {(latest.status === "completed" || latest.status === "failed" || latest.status === "canceled") && !latest.approvedAt ? (
-              <button type="button" className="secondary-button" onClick={() => onRetry(latest.id)} disabled={busy}>Retry Wizard</button>
+              <button type="button" className="secondary-button" onClick={() => retry(latest)} disabled={busy}>Retry Wizard</button>
             ) : null}
             {(latest.status === "completed" || latest.status === "failed" || latest.status === "canceled") && !latest.approvedAt ? (
-              <button type="button" className="danger-button" onClick={() => onDismiss(latest.id)} disabled={busy}>Dismiss</button>
+              <button type="button" className="danger-button" onClick={() => setConfirmingDismiss({ runId: latest.id, name: latest.review.campaignName, imported: Boolean(latest.review.importSummary) })} disabled={busy}>Dismiss</button>
             ) : null}
           </div>
         </div>
@@ -696,6 +819,42 @@ export function WizardRunStatusPanel({
         onConfirm={() => { if (confirming) onCancel(confirming.runId); setConfirming(null); }}
         onKeep={() => setConfirming(null)}
       />
+      <Dialog
+        open={confirmingDismiss != null}
+        onClose={() => setConfirmingDismiss(null)}
+        label="Dismiss wizard run"
+        title="Dismiss this run?"
+        icon="alert"
+        size="sm"
+        zIndex={300}
+        footer={<>
+          <button type="button" className="secondary-button" onClick={() => setConfirmingDismiss(null)}>Keep It</button>
+          <button type="button" className="danger-button" disabled={busy} onClick={() => { if (confirmingDismiss) { reviewDraftStore.clear(confirmingDismiss.runId); onDismiss(confirmingDismiss.runId); } setConfirmingDismiss(null); }}>Dismiss</button>
+        </>}
+      >
+        {confirmingDismiss ? (
+          <p className="muted">
+            {confirmingDismiss.imported
+              ? `Dismiss the ${confirmingDismiss.name || "unnamed"} run? Its generated prompt, its lorebook and the imported lorebook it was made from are deleted.`
+              : `Dismiss the ${confirmingDismiss.name || "unnamed"} run? Its generated prompt, lorebook and opening scene are deleted; the wizard conversation stays.`}
+          </p>
+        ) : null}
+      </Dialog>
+      <Dialog
+        open={confirmingRetry != null}
+        onClose={() => setConfirmingRetry(null)}
+        label="Retry wizard run"
+        title="Retry the wizard?"
+        icon="alert"
+        size="sm"
+        zIndex={300}
+        footer={<>
+          <button type="button" className="secondary-button" onClick={() => setConfirmingRetry(null)}>Keep Editing</button>
+          <button type="button" className="danger-button" disabled={busy} onClick={() => { if (confirmingRetry) { reviewDraftStore.clear(confirmingRetry.runId); onRetry(confirmingRetry.runId); } setConfirmingRetry(null); }}>Retry</button>
+        </>}
+      >
+        {confirmingRetry ? <p className="muted">{rerunDiscardsSentence(confirmingRetry.fields).replace(/^Re-run/, "Retry")}</p> : null}
+      </Dialog>
     </div>
   );
 }
@@ -745,10 +904,7 @@ export function CampaignPipelineStatus({
               Requested {new Date(latest.requestedAt).toLocaleString()}
               {latest.completedAt ? <> · finished {new Date(latest.completedAt).toLocaleString()}</> : null}
             </p>
-            {/* Summary + error are the run's real output. The retired
-                "Show Details" step cards (Deep Analysis / Lorebook Refresh /
-                System Prompt Update — always "Pending") described the sunset
-                campaign_review kind. */}
+            {/* Summary and error are the run's own output. */}
             <p className="message-body">{latest.summary || "Pipeline worker is preparing this run."}</p>
             {latest.error ? <p className="error">{latest.error}</p> : null}
           </div>
@@ -775,8 +931,9 @@ export function CampaignVersionHistory({
   busy: boolean;
   /** The restore in flight, if any: its row reads "Restoring…". */
   restoring: { version: number; archiveId: string | null } | null;
-  // `archiveId` is the row's own id: the number alone can match another row.
-  onRestore: (version: number, archiveId: string | null) => void;
+  // `archiveId` is the row's own id: the number alone can match another row. `expectedHash` is the current row's
+  // prompt hash in this list, which the restore names as the prompt it replaces.
+  onRestore: (version: number, archiveId: string | null, expectedHash: string | null) => void;
 }) {
   const [previewVersion, setPreviewVersion] = useState<{ version: number; field: string; content: string } | null>(null);
   // "Diff vs previous": adjacent rows in the (newest-first) list.
@@ -855,7 +1012,7 @@ export function CampaignVersionHistory({
                 Diff
               </button>
             ) : null}
-            {!version.isCurrent && !isSnapshot ? <button type="button" className="secondary-button" style={{ fontSize: 10, padding: "2px 6px", color: "var(--amber)", borderColor: "var(--amber)" }} onClick={() => onRestore(version.version, version.id ?? null)} disabled={busy}>{restoring && restoring.version === version.version && restoring.archiveId === (version.id ?? null) ? "Restoring…" : "Restore"}</button> : null}
+            {!version.isCurrent && !isSnapshot ? <button type="button" className="secondary-button" style={{ fontSize: 10, padding: "2px 6px", color: "var(--amber)", borderColor: "var(--amber)" }} onClick={() => onRestore(version.version, version.id ?? null, all.find((row) => row.isCurrent)?.systemPromptHash ?? null)} disabled={busy}>{restoring && restoring.version === version.version && restoring.archiveId === (version.id ?? null) ? "Restoring…" : "Restore"}</button> : null}
           </div>
         );
       })}

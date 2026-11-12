@@ -9,6 +9,7 @@
  * - attachCodeBlockCopyHandlers wires copy + wrap-toggle idempotently.
  */
 import { highlightCode } from "./highlight";
+import { copyText } from "../ui/copyText";
 
 interface CodeBlock {
   lang: string;
@@ -314,7 +315,9 @@ function renderMarkdownUncached(text: string): string {
       continue;
     }
 
-    if (/^---+$/.test(line.trim())) {
+    // A thematic break (a scene break in prose): three or more of one of * - _, spaces allowed between them, as
+    // CommonMark has it. Tested before the list rule, which would read "* * *" as a bullet.
+    if (/^([-*_])(?:[ \t]*\1){2,}$/.test(line.trim())) {
       closeList();
       html += "<hr>";
       continue;
@@ -404,13 +407,10 @@ export function attachCodeBlockCopyHandlers(container: HTMLElement): void {
     btn.dataset.wired = "1";
     btn.onclick = () => {
       const code = btn.closest(".cb-wrap")?.querySelector("code")?.textContent ?? "";
-      navigator.clipboard.writeText(code).then(() => {
-        btn.textContent = "Copied!";
-        setTimeout(() => { btn.textContent = "Copy"; }, 1500);
-      }).catch(() => {
-        // Insecure context / denied permission: say so instead of an unhandled
-        // rejection in the console.
-        btn.textContent = "Copy failed";
+      // copyText falls back to a selection copy where the async clipboard is missing (a plain-HTTP page) and says
+      // false when nothing was copied.
+      void copyText(code).then((copied) => {
+        btn.textContent = copied ? "Copied!" : "Copy failed";
         setTimeout(() => { btn.textContent = "Copy"; }, 1500);
       });
     };

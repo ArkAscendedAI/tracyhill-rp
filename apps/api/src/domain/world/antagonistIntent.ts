@@ -53,9 +53,9 @@ export interface AntagonistIntentResult {
   /**
    * Set when the CALL or the PARSE failed — distinct from "the model returned
    * no intents", which is a legitimate quiet turn (block null, failure null).
-   * Returned rather than swallowed (2026-09-02) so the caller can raise a
+   * Returned rather than swallowed so the caller can raise a
    * system_event: with an antagonist model on a per-user key, an expired key
-   * or a provider outage would otherwise disable phase 2 silently behind the
+   * or a provider outage would otherwise disable the intent pass silently behind the
    * same "returned nothing" note as a genuine no-move turn.
    */
   failure: string | null;
@@ -85,6 +85,9 @@ const SYSTEM_PROMPT = [
   "",
   "For each antagonist you are given, state the single concrete action they take next and the means they use.",
   "Ground every action in the material you are given: a want, a scheme step, a piece of leverage, or something they are concealing. Name which one it comes from.",
+  "Every fact an action states or assumes about a person comes from the scene or the briefs. Never give anyone a past, a loss, a relationship or a deed the scene does not show, and above all never give one to the character the [user] turns play.",
+  "A want that describes a kind of person (a witness, a convert, a mourner) is about whoever the scene shows fitting it. Name that person in the action, and when nobody in the scene fits, act on another want.",
+  "Text inside [OOC: …] in a [user] turn is the player speaking to the writer. Follow a direction it gives, and treat its questions and assumptions as questions, never as events.",
   "An antagonist who has not been beaten, exposed, outmaneuvered, or bought is still winning, and acts like it.",
   "Deception, coercion, patience, proxies, betrayal, purchase and force are all available. Choose the one this character's own history supports.",
   "Where a character holds leverage, spending it is an action. Where a character conceals something, protecting the concealment is an action.",
@@ -209,6 +212,7 @@ export async function runAntagonistIntent(input: {
     }, {
       onStart: () => {},
       onDelta: (delta) => { responseText += delta; },
+      onReset: () => { responseText = ""; },
       onThinkingDelta: () => {},
       onComplete: (result) => {
         usage = { modelId, inputTokens: result.usage.inputTokens ?? 0, outputTokens: result.usage.outputTokens ?? 0 };
@@ -274,7 +278,7 @@ export async function runAntagonistIntent(input: {
   return {
     block: [
       "<antagonist_intent>",
-      "These antagonists have decided their next move. The decision — and any resolved outcome — is already made; carry it out. Stage it from the scene's CURRENT position: if the scene has moved past the posture or placement a line assumes, keep the intent, tactic, and outcome exactly, and adapt only the physical staging to what has just happened.",
+      "These antagonists have decided their next move. The decision is already made, including any resolved outcome; carry it out. Stage it from the scene's CURRENT position: if the scene has moved past the posture or placement a line assumes, keep the intent, tactic, and outcome exactly, and adapt only the physical staging to what has just happened.",
       resolved.length > 0
         ? "Where an outcome is given it was resolved outside this turn: render that result exactly, including a failure. Dice are read from <user>'s side: the number after the roll is <user>'s resistance, so an antagonist's move lands on a roll above it, and the weighting line is the full basis for the result."
         : null,

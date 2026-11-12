@@ -18,7 +18,7 @@ const TERMS_COPY = {
     },
     {
       heading: "Provider Usage",
-      body: "Messages and attached content may be sent to configured AI providers to generate responses or images. Provider availability, pricing, and provider-side policy handling remain outside the control of this app.",
+      body: "Messages and attached content may be sent to configured AI providers to generate responses. Provider availability, pricing, and provider-side policy handling remain outside the control of this app.",
     },
     {
       heading: "Termination",
@@ -34,7 +34,7 @@ const PRIVACY_COPY = {
   sections: [
     {
       heading: "What The App Stores",
-      body: "The service stores account credentials, session metadata, messages, attachments, generated images, campaign data, and related operational records needed to run the product.",
+      body: "The service stores account credentials, session metadata, messages, attachments, campaign data, and related operational records needed to run the product.",
     },
     {
       heading: "How Data Is Used",
@@ -42,7 +42,7 @@ const PRIVACY_COPY = {
     },
     {
       heading: "Provider And Operator Access",
-      body: "Configured AI providers receive request content needed to fulfill chat or image operations. Administrators may access persisted data for maintenance, support, security review, or recovery work inside this private deployment.",
+      body: "Configured AI providers receive request content needed to fulfill chat operations. Administrators may access persisted data for maintenance, support, security review, or recovery work inside this private deployment.",
     },
   ],
 };

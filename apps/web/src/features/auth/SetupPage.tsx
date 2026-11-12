@@ -51,10 +51,12 @@ function AccountSteps() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [mismatch, setMismatch] = useState(false);
   const verify = useMutation({
+    meta: { inlineError: true },
     mutationFn: verifySetupCode,
     onSuccess: () => { setNotice(""); setCodeAccepted(true); },
   });
   const create = useMutation({
+    meta: { inlineError: true },
     mutationFn: createFirstAdmin,
     onSuccess: (response) => {
       setPassword("");
@@ -186,6 +188,7 @@ function ProviderStep() {
   const [saved, setSaved] = useState("");
   const selected = API_KEY_PROVIDERS.find((entry) => entry.id === provider) ?? API_KEY_PROVIDERS[0]!;
   const save = useMutation({
+    meta: { inlineError: true },
     mutationFn: updateProviderKeys,
     onSuccess: (data) => {
       cacheUserQuery(["provider-keys"], data);

@@ -1,4 +1,4 @@
-import type { ChatMessage, ContextPreviewEntry, ContextAssemblyDebug } from "@tracyhill-rp/contracts";
+import type { ChatMessage, ChatStreamEvent, ContextPreviewEntry, ContextAssemblyDebug } from "@tracyhill-rp/contracts";
 
 export type ComposerAttachmentInput = {
   filename: string;
@@ -86,6 +86,17 @@ export function createEmptySessionStreamState(): SessionStreamState {
 // singleton keeps every field reference (including the empty arrays) stable, and
 // freezing makes any accidental mutation throw rather than corrupt shared state.
 export const EMPTY_SESSION_STREAM_STATE: SessionStreamState = Object.freeze(createEmptySessionStreamState());
+
+/** The streamed reply and thinking after one stream event of the request on screen: a delta appends, and a reset (the
+ *  model answered again after a dropped stream) drops the reply text and thinking streamed so far. A stale request's events and
+ *  every other event leave the state as it is. */
+export function applyStreamTextEvent(current: SessionStreamState, requestId: string, event: ChatStreamEvent): SessionStreamState {
+  if (current.requestId !== requestId) return current;
+  if (event.type === "response.delta") return { ...current, streamingText: current.streamingText + event.delta };
+  if (event.type === "response.reset") return { ...current, streamingText: "", streamingThinking: "" };
+  if (event.type === "response.thinking.delta") return { ...current, streamingThinking: current.streamingThinking + event.delta };
+  return current;
+}
 
 // Optimistic label for a spotlight send. The SERVER persists the turn as a
 // `[GM SPOTLIGHT — Name: steer]` marker (chatService), so the two never

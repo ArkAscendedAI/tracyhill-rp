@@ -90,7 +90,7 @@ export function migrateDatabase(filePath: string) {
       sqlite.pragma("foreign_keys = OFF");
       try {
         // BEGIN IMMEDIATE takes the write lock up front so two boot-racing processes
-        // (the prod topology migrates from both the API and worker containers) can't
+        // (the split topology migrates from both the API and worker containers) can't
         // both decide migration N is unapplied and clobber each other.
         sqlite.exec("BEGIN IMMEDIATE");
         try {

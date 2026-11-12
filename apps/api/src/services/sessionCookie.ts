@@ -5,34 +5,29 @@ import type { ApiEnv } from "../config/env";
 import { SqliteSessionStore } from "./sqliteSessionStore";
 
 /**
- * Session expiry is anchored to 3 AM in the server's time zone setting, NOT to login time.
+ * Session expiry is anchored to the server's daily sign-out hour (3 AM unless the settings say otherwise), never to
+ * login time. People sign in when they are active, so a lifetime counted from login ends during the hours they use the
+ * app, by construction, and an expiry in the middle of a reply costs the text being typed.
  *
- * The original design was a 7-day maxAge stamped once at login (rolling unset).
- * That is a fuse: you log in when you're active, so login + 7 days lands during
- * your active hours BY CONSTRUCTION — and on 2026-07-30 it did, ejecting a
- * user mid-composition exactly 7 days after their login and destroying ten
- * paragraphs of typed work. A login-anchored expiry practically guarantees the
- * interruption it causes.
- *
- * Since 2026-07-30 expiry happens at a fixed quiet hour (3 AM unless the settings
- * say otherwise) and never at an hour derived from when someone happened to log in.
- *
- * Mechanics: every authenticated response re-stamps the cookie (rolling) to the
- * next 3 AM America/New_York at least MIN_RUNWAY away. The runway is what keeps
- * a night-owl session safe: at 1 AM the "next" 3 AM is two hours out, so the
- * stamp skips to TOMORROW's 3 AM — an active session can never be beheaded by
- * the boundary it is approaching. Consequences of the model:
- *   - Activity before ~11 PM, then sleep → cookie dies at 3 AM; next visit logs
- *     in fresh. Login is a morning event, never a mid-scene one.
- *   - A tab left open keeps polling, keeps re-stamping, and stays signed in —
- *     which also preserves any composer draft sitting in it.
- *   - The store row slides with the cookie (touch derives from cookie.maxAge),
- *     and the store's read path enforces expiry server-side, so a stale cookie
- *     cannot outlive its row.
+ * Every authenticated response re-stamps the cookie (rolling). A request made with the person at the app moves the
+ * expiry to the next sign-out hour at least SESSION_MIN_RUNWAY_MS away: at 1 AM the coming 3 AM is two hours out, so
+ * the stamp skips to the next night's, and someone writing late is never signed out by the boundary they are
+ * approaching. A request the client marks as sent without the person there (a hidden tab, a long idle stretch, an app
+ * in the background: SESSION_PRESENCE_HEADER set to "away") leaves the expiry where it is, so a tab left open
+ * overnight does not keep its session alive. Whatever the activity, a session ends at the first sign-out hour after it
+ * is SESSION_MAX_AGE_MS old.
+ *   - Activity before ~11 PM, then sleep or an idle open tab: the session ends at 3 AM, and the next visit signs in
+ *     fresh (an open tab shows the sign-in box over its unsent text).
+ *   - The store row slides with the cookie (touch derives from cookie.maxAge), and the store's read path enforces
+ *     expiry server-side, so a stale cookie cannot outlive its row.
  */
 export const SESSION_EXPIRY_HOUR = 3;
 export const SESSION_EXPIRY_TZ = "America/New_York";
 export const SESSION_MIN_RUNWAY_MS = 4 * 60 * 60 * 1000;
+/** The longest a session lasts: it ends at the first sign-out hour after it is this old, however much it is used. */
+export const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** The request header a client sets to "away" on a request sent while the person is not at the app. */
+export const SESSION_PRESENCE_HEADER = "x-rp-presence";
 
 /**
  * The sign-out hour and zone are server settings (Admin: Server settings → Sessions): servers that
@@ -105,11 +100,11 @@ function zonedInstant(local: { y: number; m: number; d: number }, hour: number):
 }
 
 /**
- * The next sign-out hour in the configured zone at least SESSION_MIN_RUNWAY_MS away (3 AM America/New_York unless
- * the settings say otherwise). A day whose sign-out hour falls in a spring-forward gap is skipped; in a fall-back
- * hour the instant the offset correction settles on is used.
+ * The next sign-out hour in the configured zone at least `runwayMs` away (SESSION_MIN_RUNWAY_MS unless given; 3 AM
+ * America/New_York unless the settings say otherwise). A day whose sign-out hour falls in a spring-forward gap is
+ * skipped; in a fall-back hour the instant the offset correction settles on is used.
  */
-export function nextSessionExpiry(now: Date = new Date()): Date {
+export function nextSessionExpiry(now: Date = new Date(), runwayMs: number = SESSION_MIN_RUNWAY_MS): Date {
   // Candidate days walk the LOCAL calendar: adding whole
   // UTC days to `now` and re-rendering in-zone skipped a calendar day when the
   // +48 h step crossed the spring-forward gap (3/7 → 3/9), so 3/8's 3 AM was
@@ -119,23 +114,52 @@ export function nextSessionExpiry(now: Date = new Date()): Date {
     // Date.UTC normalizes day overflow (Mar 31 + 1 → Apr 1) for us.
     const day = new Date(Date.UTC(today.y, today.m - 1, today.d + dayOffset));
     const candidate = zonedInstant({ y: day.getUTCFullYear(), m: day.getUTCMonth() + 1, d: day.getUTCDate() }, expiryConfig.signOutHour);
-    if (candidate && candidate.getTime() - now.getTime() >= SESSION_MIN_RUNWAY_MS) return candidate;
+    if (candidate && candidate.getTime() - now.getTime() >= runwayMs) return candidate;
   }
   // Unreachable: within any 4-day span a valid sign-out hour beyond the runway exists.
   return new Date(now.getTime() + 86_400_000);
 }
 
+/** The latest a session signed in at `signedInAt` (epoch ms) lasts: the first sign-out hour after SESSION_MAX_AGE_MS. */
+export function sessionLimit(signedInAt: number): Date {
+  return nextSessionExpiry(new Date(signedInAt + SESSION_MAX_AGE_MS), 0);
+}
+
+type StampedSession = session.Session & Partial<session.SessionData>;
+
 /**
- * Stamp a session's cookie with the 3 AM anchor. The middleware below applies
- * it on every request; the three paths that ELEVATE a session (login without
- * MFA, MFA verify, registration verify) must apply it again after
- * `req.session.regenerate()`, because regenerate builds a fresh cookie from the
- * `maxAge` option — login + 24 h — and that is what the elevating response and
- * the store row carried until the next request re-stamped them. A
- * client whose only request was the login kept a 24-hour session.
+ * Stamp a session's cookie, and the expiry the session records, for one request: the middleware below calls it on
+ * every request, `present` false when the client marked the request away. A signed-in session records when it signed
+ * in (`signedInAt`, for the week's limit) and its expiry (`expiresAt`), so an away request can leave the expiry where
+ * the last present one put it: express-session rebuilds the cookie from the stored session, whose cookie field is
+ * rewritten only when the session's data changes. A session without `signedInAt` (one signed in before the week's
+ * limit existed) starts its week at its first request; an away request on a session without `expiresAt` takes the
+ * next sign-out hour, however close.
  */
-export function stampSessionExpiry(sess: session.Session & Partial<session.SessionData>): void {
-  sess.cookie.expires = nextSessionExpiry();
+export function stampSessionExpiry(sess: StampedSession, { present = true, now = new Date() }: { present?: boolean; now?: Date } = {}): void {
+  if (!sess.userId) {
+    // Not signed in: nothing to keep, and recording anything would make express-session store the session.
+    sess.cookie.expires = nextSessionExpiry(now);
+    return;
+  }
+  if (sess.signedInAt === undefined) sess.signedInAt = now.getTime();
+  const limit = sessionLimit(sess.signedInAt).getTime();
+  const wanted = present ? nextSessionExpiry(now).getTime() : sess.expiresAt ?? nextSessionExpiry(now, 0).getTime();
+  const expires = Math.min(wanted, limit);
+  if (sess.expiresAt !== expires) sess.expiresAt = expires;
+  sess.cookie.expires = new Date(expires);
+}
+
+/**
+ * Start a signed-in session's clock: its week and its first expiry. The paths that ELEVATE a session (login without
+ * MFA, MFA verify, registration verify, first-run setup) call it after `req.session.regenerate()`, because regenerate
+ * builds a fresh cookie from the `maxAge` option (login + 24 h), which the elevating response and the store row would
+ * otherwise carry until the next request re-stamped them.
+ */
+export function beginSessionClock(sess: StampedSession, now: Date = new Date()): void {
+  sess.signedInAt = now.getTime();
+  delete sess.expiresAt;
+  stampSessionExpiry(sess, { present: true, now });
 }
 
 export function createSessionMiddleware(env: ApiEnv) {
@@ -161,7 +185,7 @@ export function createSessionMiddleware(env: ApiEnv) {
   });
   const middleware = (req: Request, res: Response, next: NextFunction) => {
     sessionHandler(req, res, (err?: unknown) => {
-      if (!err && req.session) stampSessionExpiry(req.session);
+      if (!err && req.session) stampSessionExpiry(req.session, { present: req.get(SESSION_PRESENCE_HEADER) !== "away" });
       next(err as Parameters<NextFunction>[0]);
     });
   };

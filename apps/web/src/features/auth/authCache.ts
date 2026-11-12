@@ -2,12 +2,14 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import type { CurrentUser } from "@tracyhill-rp/contracts";
 
+import { clearAwaitedJobs } from "../../shared/api/jobs";
+
 /**
  * React-query cache hygiene across identity changes.
  *
  * Every workspace query key is user-agnostic (["workspace-state"],
  * ["session-detail", id], ["provider-keys"], ...), and the QueryClient is a
- * module singleton with the default 5-minute gcTime — so on a shared family
+ * module singleton with the default 5-minute gcTime — so on a shared
  * browser, user B signing in after user A logged out was served A's cached
  * sidebar and transcript (status:"success", isLoading:false) until each query
  * refetched. Only ["current-user"] is kept: it is the auth probe itself and is
@@ -35,10 +37,11 @@ function isNotCurrentUserQuery(queryKey: readonly unknown[]) {
   return queryKey[0] !== CURRENT_USER_KEY;
 }
 
-/** Drop everything except the auth probe. */
+/** Drops every query except the auth probe, and forgets the jobs this tab waits on. */
 export function purgeUserScopedQueries(queryClient: QueryClient) {
   userCacheGeneration += 1;
   queryClient.removeQueries({ predicate: (query) => isNotCurrentUserQuery(query.queryKey) });
+  clearAwaitedJobs();
 }
 
 /** Bind imperative mutation cache writes to the rendered identity boundary.

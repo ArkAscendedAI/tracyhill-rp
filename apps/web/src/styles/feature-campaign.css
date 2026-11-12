@@ -149,3 +149,9 @@
   flex-direction: column;
   gap: 8px;
 }
+
+/* Notes under the campaign prompt, and the stored prompt shown beside an edited draft when it changed. */
+.campaign-prompt-note { margin: 4px 0 0; }
+.campaign-prompt-conflict { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px; border: 1px solid var(--danger); border-radius: 6px; background: var(--surface); }
+.campaign-prompt-conflict p { margin: 0; color: var(--text); }
+.campaign-prompt-current { min-height: 120px; max-height: 240px; resize: vertical; background: var(--bg); color: var(--muted); border: 1px solid var(--surface-border); border-radius: 4px; padding: 6px; font-size: 12px; }

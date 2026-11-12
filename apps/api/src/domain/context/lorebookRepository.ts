@@ -6,28 +6,34 @@ import { lorebookEntries, lorebookActivationState, sessions, type DatabaseClient
 
 import { recordSystemEvent, type SystemEventInput } from "../system/systemEvents";
 import { isArchiveTrigger, parseCompressedRefIds, type ReparentArchiveTriggerResult } from "./archiveTriggers";
+import { isNowEntry } from "./characterNow";
 import { MAX_EMBED_INPUT_CHARS } from "./embeddingService";
 import type { LorebookRevisionRepository, RevisionWriteContext } from "./lorebookRevisionRepository";
 
+/** A conditional entry write found the entry changed since the caller read it. */
+export class LorebookEntryChangedError extends Error {
+  constructor(readonly entryId: string) {
+    super("This entry changed since you opened it.");
+    this.name = "LorebookEntryChangedError";
+  }
+}
+
 // Entry-size watchdog thresholds (estimator tokens, chars/3.5 — the same
 // estimator the budget pruner spends). The rolling diff's obligated character
-// UPDATEs grew two cores monotonically to ~20k/~11k tokens over days of heavy
-// play with no signal until the embedding layer started hard-failing on them
-// (2026-08-27). An entry crossing these lines must surface AT THE WRITE.
+// UPDATEs can grow a core monotonically over days of heavy play, with no signal
+// until the embedding layer starts failing on it. An entry crossing these lines
+// must surface AT THE WRITE.
 //
-// Tag-aware calibration (2026-08-28): the 4,500 guidance line exists for
+// Tag-aware calibration: the guidance line exists for
 // GUARANTEED-DELIVERY entries — character cores (the scene-present override
 // force-includes them) and constants — whose size taxes every single turn.
 // Score-competing entries are exactly where the size governor MOVES history
-// to; a flat 4,500 flagged the governor's own freshly-created Records
-// satellite as a problem (the 2026-08-28 false positive). Those warn only when
+// to; a flat line would flag the governor's own freshly-created Records
+// satellite as a problem. Those warn only when
 // approaching the embed cap. Every first crossing must warn, including gradual
-// growth. A previous-value hysteresis gate lost these crossings entirely;
-// repeated growth above the same line remains quiet.
-// 3,500 since 2026-09-25 (was 4,500): matched to the rolling diff's ~12,000-char
-// SIZE GOVERNOR (3,430 estimator tokens), which the code now also enforces on
-// the diff's UPDATE path. Six character cores of one campaign sat between
-// the two lines for weeks with zero warnings.
+// growth; repeated growth above the same line remains quiet.
+// 3,500 matches the rolling diff's ~12,000-char SIZE GOVERNOR (3,430 estimator
+// tokens), which the code also enforces on the diff's UPDATE path.
 const ENTRY_SIZE_WARN_TOKENS_GUARANTEED = 3500;
 const ENTRY_SIZE_WARN_TOKENS_SCORED = 7000;
 // The cap line is the embedder's own number: an entry
@@ -152,8 +158,8 @@ export class LorebookRepository {
   }
 
   /** Capture the current row of an entry (pre-write) under the active context. */
-  private captureRevision(userId: string, entryId: string) {
-    this.revisions?.captureCurrent(userId, entryId, this.revisionContext);
+  private captureRevision(userId: string, entryId: string, opts?: { includeConstants?: boolean }) {
+    this.revisions?.captureCurrent(userId, entryId, this.revisionContext, opts);
   }
 
   /**
@@ -255,10 +261,10 @@ export class LorebookRepository {
       .all();
   }
 
-  // ALL entries for a campaign — enabled AND disabled (cold-storage). The
-  // existing enabled-only rebuild leaves cold/disabled entries with stale (or
+  // ALL entries for a campaign — enabled AND disabled (cold-storage). An
+  // enabled-only rebuild leaves cold/disabled entries with stale (or
   // missing) vectors under a new embedding model; the cold→compressed remap
-  // then can't fire. Used by the cold-inclusive re-embed tooling.
+  // then can't fire. The re-embed after an embedding-model change reads this.
   listAllForCampaign(userId: string, campaignId: string) {
     return this.db.select().from(lorebookEntries)
       .where(and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.campaignId, campaignId), eq(lorebookEntries.sealed, 0)))
@@ -281,13 +287,11 @@ export class LorebookRepository {
 
   /**
    * The campaign's Thread Index: the CONSTANT, unsealed
-   * `threads` entry named THREAD_INDEX_ENTRY_NAME, found by what it is. The drive
-   * worker and the world tick used to take the five most recently updated
-   * `threads` rows and pick the index out of them, but the tracker commits the
+   * `threads` entry named THREAD_INDEX_ENTRY_NAME, found by what it is and not
+   * among the most recently updated `threads` rows: the tracker commits the
    * index and every thread it rewrote with one timestamp, so after a run that
-   * changed five or more threads SQLite's tie order decided whether the index was
-   * in the slice (measured 2026-09-28: outside it on one campaign; 69 of 122 tracker
-   * runs in 30 days changed five or more threads). Enabled or not: the ledger is
+   * changed several threads SQLite's tie order would decide whether the index is
+   * in such a slice. Enabled or not: the ledger is
    * the tracker's state either way, as the tracker's own lookup has it. Newest
    * first should a campaign ever carry two.
    */
@@ -351,10 +355,12 @@ export class LorebookRepository {
     const guaranteed = tag === "characters" || isConstant === 1;
     const crossing = classifyEntrySizeCrossing(oldChars, newContent.length, guaranteed);
     if (!crossing) return;
+    // A character's Now entry is already the present tense beside a core: what it can shed is its history.
+    const nowEntry = isNowEntry({ name, tag });
     const message = crossing === "cap"
-      ? `entry "${name}" grew past the embedding cap (${newContent.length} characters > ${ENTRY_SIZE_CAP_CHARS}) — its vector will embed TRUNCATED until it is split into a core entry and satellite entries`
+      ? `entry "${name}" grew past the embedding cap (${newContent.length} characters > ${ENTRY_SIZE_CAP_CHARS}) — its vector will embed TRUNCATED until ${nowEntry ? "its oldest HISTORICAL lines move into a Records entry" : "it is split into a core entry and satellite entries"}`
       : guaranteed
-        ? `entry "${name}" crossed the delivery-size guidance (~${newTokens} tokens ≥ ${ENTRY_SIZE_WARN_TOKENS_GUARANTEED}) — this entry is guaranteed into context, so its size taxes every turn; split it into a core entry and satellite entries`
+        ? `entry "${name}" crossed the delivery-size guidance (~${newTokens} tokens ≥ ${ENTRY_SIZE_WARN_TOKENS_GUARANTEED}) — this entry is guaranteed into context, so its size taxes every turn; ${nowEntry ? "move its oldest HISTORICAL lines into a Records entry" : "split it into a core entry and satellite entries"}`
         : `entry "${name}" grew to ~${newTokens} tokens (≥ ${ENTRY_SIZE_WARN_TOKENS_SCORED}) — approaching the ${ENTRY_SIZE_CAP_CHARS}-character embedding cap; split it into a core entry and satellite entries before its vector embeds truncated`;
     this.emitEvent({
       userId,
@@ -394,23 +400,29 @@ export class LorebookRepository {
     }
   }
 
-  update(userId: string, entryId: string, input: Partial<typeof lorebookEntries.$inferInsert>) {
-    if (typeof input.content === "string") {
-      const old = this.findIncludingSealed(userId, entryId);
-      if (old) {
-        this.warnOnSizeCrossing(
-          userId, old.name, old.campaignId, old.content, input.content,
-          input.tag ?? old.tag, input.isConstant ?? old.isConstant,
-        );
-      }
-    }
+  /** Write `input` onto the entry. With `expectedUpdatedAt`, the write happens only while the stored `updated_at`
+   *  still equals it (compared in the UPDATE itself, so a writer committing in between is seen); otherwise
+   *  `LorebookEntryChangedError` is thrown and nothing is written, the revision and the size events included. */
+  update(userId: string, entryId: string, input: Partial<typeof lorebookEntries.$inferInsert>, opts: { expectedUpdatedAt?: string } = {}) {
     // Snapshot + write in ONE transaction so a failed write (busy DB) can't
     // leave a phantom pre-write revision — and its prune of an older real
     // revision — behind. Same shape in every mutator below.
-    this.db.transaction(() => {
+    this.transact(() => {
+      if (typeof input.content === "string") {
+        const old = this.findIncludingSealed(userId, entryId);
+        if (old) {
+          this.warnOnSizeCrossing(
+            userId, old.name, old.campaignId, old.content, input.content,
+            input.tag ?? old.tag, input.isConstant ?? old.isConstant,
+          );
+        }
+      }
       this.captureRevision(userId, entryId); // snapshot pre-write
-      this.db.update(lorebookEntries).set(input)
-        .where(and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, entryId))).run();
+      const where = opts.expectedUpdatedAt === undefined
+        ? and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, entryId))
+        : and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, entryId), eq(lorebookEntries.updatedAt, opts.expectedUpdatedAt));
+      const result = this.db.update(lorebookEntries).set(input).where(where).run();
+      if (opts.expectedUpdatedAt !== undefined && result.changes === 0) throw new LorebookEntryChangedError(entryId);
     });
   }
 
@@ -435,9 +447,12 @@ export class LorebookRepository {
       .where(and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, entryId))).run();
   }
 
+  // A delete snapshots constants too: an update of a constant is not captured
+  // (the Thread Index is rewritten every run), but the pre-delete snapshot is
+  // the only copy a restore from Recently deleted can use.
   remove(userId: string, entryId: string) {
     this.db.transaction(() => {
-      this.captureRevision(userId, entryId); // snapshot pre-delete (revert recreates it)
+      this.captureRevision(userId, entryId, { includeConstants: true }); // snapshot pre-delete (revert recreates it)
       this.db.delete(lorebookEntries)
         .where(and(eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, entryId))).run();
     });
@@ -449,7 +464,7 @@ export class LorebookRepository {
     if (entryIds.length === 0) return;
     this.db.transaction((tx) => {
       for (const id of entryIds) {
-        this.captureRevision(userId, id);
+        this.captureRevision(userId, id, { includeConstants: true });
         const conditions = [eq(lorebookEntries.userId, userId), eq(lorebookEntries.id, id)];
         if (campaignId !== undefined) conditions.push(eq(lorebookEntries.campaignId, campaignId));
         tx.delete(lorebookEntries).where(and(...conditions)).run();

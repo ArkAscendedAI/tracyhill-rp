@@ -59,7 +59,7 @@ export class ClaudeAccounts {
   /** Spawns `claude auth login`, returns the sign-in link; the pasted code finishes it in completeLogin. */
   async startLogin(userId, { method = "claudeai" } = {}) {
     if (!LOGIN_METHODS.has(method)) throw httpError(400, "unknown sign-in method");
-    for (const [id, entry] of this.pending) if (entry.userId === userId) this.cancelLogin(id);
+    for (const [id, entry] of this.pending) if (entry.userId === userId) this.#cancel(id);
     const dirs = ensureProviderDirs(userId, "claude", this.dataDir);
     const child = spawn(this.wrapperPath, ["auth", "login", method === "console" ? "--console" : "--claudeai"], {
       env: childEnv("claude", dirs), cwd: dirs.claudeCwd, stdio: ["pipe", "pipe", "pipe"],
@@ -76,7 +76,7 @@ export class ClaudeAccounts {
       throw httpError(502, `claude auth login did not print a sign-in link: ${tail(entry.output) || "(no output)"}`);
     }
     const loginId = randomUUID();
-    entry.timer = setTimeout(() => { if (this.pending.get(loginId) === entry) this.cancelLogin(loginId); }, this.ttlMs);
+    entry.timer = setTimeout(() => { if (this.pending.get(loginId) === entry) this.#cancel(loginId); }, this.ttlMs);
     entry.timer.unref?.();
     this.pending.set(loginId, entry);
     return { loginId, url, expiresAt: new Date(entry.expiresAt).toISOString() };
@@ -89,9 +89,10 @@ export class ClaudeAccounts {
    * 2026-09-25), so success is detected from that line or from the binary's own
    * `auth status`, then the CLI is given its Enter and retired.
    */
-  async completeLogin(loginId, code) {
+  async completeLogin(userId, loginId, code) {
     const entry = this.pending.get(loginId);
-    if (!entry) throw httpError(404, "no pending sign-in with that id — start again");
+    // A login belongs to the account that started it; another account's id is answered as unknown.
+    if (!entry || entry.userId !== userId) throw httpError(404, "no pending sign-in with that id — start again");
     const trimmed = String(code ?? "").trim();
     if (!trimmed) throw httpError(400, "paste the code the sign-in page showed");
     if (entry.exited !== null) {
@@ -127,7 +128,14 @@ export class ClaudeAccounts {
     return status;
   }
 
-  cancelLogin(loginId) {
+  /** Cancels the account's own pending login; another account's id cancels nothing. */
+  cancelLogin(userId, loginId) {
+    const entry = this.pending.get(loginId);
+    if (!entry || entry.userId !== userId) return false;
+    return this.#cancel(loginId);
+  }
+
+  #cancel(loginId) {
     const entry = this.pending.get(loginId);
     if (!entry) return false;
     this.#drop(loginId);
@@ -141,7 +149,7 @@ export class ClaudeAccounts {
 
   /** `claude auth logout` (revokes) then the whole Claude home goes. */
   async logout(userId) {
-    for (const id of this.pendingFor(userId)) this.cancelLogin(id);
+    for (const id of this.pendingFor(userId)) this.#cancel(id);
     if (hasProviderDirs(userId, "claude", this.dataDir)) {
       const { code, stderr } = await this.run(userId, ["auth", "logout"], { timeoutMs: 30_000 });
       if (code !== 0) this.log(`[claude] auth logout exited ${code} for ${userId}: ${tail(stderr)} — removing the home anyway`);
@@ -149,7 +157,7 @@ export class ClaudeAccounts {
     removeProviderDirs(userId, "claude", this.dataDir);
   }
 
-  cancelAll() { for (const id of [...this.pending.keys()]) this.cancelLogin(id); }
+  cancelAll() { for (const id of [...this.pending.keys()]) this.#cancel(id); }
 
   #drop(loginId) {
     const entry = this.pending.get(loginId);

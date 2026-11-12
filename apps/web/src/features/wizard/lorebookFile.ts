@@ -57,3 +57,27 @@ export function campaignNameFromFile(fileName: string): string {
 export function estimateImportCalls(entries: number): number {
   return Math.ceil(entries / 40) + Math.ceil(entries / 3 / 4) + 2;
 }
+
+/** The model a picker sends: the person's pick while the list still offers it, else the fallback the picker shows. */
+export function offeredModelId(picked: string | null, models: ReadonlyArray<{ id: string }>, fallback: string): string {
+  return picked && models.some((model) => model.id === picked) ? picked : fallback;
+}
+
+/** The text-reading surface `readLatestFile` uses (a `FileReader`). */
+export type TextReader = Pick<FileReader, "result" | "onload" | "onerror" | "abort" | "readAsText">;
+
+/**
+ * Reads chosen files as text, reporting only the newest choice: choosing again stops the earlier read, and an earlier
+ * read that still finishes later is ignored, so a slow first file never replaces the second.
+ */
+export function latestFileReader(create: () => TextReader = () => new FileReader()) {
+  let current: TextReader | null = null;
+  return (file: Blob, onText: (text: string) => void, onError: () => void) => {
+    current?.abort();
+    const reader = create();
+    current = reader;
+    reader.onload = () => { if (current === reader) onText(String(reader.result ?? "")); };
+    reader.onerror = () => { if (current === reader) onError(); };
+    reader.readAsText(file);
+  };
+}

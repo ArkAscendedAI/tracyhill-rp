@@ -6,7 +6,7 @@ import type { ClaudeCodeMessage } from "@tracyhill-rp/contracts";
 import { getClaudeCodeMessages, getClaudeCodeSessions, getClaudeCodeStatus, streamClaudeCodeSession } from "./claudeCodeApi";
 import { useCodingBackend } from "./backend";
 import { ApiError } from "../../shared/api/client";
-import { decideStreamClose, nextTerminalFlag } from "./streamLifecycle";
+import { classifyIndex, decideStreamClose, indexReloadAllowed, nextTerminalFlag, shouldKeepLiveConnection } from "./streamLifecycle";
 
 type StreamToolState = {
   id?: string;
@@ -117,8 +117,12 @@ export function useClaudeCodeStream(sessionId: string | null) {
   // session (a click on the already-selected rail row).
   const [attachEpoch, setAttachEpoch] = useState(0);
   // The session id the live connection's `system` event reported, so adopting
-  // a brand-new session's id keeps that connection.
+  // a brand-new session's id keeps that connection. Cleared whenever a new
+  // connection opens: a connection belongs to no session until it names one.
   const connectedSessionRef = useRef<string | null>(null);
+  // When each stream key last reloaded from the start over a non-increasing
+  // index (streamLifecycle.ts classifyIndex).
+  const indexReloadAtRef = useRef(new Map<string, number>());
   // Session-list refreshes are coalesced: an after=-1 replay of an N-turn
   // session carries N `system` and N `done` frames in a few chunks, and one
   // invalidateQueries per frame restarted the rail's fetch N times.
@@ -221,6 +225,7 @@ export function useClaudeCodeStream(sessionId: string | null) {
     // cleared below anyway.
     flushNow();
     disconnect();
+    connectedSessionRef.current = null;
     // A full replay (after === -1) rebuilds the transcript from the start, so
     // clear the message + live buffers first. Without this, any -1 reconnect
     // (next turn, stale recovery) APPENDS a second copy of every event onto the
@@ -244,9 +249,12 @@ export function useClaudeCodeStream(sessionId: string | null) {
     abortRef.current = abort;
     resetHealthTimer();
 
-    // Per-connection cursor: each query's _idx restarts at 0 server-side, so a
-    // stale ref clamped upward by Math.max made mid-stream reconnects ask for
-    // after=<old query's count> and permanently skip the new transcript.
+    // Per-connection cursor, seeded from `after` (never clamped by a value from
+    // an earlier connection). The service numbers a session's event file as one
+    // sequence, so the cursor only rises on a connection and keeps rising across
+    // a queued follow-up's rows; an index at or below it on a resumed connection
+    // means the numbering changed under the cursor, and the transcript reloads
+    // from the start (classifyIndex).
     lastEventIdxRef.current = after;
     staleReconnectRef.current = () => connectToStream(key, lastEventIdxRef.current);
     // Per-connection: did the last persisted frame close the stream for a
@@ -300,11 +308,25 @@ export function useClaudeCodeStream(sessionId: string | null) {
     };
 
     void streamClaudeCodeSession(apiBase, key, after, (event) => {
+      // Frames still parsed from a connection that was replaced never touch
+      // its replacement's state.
+      if (abortRef.current !== abort) return;
       resetHealthTimer();
       // Data is flowing — clear the backoff counter so a later transient drop
       // gets the full retry budget again.
       reconnectAttemptsRef.current = 0;
-      if (event._idx !== undefined) lastEventIdxRef.current = event._idx;
+      if (event._idx !== undefined) {
+        if (classifyIndex(after, lastEventIdxRef.current, event._idx) === "reload") {
+          const now = Date.now();
+          if (indexReloadAllowed(indexReloadAtRef.current.get(key), now)) {
+            indexReloadAtRef.current.set(key, now);
+            console.warn(`Claude Code stream: event index ${event._idx} is not above the cursor ${lastEventIdxRef.current}; reloading the transcript from the start`);
+            connectToStream(key, -1);
+            return;
+          }
+        }
+        lastEventIdxRef.current = event._idx;
+      }
       sawTerminal = nextTerminalFlag(sawTerminal, event);
 
       // Delta events: buffer + schedule one flush per animation frame.
@@ -320,7 +342,7 @@ export function useClaudeCodeStream(sessionId: string | null) {
 
       if (event.type === "system" && event.sessionId) {
         const sessionId = event.sessionId;
-        connectedSessionRef.current = sessionId;
+        if (abortRef.current === abort) connectedSessionRef.current = sessionId;
         enqueue((c) => ({
           ...c,
           sessionMeta: {
@@ -439,6 +461,9 @@ export function useClaudeCodeStream(sessionId: string | null) {
         return;
       }
       if (event.type === "thinking_start") { enqueue((c) => ({ ...c, streamThinking: "" })); return; }
+      // A reply the service restarts from the beginning: the live text so far
+      // belongs to the dropped attempt.
+      if (event.type === "text_reset") { pendingDeltasRef.current.text = ""; enqueue((c) => ({ ...c, streamText: "" })); return; }
       if (event.type === "tool_start") {
         enqueue((c) => ({
           ...c,
@@ -470,7 +495,8 @@ export function useClaudeCodeStream(sessionId: string | null) {
           streaming: false, streamText: "", streamThinking: "", streamTools: [],
           activeToolId: null, connHealth: null, queryKey: null, pendingPlan: null, pendingQuestion: null, tasks: [],
         }));
-        lastEventIdxRef.current = -1;
+        // The cursor stays at this `done`: a queued follow-up's rows continue
+        // above it on the same connection.
         refreshSessionsSoon();
         return;
       }
@@ -575,10 +601,14 @@ export function useClaudeCodeStream(sessionId: string | null) {
     // Welcome box mid-turn, hid Stop for a round trip and restarted the
     // spinner. Every other transition (A→B, reattach) runs after the
     // previous effect's cleanup disconnected, so abortRef is null there.
-    if (abortRef.current && connectedSessionRef.current === sessionId) {
+    if (shouldKeepLiveConnection({ live: abortRef.current != null, connectionSessionId: connectedSessionRef.current, sessionId })) {
       return () => { disconnect(); };
     }
     let cancelled = false;
+    // A connection left live by the New slot (a start that has not named its
+    // session yet) or by another session never streams into this one.
+    disconnect();
+    connectedSessionRef.current = null;
     setState({ ...INITIAL });
     void (async () => {
       try {

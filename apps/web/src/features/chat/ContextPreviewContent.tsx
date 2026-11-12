@@ -12,6 +12,12 @@ type Props = {
 
 const SOURCE_LABEL: Record<string, string> = { "scene-present": "scene", "cold-inflate": "cold", "cold-keyword": "cold-kw" };
 
+/** The pill's tooltip for a present character's row when the present-character cap applied that turn. */
+const PRESENT_GUARANTEE_TITLE = {
+  guaranteed: "Present character, guaranteed",
+  competed: "Present character past the guarantee cap; competed for the retrieval budget",
+} as const;
+
 /**
  * The body of the Context Preview popover: notes, hit counts and the scored entry list. One
  * component for the live stream and for a reply's stored snapshot, which adds a line
@@ -56,7 +62,10 @@ export function ContextPreviewContent({ view, emptyText, composerLabel }: Props)
           <div className="ctx-preview-entries">
             {[...view.preview].sort((a, b) => b.score - a.score).map((entry) => (
               <div key={entry.entryId} className={`ctx-preview-entry${entry.included ? "" : " dropped"}`}>
-                <span className={`ctx-source-pill ${entry.source}`}>{SOURCE_LABEL[entry.source] ?? entry.source}</span>
+                <span
+                  className={`ctx-source-pill ${entry.source}${entry.presentGuaranteed === false ? " competed" : ""}`}
+                  title={entry.presentGuaranteed === undefined ? undefined : PRESENT_GUARANTEE_TITLE[entry.presentGuaranteed ? "guaranteed" : "competed"]}
+                >{SOURCE_LABEL[entry.source] ?? entry.source}</span>
                 <span className="entry-name" title={entry.name}>{entry.name}</span>
                 {entry.tag ? <span className="entry-tag">{entry.tag}</span> : null}
                 <span className="entry-score">{entry.score}</span>

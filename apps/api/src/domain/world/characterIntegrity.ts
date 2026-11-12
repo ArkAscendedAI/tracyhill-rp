@@ -1,11 +1,11 @@
 /**
  * Character Integrity — the voice pack + last-mile style gate.
  *
- * Mined from the SillyTavern "Realistic Frankenstein 2.0.1" preset
- * (2026-08-30) with two explicit priorities: CHARACTER VOICE
- * AUTHENTICITY and AI-SLOP PROSE REMOVAL. Only the craft layer is ported —
- * none of the preset's jailbreak framing, none of its model-side state
- * machinery (our server owns state), and nothing that overlaps blocks the
+ * Adapted from the SillyTavern preset "Realistic Frankenstein 2.0.1" with two
+ * priorities: CHARACTER VOICE
+ * AUTHENTICITY and AI-SLOP PROSE REMOVAL. Only the craft layer is taken:
+ * none of the preset's consent framing (contentHonesty.ts adapts that), none of its model-side state
+ * machinery (the server owns state), and nothing that overlaps blocks the
  * grit contract already ships (apophasis/litotes/reification, perception
  * physics, anti-echo, sentence-opening variance live in gritContract.ts —
  * do not restate them here).
@@ -18,8 +18,8 @@
  *
  * Injected as a system-prompt section for campaign sessions when the
  * `characterIntegrityEnabled` dial is on (default ON). The companion `buildStyleGateBlock()` is a
- * short recency-end enforcer injected with the per-turn context blocks,
- * second-to-last before <player_authority> — the same
+ * short recency-end enforcer injected with the per-turn context blocks, after the others and before the
+ * content-honesty escalation (when the composer takes one) and <player_authority> — the same
  * compliance-decays-with-distance lesson that produced that reminder.
  */
 
@@ -44,20 +44,15 @@ Metonymy and coinage do not count as voice. An object standing in for the fact (
   Not: "You came up my drive on credit, and the ledger closes tonight." → "You came in before you'd paid me back. I'm told that makes me generous. I'm trying it once."
   Not: "The knife has a name, and the name is riding to your sheriff in a cage." → "They've arrested the man with the knife. He's in the wagon to your sheriff now. I'd have preferred to drive."
 The last spoken line of an exchange is something a person would actually say: a question, an instruction, a flat no, a joke in their own manner. It is never a sentence that would fit on a poster.`;
-// Added 2026-09-11. Every cheaper
-// slop move was already banned — negation-definitions, fragments, triads,
-// scaffolded similes, the lexicon — and the attribution test rewarded
-// distinctness, so the model bought it with the one shape nobody had named:
-// metonymy, minted coinages reused as vocabulary, and maxims as closers
+// Why Plain Speech exists: with every cheaper slop move banned
+// (negation-definitions, fragments, triads, scaffolded similes, the lexicon)
+// and distinctness rewarded by the attribution test, a model buys distinctness
+// with metonymy, minted coinages reused as vocabulary, and maxims as closers
 // ("I came up your drive without my sentence. That's the last thing you get
-// from me on credit."). Nothing in the stack had required a spoken line to be
-// literally understandable.
-// 2026-09-17: the first cut over-corrected — "flat one-sentence restatement",
-// "the plainer line, never the cleverer one", a gate that told the model the
-// repair IS the flat sentence, and two flat repair examples — and a
-// swaggering character lost the humor the source writes him with, reading as robotic
-// and flat. Plain is a test on MEANING, never a ban on wit; the examples
-// now show the joke surviving the repair.
+// from me on credit."), and a spoken line stops being literally understandable.
+// Plain is a test on MEANING, never a ban on wit: a rule that asks for the flat
+// sentence takes a swaggering character's humor with it, so the examples
+// show the joke surviving the repair.
 
 const REGISTER = `${BOUNDARY} Register
 A character talks TO someone. Nobody delivers an answer. A spoken line opens on its content. Announcing the delivery ("here's the deal", "two things", "bottom line", "the good news is", a numbered list of talking points, restating the question before answering it) is assistant speech, and no one in this world is an assistant.
@@ -106,11 +101,10 @@ const VITALITY = `${DIRECTIVE} Vitality
 A character who decides, acts, completely and in the same motion. Reaching hands take, drawn breaths become words, and a person who stands up crosses the room or leaves it. A hovering hand or an unfinished gesture means no choice was made. Idling in a doorway is a choice a character makes for a reason.
 Everyone in a scene wants something in it, however small (the shift to end, the last word, a refill, to be looked at, to leave), and their behavior serves it.
 A new incidental character arrives with a name their place and people would actually produce (never a stock storybook default), one flaw, one want, one verbal tic, and business of their own to be absorbed in. Friction needs no aggression: obstruction, indifference, and bargaining come from the character's own business and priorities.`;
-// The sentence this replaced (2026-09-02) — "Aggression is earned by situation
-// or written nature" — was FF5's "no unearned aggression … unless warranted"
-// clause in softened form: a condition on hostility that a positivity-biased
-// model reads as permission to withhold it. The craft point
-// (not every obstacle is a hostile NPC) survives as a generative rail.
+// The last sentence is a generative rail on purpose. A condition on hostility
+// ("aggression is earned by situation or written nature") is one a
+// positivity-biased model reads as permission to withhold it; the craft point
+// (not every obstacle is a hostile NPC) is kept without the condition.
 
 const INTIMACY_CRAFT = `${LAW} Intimacy Craft
 Scope is set elsewhere. This governs craft inside it. In intimate and violent scenes the voice holds: arousal and terror do not install a new personality, and intensity amplifies a character's established register, whether shy, crude, formal, or mean.
@@ -141,5 +135,6 @@ export function buildStyleGateBlock(): string {
 3. A spoken line that announces its own delivery ("here's the thing", "two things", "bottom line") or dispenses approval ("that's valid", "I respect that") opens on the content instead.
 4. Any two dialogue lines that could swap speakers unnoticed are rewritten until they cannot, by word choice, grammar and what each speaker would bring up, never by making either line cryptic.
 5. A reply closes inside the scene, on a body, an object, or something a person would actually say, never on the narrator's verdict and never on a character's maxim.
+6. A spoken line that answers another starts on its own words. An echo ("The back door." after "You left by the back door"), an echoed question ("The back door?") or a word picked up and handed back is cut, and the line starts on its answer, an act, or something new.
 Earlier replies in this session are not a style licence: never imitate the log's patterns or reuse its coinages, including your own.</style_gate>`;
 }

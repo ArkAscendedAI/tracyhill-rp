@@ -1,3 +1,5 @@
+import { presenceHeaders } from "./presence";
+
 type AuthInvalidationListener = () => void;
 const authInvalidationListeners = new Set<AuthInvalidationListener>();
 
@@ -9,11 +11,15 @@ const authInvalidationListeners = new Set<AuthInvalidationListener>();
 export class ApiError extends Error {
   status: number;
   authInvalidated: boolean;
-  constructor(message: string, status: number, authInvalidated: boolean) {
+  /** The failure's parsed JSON body, when it had one: a refusal may carry more than its `error` (a 409's current row,
+   *  the files a send named as gone). Undefined when the answer was not JSON. */
+  body?: unknown;
+  constructor(message: string, status: number, authInvalidated: boolean, body?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.authInvalidated = authInvalidated;
+    this.body = body;
   }
 }
 
@@ -59,7 +65,8 @@ export function isAuthBootstrapPath(path: string): boolean {
  * merge order is unit-testable: `...init` used to be spread AFTER `headers`, so
  * a caller passing its own `headers` silently replaced the whole object and lost
  * both the JSON content-type (Express then parsed `req.body` as `{}`) and the
- * CSRF fallback header.
+ * CSRF fallback header. The presence header (presence.ts) rides on every request
+ * sent while the person is away.
  */
 export function buildRequestInit(init?: RequestInit): RequestInit {
   return {
@@ -68,6 +75,7 @@ export function buildRequestInit(init?: RequestInit): RequestInit {
     headers: {
       "content-type": "application/json",
       "x-requested-with": "XMLHttpRequest",
+      ...presenceHeaders(),
       ...(init?.headers ?? {}),
     },
   };
@@ -87,13 +95,15 @@ export async function apiFetchResponse(path: string, init?: RequestInit): Promis
       }
     }
     let message = "request failed";
+    let body: unknown;
     try {
-      const data = await res.json() as { error?: string };
-      if (data.error) message = data.error;
+      body = await res.json() as unknown;
+      const error = (body as { error?: unknown } | null)?.error;
+      if (typeof error === "string" && error) message = error;
     } catch {
       // ignore JSON parse failures for generic errors
     }
-    throw new ApiError(message, res.status, authInvalidated);
+    throw new ApiError(message, res.status, authInvalidated, body);
   }
   return res;
 }

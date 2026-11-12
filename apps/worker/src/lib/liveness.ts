@@ -12,10 +12,13 @@ type Db = DatabaseClient["db"];
 // only, fast = everything else; per campaign since 2026-10-02, when every
 // campaign got its own pair: pipelineWorker.drainLane runs one job at a time in
 // each), so a queued run behind a live `running` run in its campaign's lane is
-// legitimate. The short window therefore fires only when the run's own lane is
-// idle; the long window fires regardless (nothing should wait an hour). Until
-// 2026-10-02 the lanes were shared, and a run waiting behind another campaign's
-// jobs tripped the long window daily.
+// waiting by design, however long that run takes: neither window fires for it.
+// A run that takes far longer than its kind usually does is reported itself
+// (findLongRunningRuns), since its campaign's other jobs wait behind it. The
+// short window fires when the run's own lane is idle; the long window when the
+// lane is idle or held by a run that stopped heartbeating (nothing should wait
+// an hour behind a dead run). Until 2026-10-02 the lanes were shared, and a run
+// waiting behind another campaign's jobs tripped the long window daily.
 // Heartbeat write/read helpers live in @tracyhill-rp/db (shared with the API).
 //
 // Per-campaign serialization: the picker
@@ -23,13 +26,16 @@ type Db = DatabaseClient["db"];
 // `audit_ruling` while ITS campaign has any running run, and a `campaign_audit`
 // while its campaign's audit or ruling runs.
 // Those queued runs are waiting BY DESIGN for as long as their blocker is
-// alive (heartbeating within the stale-lock window) — an audit runs 40–90 min
-// documented, hours at max effort — so neither window fires for them. A stale
+// alive (heartbeating within the stale-lock window) — an audit runs one to two
+// hours, more at max effort — so neither window fires for them. A stale
 // blocker is the sweep's problem; once it stops beating the normal windows
 // apply and the run is reported like any other.
 
 const QUEUED_IDLE_WEDGE_MS = 15 * 60 * 1000;
 const QUEUED_HARD_WEDGE_MS = 60 * 60 * 1000;
+// How long a run may run before it is reported as running long: a fast-lane job usually takes minutes (a rolling diff
+// about 20), a campaign audit one to two hours.
+const LONG_RUN_MS = { fast: 60 * 60 * 1000, slow: 4 * 60 * 60 * 1000 } as const;
 // Mirrors the stale-lock sweep (pipelineQueueService / pipelineWorker): a
 // running row with a heartbeat older than this is being reaped, not waited on.
 const BLOCKER_LIVE_MS = 60 * 60 * 1000;
@@ -112,6 +118,8 @@ export function waitingByDesign(
   run: { kind: string; campaignId: string | null },
   liveRunning: Array<{ kind: string; campaignId: string | null }>,
 ): boolean {
+  // Each campaign's lane runs one job at a time.
+  if (liveRunning.some((r) => r.campaignId === run.campaignId && laneOf(r.kind) === laneOf(run.kind))) return true;
   if (run.kind === "audit_ruling") {
     return liveRunning.some((r) => r.campaignId === run.campaignId);
   }
@@ -120,4 +128,47 @@ export function waitingByDesign(
     return liveRunning.some((r) => r.campaignId === run.campaignId && (r.kind === "campaign_audit" || r.kind === "audit_ruling"));
   }
   return false;
+}
+
+export interface LongRunningRun {
+  id: string;
+  userId: string;
+  campaignId: string;
+  kind: string;
+  startedAt: string;
+  minutes: number;
+}
+
+/**
+ * Live runs (still heartbeating) that have run longer than their lane allows: the jobs queued behind one in its
+ * campaign's lane wait until it ends. A run that stopped heartbeating is the stale sweep's, and the jobs behind it are
+ * reported by findWedgedQueuedRuns.
+ */
+export function findLongRunningRuns(db: Db, now = Date.now()): LongRunningRun[] {
+  const liveCutoff = new Date(now - BLOCKER_LIVE_MS).toISOString();
+  return db
+    .select({
+      id: pipelineRuns.id,
+      userId: pipelineRuns.userId,
+      campaignId: pipelineRuns.campaignId,
+      kind: pipelineRuns.kind,
+      startedAt: pipelineRuns.startedAt,
+      updatedAt: pipelineRuns.updatedAt,
+    })
+    .from(pipelineRuns)
+    .where(eq(pipelineRuns.status, "running"))
+    .all()
+    .flatMap((run) => {
+      if (!run.startedAt || run.updatedAt < liveCutoff) return [];
+      const ranMs = now - Date.parse(run.startedAt);
+      if (!(ranMs > LONG_RUN_MS[laneOf(run.kind)])) return [];
+      return [{
+        id: run.id,
+        userId: run.userId,
+        campaignId: run.campaignId ?? "",
+        kind: run.kind,
+        startedAt: run.startedAt,
+        minutes: Math.floor(ranMs / 60_000),
+      }];
+    });
 }
